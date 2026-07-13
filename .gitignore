@@ -1,0 +1,30 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock
+# 若发布二进制需要锁版本，可再移除此行并提交 Cargo.lock
+
+# 本地 vault / 运行时（严禁入库）
+.sm/
+**/.sm/
+
+# 环境与密钥
+.env
+.env.*
+*.pem
+*.key
+!docs/**/*.md
+
+# IDE / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# 测试产物
+/tmp/
+*.tgz
+sm-backup*
+
+# Claude 本地
+.claude/
