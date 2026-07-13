@@ -1,0 +1,22 @@
+# secret-manager 设计文档
+
+本地 Rust CLI / daemon：统一管理敏感数据；人对明文可 `get`，agent 默认只能 `use`/`run`。
+
+## 主规格与实施计划
+
+| 文档 | 内容 |
+|------|------|
+| **[SPEC.md](./SPEC.md)** | **综合规格：目标、最终效果、权限、验收标准（Review 以之为准）** |
+| **[IMPLEMENTATION-PLAN.md](./IMPLEMENTATION-PLAN.md)** | **P0→Pn 完整实施计划、DoD、里程碑、排期** |
+
+## 分册草案（细节参考；与 SPEC 冲突时以 SPEC 为准）
+
+| 文档 | 内容 |
+|------|------|
+| [00-decisions.md](./00-decisions.md) | 产品决策冻结 |
+| [01-threat-model.md](./01-threat-model.md) | 威胁模型与非目标 |
+| [02-vault-layout.md](./02-vault-layout.md) | `~/.sm` 与 vault v1 |
+| [03-rpc-and-cli.md](./03-rpc-and-cli.md) | 本地 RPC、权限矩阵、CLI |
+| [04-ssh-action.md](./04-ssh-action.md) | SSH（密码/私钥/跳板） |
+
+状态：规格已冻结（见 SPEC）；尚未实现代码。
