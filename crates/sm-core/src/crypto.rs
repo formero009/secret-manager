@@ -1,0 +1,377 @@
+//! Key derivation and AEAD for vault master key + entry blobs.
+
+use argon2::{
+    password_hash::SaltString,
+    Algorithm, Argon2, Params, Version,
+};
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    Key, XChaCha20Poly1305, XNonce,
+};
+use data_encoding::BASE32_NOPAD;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::error::{Error, Result};
+
+pub const MASTER_KEY_LEN: usize = 32;
+pub const NONCE_LEN: usize = 24; // XChaCha20
+pub const RECOVERY_KEY_BYTES: usize = 32;
+
+/// Argon2id parameters (interactive-ish; tunable later via format_version).
+pub const ARGON2_M_KIB: u32 = 64 * 1024; // 64 MiB
+pub const ARGON2_T: u32 = 3;
+pub const ARGON2_P: u32 = 1;
+
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct MasterKey(pub [u8; MASTER_KEY_LEN]);
+
+impl MasterKey {
+    pub fn generate() -> Self {
+        let mut key = [0u8; MASTER_KEY_LEN];
+        rand::thread_rng().fill_bytes(&mut key);
+        Self(key)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; MASTER_KEY_LEN] {
+        &self.0
+    }
+
+    pub fn from_bytes(bytes: [u8; MASTER_KEY_LEN]) -> Self {
+        Self(bytes)
+    }
+}
+
+/// Recovery key: 32 random bytes encoded as base32 (no padding).
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct RecoveryKey {
+    raw: [u8; RECOVERY_KEY_BYTES],
+}
+
+impl RecoveryKey {
+    pub fn generate() -> Self {
+        let mut raw = [0u8; RECOVERY_KEY_BYTES];
+        rand::thread_rng().fill_bytes(&mut raw);
+        Self { raw }
+    }
+
+    pub fn from_base32(s: &str) -> Result<Self> {
+        let cleaned: String = s
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '-')
+            .collect::<String>()
+            .to_uppercase();
+        let decoded = BASE32_NOPAD
+            .decode(cleaned.as_bytes())
+            .map_err(|_| Error::InvalidInput("invalid recovery key encoding".into()))?;
+        if decoded.len() != RECOVERY_KEY_BYTES {
+            return Err(Error::InvalidInput(format!(
+                "recovery key must decode to {RECOVERY_KEY_BYTES} bytes, got {}",
+                decoded.len()
+            )));
+        }
+        let mut raw = [0u8; RECOVERY_KEY_BYTES];
+        raw.copy_from_slice(&decoded);
+        Ok(Self { raw })
+    }
+
+    pub fn to_base32(&self) -> String {
+        BASE32_NOPAD.encode(&self.raw)
+    }
+
+    /// Material used as Argon2 password for the recovery slot.
+    pub fn kdf_password(&self) -> &[u8] {
+        &self.raw
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KdfParams {
+    pub algorithm: String,
+    pub m_kib: u32,
+    pub t: u32,
+    pub p: u32,
+    /// base64 salt for Argon2 (via password-hash encoding we store raw salt bytes as base64)
+    pub salt_b64: String,
+}
+
+impl KdfParams {
+    pub fn new_random() -> Self {
+        let salt = SaltString::generate(&mut rand::thread_rng());
+        Self {
+            algorithm: "argon2id".into(),
+            m_kib: ARGON2_M_KIB,
+            t: ARGON2_T,
+            p: ARGON2_P,
+            salt_b64: salt.as_str().to_string(),
+        }
+    }
+
+    fn argon2(&self) -> Result<Argon2<'static>> {
+        let params = Params::new(self.m_kib, self.t, self.p, Some(MASTER_KEY_LEN))
+            .map_err(|e| Error::Crypto(format!("argon2 params: {e}")))?;
+        Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
+    }
+
+    fn salt(&self) -> Result<SaltString> {
+        SaltString::from_b64(&self.salt_b64)
+            .map_err(|e| Error::Crypto(format!("invalid salt: {e}")))
+    }
+}
+
+/// One unlock slot wrapping the master key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WrapSlot {
+    pub id: String,
+    pub kdf: KdfParams,
+    /// XChaCha20-Poly1305 ciphertext of master_key (nonce || ciphertext+tag)
+    pub wrapped_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MasterWrap {
+    pub format_version: u32,
+    pub slots: Vec<WrapSlot>,
+}
+
+impl MasterWrap {
+    pub fn create(master: &MasterKey, password: &str, recovery: &RecoveryKey) -> Result<Self> {
+        let password_slot = wrap_slot("password", master, password.as_bytes())?;
+        let recovery_slot = wrap_slot("recovery", master, recovery.kdf_password())?;
+        Ok(Self {
+            format_version: 1,
+            slots: vec![password_slot, recovery_slot],
+        })
+    }
+
+    pub fn unlock_with_password(&self, password: &str) -> Result<MasterKey> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|s| s.id == "password")
+            .ok_or_else(|| Error::Crypto("password slot missing".into()))?;
+        unwrap_slot(slot, password.as_bytes())
+    }
+
+    pub fn unlock_with_recovery(&self, recovery: &RecoveryKey) -> Result<MasterKey> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|s| s.id == "recovery")
+            .ok_or_else(|| Error::Crypto("recovery slot missing".into()))?;
+        unwrap_slot(slot, recovery.kdf_password())
+    }
+
+    /// Try password first, then treat input as recovery key base32.
+    pub fn unlock_auto(&self, secret: &str) -> Result<MasterKey> {
+        if let Ok(mk) = self.unlock_with_password(secret) {
+            return Ok(mk);
+        }
+        match RecoveryKey::from_base32(secret) {
+            Ok(rk) => self.unlock_with_recovery(&rk).map_err(|_| Error::UnlockFailed),
+            Err(_) => Err(Error::UnlockFailed),
+        }
+    }
+}
+
+fn derive_wrapping_key(password: &[u8], kdf: &KdfParams) -> Result<Zeroizing<[u8; MASTER_KEY_LEN]>> {
+    let argon2 = kdf.argon2()?;
+    let salt = kdf.salt()?;
+    // Use hash_password to get PHC string, then extract hash — cleaner: use hash_password_into
+    let mut out = Zeroizing::new([0u8; MASTER_KEY_LEN]);
+    argon2
+        .hash_password_into(password, salt.as_str().as_bytes(), &mut *out)
+        .map_err(|e| Error::Crypto(format!("argon2 derive: {e}")))?;
+    Ok(out)
+}
+
+fn wrap_slot(id: &str, master: &MasterKey, password: &[u8]) -> Result<WrapSlot> {
+    let kdf = KdfParams::new_random();
+    let wrap_key = derive_wrapping_key(password, &kdf)?;
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(&*wrap_key));
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = XNonce::from_slice(&nonce_bytes);
+    let aad = id.as_bytes();
+    let ct = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: master.as_bytes(),
+                aad,
+            },
+        )
+        .map_err(|_| Error::Crypto("wrap encrypt failed".into()))?;
+    let mut packed = Vec::with_capacity(NONCE_LEN + ct.len());
+    packed.extend_from_slice(&nonce_bytes);
+    packed.extend_from_slice(&ct);
+    Ok(WrapSlot {
+        id: id.to_string(),
+        kdf,
+        wrapped_b64: data_encoding::BASE64.encode(&packed),
+    })
+}
+
+fn unwrap_slot(slot: &WrapSlot, password: &[u8]) -> Result<MasterKey> {
+    let wrap_key = derive_wrapping_key(password, &slot.kdf)?;
+    let packed = data_encoding::BASE64
+        .decode(slot.wrapped_b64.as_bytes())
+        .map_err(|_| Error::Crypto("invalid wrap encoding".into()))?;
+    if packed.len() < NONCE_LEN + 16 {
+        return Err(Error::Crypto("wrap blob too short".into()));
+    }
+    let (nonce_bytes, ct) = packed.split_at(NONCE_LEN);
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(&*wrap_key));
+    let nonce = XNonce::from_slice(nonce_bytes);
+    let aad = slot.id.as_bytes();
+    let pt = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ct,
+                aad,
+            },
+        )
+        .map_err(|_| Error::UnlockFailed)?;
+    if pt.len() != MASTER_KEY_LEN {
+        return Err(Error::Crypto("bad master key length".into()));
+    }
+    let mut key = [0u8; MASTER_KEY_LEN];
+    key.copy_from_slice(&pt);
+    Ok(MasterKey::from_bytes(key))
+}
+
+/// Encrypt entry payload with master key. AAD binds entry id.
+pub fn encrypt_entry(master: &MasterKey, entry_id: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(master.as_bytes()));
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = XNonce::from_slice(&nonce_bytes);
+    let ct = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad: entry_id.as_bytes(),
+            },
+        )
+        .map_err(|_| Error::Crypto("entry encrypt failed".into()))?;
+    let mut out = Vec::with_capacity(1 + NONCE_LEN + ct.len());
+    out.push(1u8); // version
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+pub fn decrypt_entry(master: &MasterKey, entry_id: &str, blob: &[u8]) -> Result<Vec<u8>> {
+    if blob.is_empty() {
+        return Err(Error::Crypto("empty entry blob".into()));
+    }
+    let version = blob[0];
+    if version != 1 {
+        return Err(Error::Crypto(format!("unsupported entry version {version}")));
+    }
+    if blob.len() < 1 + NONCE_LEN + 16 {
+        return Err(Error::Crypto("entry blob too short".into()));
+    }
+    let nonce_bytes = &blob[1..1 + NONCE_LEN];
+    let ct = &blob[1 + NONCE_LEN..];
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(master.as_bytes()));
+    let nonce = XNonce::from_slice(nonce_bytes);
+    cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ct,
+                aad: entry_id.as_bytes(),
+            },
+        )
+        .map_err(|_| Error::Crypto("entry decrypt failed".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_unwrap_password_and_recovery() {
+        let master = MasterKey::generate();
+        let recovery = RecoveryKey::generate();
+        let wrap = MasterWrap::create(&master, "correct horse battery", &recovery).unwrap();
+
+        let mk1 = wrap.unlock_with_password("correct horse battery").unwrap();
+        assert_eq!(mk1.as_bytes(), master.as_bytes());
+
+        let mk2 = wrap.unlock_with_recovery(&recovery).unwrap();
+        assert_eq!(mk2.as_bytes(), master.as_bytes());
+
+        assert!(matches!(
+            wrap.unlock_with_password("wrong"),
+            Err(Error::UnlockFailed)
+        ));
+    }
+
+    #[test]
+    fn recovery_base32_roundtrip() {
+        let rk = RecoveryKey::generate();
+        let s = rk.to_base32();
+        let rk2 = RecoveryKey::from_base32(&s).unwrap();
+        assert_eq!(rk.kdf_password(), rk2.kdf_password());
+        // whitespace / lowercase tolerant
+        let spaced = s
+            .chars()
+            .enumerate()
+            .flat_map(|(i, c)| {
+                if i > 0 && i % 4 == 0 {
+                    vec![' ', c.to_ascii_lowercase()]
+                } else {
+                    vec![c.to_ascii_lowercase()]
+                }
+            })
+            .collect::<String>();
+        let rk3 = RecoveryKey::from_base32(&spaced).unwrap();
+        assert_eq!(rk.kdf_password(), rk3.kdf_password());
+    }
+
+    #[test]
+    fn entry_aead_roundtrip_and_tamper() {
+        let master = MasterKey::generate();
+        let id = "entry-1";
+        let pt = b"{\"kind\":\"password\",\"value\":\"s3cret\"}";
+        let blob = encrypt_entry(&master, id, pt).unwrap();
+        let out = decrypt_entry(&master, id, &blob).unwrap();
+        assert_eq!(out, pt);
+
+        // wrong id AAD
+        assert!(decrypt_entry(&master, "other", &blob).is_err());
+
+        // wrong key
+        let other = MasterKey::generate();
+        assert!(decrypt_entry(&other, id, &blob).is_err());
+
+        // tamper
+        let mut bad = blob.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        assert!(decrypt_entry(&master, id, &bad).is_err());
+    }
+
+    #[test]
+    fn unlock_auto_prefers_password_then_recovery() {
+        let master = MasterKey::generate();
+        let recovery = RecoveryKey::generate();
+        let wrap = MasterWrap::create(&master, "pw", &recovery).unwrap();
+        assert_eq!(
+            wrap.unlock_auto("pw").unwrap().as_bytes(),
+            master.as_bytes()
+        );
+        assert_eq!(
+            wrap.unlock_auto(&recovery.to_base32())
+                .unwrap()
+                .as_bytes(),
+            master.as_bytes()
+        );
+        assert!(matches!(wrap.unlock_auto("nope"), Err(Error::UnlockFailed)));
+    }
+}

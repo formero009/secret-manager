@@ -1,0 +1,405 @@
+//! Vault lifecycle: init, unlock, CRUD for secrets.
+
+use chrono::Utc;
+use fs_err as fs;
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use fs_err::os::unix::fs::OpenOptionsExt;
+use uuid::Uuid;
+
+use crate::crypto::{
+    decrypt_entry, encrypt_entry, MasterKey, MasterWrap, RecoveryKey,
+};
+use crate::error::{Error, Result};
+use crate::paths::SmPaths;
+use crate::session::Session;
+use crate::types::{EntryMeta, SecretKind, SecretPayload};
+
+pub const FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    pub format_version: u32,
+    pub created_at: chrono::DateTime<Utc>,
+    pub entries: Vec<EntryMeta>,
+}
+
+impl Manifest {
+    fn new() -> Self {
+        Self {
+            format_version: FORMAT_VERSION,
+            created_at: Utc::now(),
+            entries: Vec::new(),
+        }
+    }
+
+    fn find_by_name(&self, name: &str) -> Option<&EntryMeta> {
+        self.entries.iter().find(|e| e.name == name)
+    }
+
+    fn find_by_name_mut(&mut self, name: &str) -> Option<&mut EntryMeta> {
+        self.entries.iter_mut().find(|e| e.name == name)
+    }
+}
+
+/// High-level vault operations bound to an `SmPaths` root.
+pub struct Vault {
+    paths: SmPaths,
+}
+
+impl Vault {
+    pub fn new(paths: SmPaths) -> Self {
+        Self { paths }
+    }
+
+    pub fn paths(&self) -> &SmPaths {
+        &self.paths
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.paths.is_initialized()
+    }
+
+    pub fn is_unlocked(&self) -> bool {
+        Session::is_unlocked(&self.paths)
+    }
+
+    /// Initialize vault. Returns recovery key base32 (show once).
+    pub fn init(&self, password: &str) -> Result<String> {
+        if self.is_initialized() {
+            return Err(Error::AlreadyInitialized);
+        }
+        if password.is_empty() {
+            return Err(Error::InvalidInput("password must not be empty".into()));
+        }
+
+        fs::create_dir_all(self.paths.entries_dir())?;
+        fs::create_dir_all(self.paths.profiles_dir())?;
+        fs::create_dir_all(self.paths.runtime_dir())?;
+
+        // Restrictive permissions on vault root
+        set_dir_private(self.paths.root())?;
+        set_dir_private(&self.paths.vault_dir())?;
+        set_dir_private(&self.paths.entries_dir())?;
+        set_dir_private(&self.paths.runtime_dir())?;
+
+        let master = MasterKey::generate();
+        let recovery = RecoveryKey::generate();
+        let wrap = MasterWrap::create(&master, password, &recovery)?;
+        write_json_private(&self.paths.master_wrap(), &wrap)?;
+
+        let manifest = Manifest::new();
+        write_json_private(&self.paths.manifest(), &manifest)?;
+
+        // Minimal config.toml
+        let config = "format_version = 1\n# sm config (P0)\n";
+        write_bytes_private(&self.paths.config_toml(), config.as_bytes())?;
+
+        // Empty policy placeholder
+        write_bytes_private(
+            &self.paths.policy_json(),
+            b"{\n  \"version\": 1,\n  \"notes\": \"P0 placeholder\"\n}\n",
+        )?;
+
+        // Auto-unlock after init for convenience
+        Session::save(&self.paths, &master)?;
+
+        Ok(recovery.to_base32())
+    }
+
+    pub fn unlock(&self, secret: &str) -> Result<()> {
+        if !self.is_initialized() {
+            return Err(Error::NotInitialized);
+        }
+        let wrap: MasterWrap = read_json(&self.paths.master_wrap())?;
+        let master = wrap.unlock_auto(secret)?;
+        Session::save(&self.paths, &master)?;
+        Ok(())
+    }
+
+    pub fn lock(&self) -> Result<()> {
+        Session::clear(&self.paths)?;
+        Ok(())
+    }
+
+    pub fn require_master(&self) -> Result<MasterKey> {
+        if !self.is_initialized() {
+            return Err(Error::NotInitialized);
+        }
+        Session::load(&self.paths)
+    }
+
+    pub fn status(&self) -> VaultStatus {
+        VaultStatus {
+            home: self.paths.root().display().to_string(),
+            initialized: self.is_initialized(),
+            unlocked: self.is_unlocked(),
+            entry_count: self
+                .load_manifest()
+                .map(|m| m.entries.len())
+                .unwrap_or(0),
+        }
+    }
+
+    fn load_manifest(&self) -> Result<Manifest> {
+        if !self.paths.manifest().is_file() {
+            return Err(Error::NotInitialized);
+        }
+        read_json(&self.paths.manifest())
+    }
+
+    fn save_manifest(&self, m: &Manifest) -> Result<()> {
+        write_json_private(&self.paths.manifest(), m)
+    }
+
+    pub fn set(&self, name: &str, kind: SecretKind, value: String) -> Result<EntryMeta> {
+        validate_name(name)?;
+        if value.is_empty() {
+            return Err(Error::InvalidInput("secret value must not be empty".into()));
+        }
+        let master = self.require_master()?;
+        let mut manifest = self.load_manifest()?;
+
+        let now = Utc::now();
+        let payload = SecretPayload::from_kind_and_value(kind, value);
+        let payload_bytes = serde_json::to_vec(&payload)
+            .map_err(|e| Error::Internal(format!("serialize payload: {e}")))?;
+
+        let meta = if let Some(existing) = manifest.find_by_name_mut(name) {
+            // Update in place
+            existing.kind = kind;
+            existing.updated_at = now;
+            let id = existing.id.clone();
+            let blob = encrypt_entry(&master, &id, &payload_bytes)?;
+            write_bytes_private(&self.paths.entry_path(&id), &blob)?;
+            existing.clone()
+        } else {
+            let id = Uuid::new_v4().to_string();
+            let meta = EntryMeta {
+                id: id.clone(),
+                name: name.to_string(),
+                kind,
+                labels: labels_from_name(name),
+                created_at: now,
+                updated_at: now,
+            };
+            let blob = encrypt_entry(&master, &id, &payload_bytes)?;
+            write_bytes_private(&self.paths.entry_path(&id), &blob)?;
+            manifest.entries.push(meta.clone());
+            meta
+        };
+
+        self.save_manifest(&manifest)?;
+        Ok(meta)
+    }
+
+    pub fn get(&self, name: &str) -> Result<SecretPayload> {
+        let master = self.require_master()?;
+        let manifest = self.load_manifest()?;
+        let meta = manifest
+            .find_by_name(name)
+            .ok_or_else(|| Error::NotFound(name.to_string()))?;
+        let blob = fs::read(self.paths.entry_path(&meta.id))?;
+        let pt = decrypt_entry(&master, &meta.id, &blob)?;
+        let payload: SecretPayload = serde_json::from_slice(&pt)
+            .map_err(|e| Error::Crypto(format!("corrupt entry payload: {e}")))?;
+        Ok(payload)
+    }
+
+    pub fn list(&self) -> Result<Vec<EntryMeta>> {
+        // List metadata does not require unlock per SPEC agent list; P0 human path: allow locked list of names from manifest
+        let manifest = self.load_manifest()?;
+        let mut entries = manifest.entries;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
+    }
+
+    pub fn rm(&self, name: &str) -> Result<()> {
+        let _master = self.require_master()?; // require unlock for destructive ops
+        let mut manifest = self.load_manifest()?;
+        let idx = manifest
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .ok_or_else(|| Error::NotFound(name.to_string()))?;
+        let meta = manifest.entries.remove(idx);
+        let path = self.paths.entry_path(&meta.id);
+        if path.is_file() {
+            // overwrite then remove
+            if let Ok(mut f) = fs::OpenOptions::new().write(true).open(&path) {
+                let _ = f.write_all(&vec![0u8; 64]);
+            }
+            fs::remove_file(&path)?;
+        }
+        self.save_manifest(&manifest)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VaultStatus {
+    pub home: String,
+    pub initialized: bool,
+    pub unlocked: bool,
+    pub entry_count: usize,
+}
+
+fn validate_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::InvalidInput("name must not be empty".into()));
+    }
+    if name.len() > 256 {
+        return Err(Error::InvalidInput("name too long".into()));
+    }
+    if name.starts_with('/') || name.ends_with('/') || name.contains("//") {
+        return Err(Error::InvalidInput(
+            "name must not start/end with '/' or contain '//'".into(),
+        ));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '_' || c == '-' || c == '.')
+    {
+        return Err(Error::InvalidInput(
+            "name may only contain alphanumerics, '/', '_', '-', '.'".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn labels_from_name(name: &str) -> Vec<String> {
+    name.split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn set_dir_private(path: &std::path::Path) -> Result<()> {
+    if path.is_dir() {
+        let mut perms = fs::metadata(path)?.permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(path, perms)?;
+    }
+    Ok(())
+}
+
+fn write_bytes_private(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true).mode(0o600);
+        let mut f = opts.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    let mut perms = fs::metadata(&tmp)?.permissions();
+    perms.set_mode(0o600);
+    fs::set_permissions(&tmp, perms)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn write_json_private<T: Serialize>(path: &std::path::Path, value: &T) -> Result<()> {
+    let data = serde_json::to_vec_pretty(value)
+        .map_err(|e| Error::Internal(format!("json encode: {e}")))?;
+    write_bytes_private(path, &data)
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(path: &std::path::Path) -> Result<T> {
+    let data = fs::read(path)?;
+    serde_json::from_slice(&data).map_err(|e| Error::Internal(format!("json decode: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_vault() -> (tempfile::TempDir, Vault) {
+        let dir = tempfile::tempdir().unwrap();
+        let v = Vault::new(SmPaths::from_root(dir.path()));
+        (dir, v)
+    }
+
+    #[test]
+    fn init_set_get_list_rm_lock_unlock() {
+        let (_dir, v) = temp_vault();
+        assert!(!v.is_initialized());
+        let recovery = v.init("test-password-123").unwrap();
+        assert!(v.is_initialized());
+        assert!(v.is_unlocked());
+
+        let meta = v
+            .set("ssh/prod", SecretKind::Password, "hunter2".into())
+            .unwrap();
+        assert_eq!(meta.name, "ssh/prod");
+        assert_eq!(meta.kind, SecretKind::Password);
+
+        let payload = v.get("ssh/prod").unwrap();
+        assert_eq!(payload.value(), "hunter2");
+
+        v.set("api/github", SecretKind::Token, "ghp_abc".into())
+            .unwrap();
+        let list = v.list().unwrap();
+        assert_eq!(list.len(), 2);
+
+        // disk has no plaintext
+        let entries_dir = v.paths().entries_dir();
+        for ent in fs::read_dir(&entries_dir).unwrap() {
+            let data = fs::read(ent.unwrap().path()).unwrap();
+            let s = String::from_utf8_lossy(&data);
+            assert!(!s.contains("hunter2"));
+            assert!(!s.contains("ghp_abc"));
+        }
+        let manifest_raw = fs::read_to_string(v.paths().manifest()).unwrap();
+        assert!(!manifest_raw.contains("hunter2"));
+
+        v.lock().unwrap();
+        assert!(!v.is_unlocked());
+        assert!(matches!(v.get("ssh/prod"), Err(Error::Locked)));
+
+        // wrong password
+        assert!(matches!(v.unlock("wrong"), Err(Error::UnlockFailed)));
+
+        // recovery unlock
+        v.unlock(&recovery).unwrap();
+        assert_eq!(v.get("ssh/prod").unwrap().value(), "hunter2");
+
+        // password unlock
+        v.lock().unwrap();
+        v.unlock("test-password-123").unwrap();
+
+        // update
+        v.set("ssh/prod", SecretKind::Password, "newpass".into())
+            .unwrap();
+        assert_eq!(v.get("ssh/prod").unwrap().value(), "newpass");
+
+        v.rm("ssh/prod").unwrap();
+        assert!(matches!(v.get("ssh/prod"), Err(Error::NotFound(_))));
+        assert_eq!(v.list().unwrap().len(), 1);
+
+        // double init fails
+        assert!(matches!(v.init("x"), Err(Error::AlreadyInitialized)));
+    }
+
+    #[test]
+    fn name_validation() {
+        let (_dir, v) = temp_vault();
+        v.init("pw").unwrap();
+        assert!(v
+            .set("", SecretKind::Blob, "x".into())
+            .is_err());
+        assert!(v
+            .set("/bad", SecretKind::Blob, "x".into())
+            .is_err());
+        assert!(v
+            .set("has space", SecretKind::Blob, "x".into())
+            .is_err());
+        assert!(v
+            .set("ok/name_1.2-3", SecretKind::Blob, "x".into())
+            .is_ok());
+    }
+}
