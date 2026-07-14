@@ -1,9 +1,9 @@
 # sm — local secret manager
 
-本地 Rust CLI：统一保管密码、Token、SSH 私钥等敏感数据。  
-规格见 [`docs/SPEC.md`](docs/SPEC.md)；当前实现阶段 **P0**（vault + 人用 CRUD）。
+本地 Rust CLI + daemon：统一保管密码、Token、SSH 私钥等敏感数据。  
+规格见 [`docs/SPEC.md`](docs/SPEC.md)。当前进度：**P0 + P1**（vault、daemon、本地 RPC、人/agent 分权）。
 
-## Build / Run
+## Build / Test
 
 ```bash
 source "$HOME/.cargo/env"   # 若尚未配置 cargo
@@ -11,41 +11,53 @@ cargo build -p sm
 cargo test
 ```
 
-使用临时目录（**不要**用真实 `~/.sm` 做实验时可显式指定）：
+## 快速试用（临时目录）
 
 ```bash
 export SM_HOME="$(mktemp -d)"
-cargo run -p sm -- init
-# 按提示设置口令；保存一次性展示的 base32 恢复密钥
-
+cargo run -p sm -- init          # 或 SM_PASSWORD=... cargo run -p sm -- init
 echo 'my-password' | cargo run -p sm -- set ssh/prod --kind password
 cargo run -p sm -- list
 cargo run -p sm -- get ssh/prod
 cargo run -p sm -- lock
 cargo run -p sm -- unlock
 cargo run -p sm -- status
+cargo run -p sm -- daemon status
 ```
 
-非交互初始化（测试/脚本）：
+CLI 默认会 **自动拉起 daemon** 并走本地 RPC。仅用进程内会话（无 daemon）时：
 
 ```bash
-SM_HOME=/tmp/sm-demo SM_PASSWORD='secret' cargo run -p sm -- init
+export SM_NO_DAEMON=1
 ```
 
-## 命令（P0）
+## Daemon / Agent
+
+```bash
+cargo run -p sm -- daemon start   # 或 CLI 自动 start
+# socket: $SM_HOME/runtime/smd.sock
+# human token: $SM_HOME/runtime/human.token
+# agent token: $SM_HOME/runtime/agent.token
+```
+
+Agent 连接：先 `rpc.hello`（`principal=agent` + agent token），再 `secret.list` / 后续 `use.*`。  
+**`secret.get` 对 agent 恒为 `permission_denied`。**
+
+## 命令
 
 | 命令 | 说明 |
 |------|------|
-| `sm init` | 创建 vault，设置口令，展示恢复密钥一次 |
-| `sm unlock` / `sm lock` / `sm status` | 会话管理 |
-| `sm set <name> --kind password\|private_key\|token\|blob` | 从 stdin/TTY 读值（不进 argv） |
-| `sm get <name>` / `sm list` / `sm rm <name>` | 读取 / 列表 / 删除 |
-
-路径：默认 `~/.sm`，环境变量 `SM_HOME` 可覆盖。
+| `sm init` | 创建 vault，口令 + base32 恢复密钥 |
+| `sm unlock` / `lock` / `status` | 会话 |
+| `sm set` / `get` / `list` / `rm` | 人用 CRUD（get 仅 human） |
+| `sm daemon run\|start\|stop\|status` | 守护进程 |
 
 ## Workspace
 
 ```text
-crates/sm-core/   # vault、crypto、types
-crates/sm/        # 二进制 CLI
+crates/sm-core/   # vault、crypto、session
+crates/sm-rpc/    # JSON-RPC 类型与权限矩阵
+crates/sm/        # CLI + daemon
 ```
+
+后续阶段见 [`docs/IMPLEMENTATION-PLAN.md`](docs/IMPLEMENTATION-PLAN.md)。
