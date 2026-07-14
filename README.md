@@ -1,14 +1,46 @@
 # sm — local secret manager
 
-本地 Rust CLI + daemon：统一保管密码、Token、SSH 私钥等敏感数据。  
-规格见 [`docs/SPEC.md`](docs/SPEC.md)。当前进度：**P0–P7**（vault、daemon、RPC、run/ssh/http、migrate、agent/MCP）。
+**Version: 0.1.0 (macOS MVP)**
 
-## Build / Test
+本地 Rust CLI + daemon：统一保管密码、Token、SSH 私钥等敏感数据。  
+规格见 [`docs/SPEC.md`](docs/SPEC.md)。验收记录见 [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md)。
+
+人可以按需 `get` 明文；**Agent / LLM 默认只能 list + `use.*` 代执行，不能 `get`，RPC/MCP 不回传 secret。**
+
+## MVP 范围（0.1.0）
+
+已交付（macOS）：
+
+- Vault：`init` / 口令 + base32 恢复密钥 / unlock·lock / set·get·list·rm / `passwd`
+- Daemon + 本地 JSON-RPC + human/agent principal（服务端权限矩阵）
+- `run --with` 注入 env + 对本轮 secret 脱敏 + 审计（无明文）
+- SSH：密码（ASKPASS，argv 无密码）、私钥（临时 0600 清理）、**jumps 跳板链**、`~/.ssh/known_hosts`
+- HTTP：`{{secret:name}}` 展开 + host 策略
+- 迁移：`migrate export|import`（排除 `runtime/`）
+- Agent：RPC 示例 + `sm mcp` 适配（无 `secret_get`）
+
+## 已知限制
+
+- **无交互 TTY** / 完整交互式 SSH 登录壳（仅 remote command）
+- **Windows 后置**（见 IMPLEMENTATION-PLAN P10）；Linux 对齐为 P9
+- **高熵脱敏有限**：优先 redact 本轮注入的 secret 值，非通用熵检测
+- SSH 真实跳板/主机 **login success** 依赖可达环境；自动化覆盖规划、spawn、清理与无泄漏
+- 非目标：多用户 RBAC、云 vault、生物识别唯一解锁、防本机 root 读内存
+
+## Build / Test / Install
 
 ```bash
 source "$HOME/.cargo/env"   # 若尚未配置 cargo
 cargo build -p sm
 cargo test
+cargo clippy --workspace --all-targets -- -D warnings
+cargo install --path crates/sm
+```
+
+冒烟（临时 `SM_HOME`：init → set → list → run → migrate）：
+
+```bash
+./scripts/smoke.sh
 ```
 
 ## 快速试用（临时目录）
@@ -170,6 +202,10 @@ crates/sm-core/   # vault、crypto、session、migrate、policy
 crates/sm-rpc/    # JSON-RPC 类型与权限矩阵
 crates/sm-actions/# run / ssh / http 执行与脱敏
 crates/sm/        # CLI + daemon
+scripts/smoke.sh  # 临时 SM_HOME 冒烟
+docs/ACCEPTANCE.md
+docs/SPEC.md
 ```
 
-后续阶段见 [`docs/IMPLEMENTATION-PLAN.md`](docs/IMPLEMENTATION-PLAN.md)。
+阶段规划见 [`docs/IMPLEMENTATION-PLAN.md`](docs/IMPLEMENTATION-PLAN.md)。  
+安全原则与验收对照：[`docs/SPEC.md`](docs/SPEC.md) §7–§8、[`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md)。

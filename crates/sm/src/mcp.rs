@@ -406,18 +406,6 @@ fn read_mcp_message(reader: &mut impl BufRead) -> anyhow::Result<Option<Value>> 
 fn parse_content_length(headers: &str) -> Option<usize> {
     for line in headers.lines() {
         let line = line.trim();
-        if let Some(rest) = line
-            .to_ascii_lowercase()
-            .strip_prefix("content-length:")
-            .map(|_| {
-                // re-split original for value
-                line.split_once(':').map(|(_, v)| v.trim().to_string())
-            })
-            .flatten()
-        {
-            return rest.parse().ok();
-        }
-        // case-preserving parse
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
                 return v.trim().parse().ok();

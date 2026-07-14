@@ -257,7 +257,7 @@ impl Vault {
         if path.is_file() {
             // overwrite then remove
             if let Ok(mut f) = fs::OpenOptions::new().write(true).open(&path) {
-                let _ = f.write_all(&vec![0u8; 64]);
+                let _ = f.write_all(&[0u8; 64]);
             }
             fs::remove_file(&path)?;
         }

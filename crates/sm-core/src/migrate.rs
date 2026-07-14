@@ -80,7 +80,7 @@ pub fn export_vault(paths: &SmPaths, dest: &Path) -> Result<()> {
             continue;
         }
         if src.is_dir() {
-            append_dir(&mut archive, paths.root(), &src, rel)?;
+            append_dir(&mut archive, &src, rel)?;
         } else if src.is_file() {
             append_file(&mut archive, &src, rel)?;
         }
@@ -386,12 +386,7 @@ fn append_file<W: Write>(archive: &mut Builder<W>, src: &Path, rel: &str) -> Res
     Ok(())
 }
 
-fn append_dir<W: Write>(
-    archive: &mut Builder<W>,
-    root: &Path,
-    dir: &Path,
-    rel: &str,
-) -> Result<()> {
+fn append_dir<W: Write>(archive: &mut Builder<W>, dir: &Path, rel: &str) -> Result<()> {
     // Directory entry
     let mut header = Header::new_gnu();
     header.set_entry_type(EntryType::Directory);
@@ -409,7 +404,7 @@ fn append_dir<W: Write>(
         let name = ent.file_name();
         let child_rel = format!("{rel}/{}", name.to_string_lossy());
         if path.is_dir() {
-            append_dir(archive, root, &path, &child_rel)?;
+            append_dir(archive, &path, &child_rel)?;
         } else if path.is_file() {
             append_file(archive, &path, &child_rel)?;
         }

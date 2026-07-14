@@ -302,7 +302,7 @@ fn write_private_file(dir: &Path, prefix: &str, data: &[u8]) -> anyhow::Result<P
         perms.set_mode(0o700);
         let _ = std::fs::set_permissions(dir, perms);
     }
-    let name = format!("{prefix}-{}-{}", std::process::id(), &uuid_simple());
+    let name = format!("{prefix}-{}-{}", std::process::id(), uuid_simple());
     let path = dir.join(name);
     {
         use std::io::Write;

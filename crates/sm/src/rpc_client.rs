@@ -109,10 +109,8 @@ impl RpcClient {
 pub async fn wait_socket(socket: &Path, timeout: Duration) -> anyhow::Result<()> {
     let start = std::time::Instant::now();
     loop {
-        if socket.exists() {
-            if UnixStream::connect(socket).await.is_ok() {
-                return Ok(());
-            }
+        if socket.exists() && UnixStream::connect(socket).await.is_ok() {
+            return Ok(());
         }
         if start.elapsed() > timeout {
             anyhow::bail!("timed out waiting for daemon socket {}", socket.display());

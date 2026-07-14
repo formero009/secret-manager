@@ -680,8 +680,8 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         println!("(no profiles)");
                     } else {
                         println!(
-                            "{:<20} {:<8} {:<18} {:<6} {:<12} {:<12} {}",
-                            "NAME", "ACTION", "HOST", "PORT", "USER", "AUTH", "SECRET"
+                            "{:<20} {:<8} {:<18} {:<6} {:<12} {:<12} SECRET",
+                            "NAME", "ACTION", "HOST", "PORT", "USER", "AUTH"
                         );
                         for p in res.profiles {
                             println!(
@@ -997,7 +997,7 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
             } else if entries.is_empty() {
                 println!("(no secrets)");
             } else {
-                println!("{:<32} {:<12} {}", "NAME", "KIND", "ID");
+                println!("{:<32} {:<12} ID", "NAME", "KIND");
                 for e in entries {
                     println!("{:<32} {:<12} {}", e.name, e.kind, e.id);
                 }

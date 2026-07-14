@@ -46,10 +46,8 @@ pub fn collect_secret_refs(text: &str) -> Vec<String> {
         let after = &rest[start + SECRET_PLACEHOLDER_PREFIX.len()..];
         if let Some(end) = after.find(SECRET_PLACEHOLDER_SUFFIX) {
             let name = &after[..end];
-            if !name.is_empty() && is_valid_secret_ref(name) {
-                if !refs.iter().any(|r| r == name) {
-                    refs.push(name.to_string());
-                }
+            if !name.is_empty() && is_valid_secret_ref(name) && !refs.iter().any(|r| r == name) {
+                refs.push(name.to_string());
             }
             rest = &after[end + SECRET_PLACEHOLDER_SUFFIX.len()..];
         } else {

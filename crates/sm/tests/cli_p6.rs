@@ -275,11 +275,9 @@ fn audit_tail_no_plaintext() {
     let secret = "this-must-not-leak-as-value-field";
     fs::write(
         &audit,
-        format!(
-            r#"{{"ts":"2026-01-01T00:00:00Z","principal":"human","method":"secret.set","secret_refs":["ssh/prod"],"result":"ok"}}
-{{"ts":"2026-01-01T00:00:01Z","principal":"agent","method":"use.run","secret_refs":["api/tok"],"argv0":"printenv","exit_code":0,"result":"ok"}}
-"#
-        ),
+        r#"{"ts":"2026-01-01T00:00:00Z","principal":"human","method":"secret.set","secret_refs":["ssh/prod"],"result":"ok"}
+{"ts":"2026-01-01T00:00:01Z","principal":"agent","method":"use.run","secret_refs":["api/tok"],"argv0":"printenv","exit_code":0,"result":"ok"}
+"#,
     )
     .unwrap();
     // Also store a real secret; audit command must not dump it.
