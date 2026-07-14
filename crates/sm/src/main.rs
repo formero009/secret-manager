@@ -1,10 +1,18 @@
-//! `sm` CLI — P0: vault init / session / secret CRUD.
+//! `sm` CLI — P0 vault + P1 daemon/RPC client.
+
+mod auth_tokens;
+mod daemon;
+mod rpc_client;
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use sm_core::{Error, SecretKind, SmPaths, Vault};
+use sm_rpc::{
+    NameParams, OkResult, Principal, SecretDescribeResult, SecretGetResult, SecretListResult,
+    SecretSetParams, SecretSetResult, SessionStatusResult, UnlockParams,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -22,7 +30,6 @@ struct Cli {
 enum Commands {
     /// Initialize a new vault under $SM_HOME or ~/.sm
     Init {
-        /// Password (prefer omit and use prompt / SM_PASSWORD for tests)
         #[arg(long, env = "SM_PASSWORD")]
         password: Option<String>,
     },
@@ -40,7 +47,6 @@ enum Commands {
     },
     /// Store or update a secret (value from stdin or prompt; never argv)
     Set {
-        /// Logical name, e.g. ssh/prod
         name: String,
         #[arg(long, value_enum)]
         kind: KindArg,
@@ -58,6 +64,23 @@ enum Commands {
     Rm {
         name: String,
     },
+    /// Daemon lifecycle
+    Daemon {
+        #[command(subcommand)]
+        cmd: DaemonCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum DaemonCmd {
+    /// Run daemon in foreground
+    Run,
+    /// Start daemon in background
+    Start,
+    /// Stop daemon
+    Stop,
+    /// Show daemon status
+    Status,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -88,6 +111,9 @@ fn main() -> ExitCode {
             if let Some(code) = e.downcast_ref::<Error>() {
                 eprintln!("code: {}", code.code().as_str());
             }
+            if let Some(rpc) = e.downcast_ref::<sm_rpc::RpcError>() {
+                eprintln!("code: {}", rpc.code.as_str());
+            }
             ExitCode::from(1)
         }
     }
@@ -96,12 +122,14 @@ fn main() -> ExitCode {
 fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let paths = SmPaths::resolve()?;
-    let vault = Vault::new(paths);
 
     match cli.command {
+        Commands::Daemon { cmd } => return run_daemon_cmd(paths, cmd),
         Commands::Init { password } => {
             let password = resolve_password(password, "New vault password: ", true)?;
+            let vault = Vault::new(paths.clone());
             let recovery = vault.init(&password)?;
+            auth_tokens::ensure_tokens(&paths)?;
             println!("Vault initialized at {}", vault.paths().root().display());
             println!();
             println!("=== RECOVERY KEY (save offline; shown only once) ===");
@@ -109,7 +137,148 @@ fn run() -> anyhow::Result<()> {
             println!("====================================================");
             println!();
             println!("Vault is unlocked for this session.");
+            return Ok(());
         }
+        _ => {}
+    }
+
+    // Prefer daemon RPC for remaining commands unless SM_NO_DAEMON=1
+    if std::env::var_os("SM_NO_DAEMON").is_none() {
+        return run_via_rpc(paths, cli.command);
+    }
+    run_local(paths, cli.command)
+}
+
+fn run_daemon_cmd(paths: SmPaths, cmd: DaemonCmd) -> anyhow::Result<()> {
+    match cmd {
+        DaemonCmd::Run => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::from_default_env()
+                        .add_directive("sm=info".parse().unwrap()),
+                )
+                .with_writer(std::io::stderr)
+                .init();
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(daemon::run_foreground(paths))
+        }
+        DaemonCmd::Start => {
+            daemon::ensure_daemon_running(&paths)?;
+            println!("daemon started (socket {})", paths.socket_path().display());
+            Ok(())
+        }
+        DaemonCmd::Stop => {
+            daemon::stop_daemon(&paths)?;
+            println!("daemon stopped");
+            Ok(())
+        }
+        DaemonCmd::Status => {
+            print!("{}", daemon::daemon_status(&paths));
+            Ok(())
+        }
+    }
+}
+
+fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
+    daemon::ensure_daemon_running(&paths)?;
+    let token = auth_tokens::read_human_token(&paths)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        let mut client =
+            rpc_client::RpcClient::connect(&paths.socket_path(), Principal::Human, &token).await?;
+        match command {
+            Commands::Unlock { password } => {
+                let secret = resolve_password(password, "Password or recovery key: ", false)?;
+                let _: OkResult = client
+                    .call(
+                        "session.unlock",
+                        serde_json::to_value(UnlockParams {
+                            password: Some(secret),
+                            recovery_key: None,
+                        })?,
+                    )
+                    .await?;
+                println!("Unlocked.");
+            }
+            Commands::Lock => {
+                let _: OkResult = client
+                    .call("session.lock", serde_json::json!({}))
+                    .await?;
+                println!("Locked.");
+            }
+            Commands::Status { json } => {
+                let st: SessionStatusResult = client
+                    .call("session.status", serde_json::json!({}))
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!("home:        {}", st.home);
+                    println!("initialized: {}", st.initialized);
+                    println!("unlocked:    {}", st.unlocked);
+                    println!("entries:     {}", st.entry_count);
+                    println!("principal:   {}", st.principal.as_str());
+                }
+            }
+            Commands::Set { name, kind } => {
+                let value = read_secret_value()?;
+                let res: SecretSetResult = client
+                    .call(
+                        "secret.set",
+                        serde_json::to_value(SecretSetParams {
+                            name: name.clone(),
+                            kind: kind.into(),
+                            value,
+                        })?,
+                    )
+                    .await?;
+                println!("stored {} ({}) id={}", res.name, res.kind, res.id);
+            }
+            Commands::Get { name } => {
+                let res: SecretGetResult = client
+                    .call(
+                        "secret.get",
+                        serde_json::to_value(NameParams { name })?,
+                    )
+                    .await?;
+                print!("{}", res.value);
+                if io::stdout().is_terminal() {
+                    println!();
+                }
+            }
+            Commands::List { json } => {
+                let res: SecretListResult = client
+                    .call("secret.list", serde_json::json!({}))
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res.entries)?);
+                } else if res.entries.is_empty() {
+                    println!("(no secrets)");
+                } else {
+                    println!("{:<32} {:<12}", "NAME", "KIND");
+                    for e in res.entries {
+                        println!("{:<32} {:<12}", e.name, e.kind);
+                    }
+                }
+            }
+            Commands::Rm { name } => {
+                let _: OkResult = client
+                    .call(
+                        "secret.delete",
+                        serde_json::to_value(NameParams { name: name.clone() })?,
+                    )
+                    .await?;
+                println!("removed {name}");
+            }
+            Commands::Init { .. } | Commands::Daemon { .. } => unreachable!(),
+        }
+        Ok(())
+    })
+}
+
+fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
+    let vault = Vault::new(paths);
+    match command {
         Commands::Unlock { password } => {
             let secret = resolve_password(password, "Password or recovery key: ", false)?;
             vault.unlock(&secret)?;
@@ -137,9 +306,7 @@ fn run() -> anyhow::Result<()> {
         }
         Commands::Get { name } => {
             let payload = vault.get(&name)?;
-            // Write value only to stdout (no trailing noise on same stream for scripting)
             print!("{}", payload.value());
-            // Ensure newline when stdout is a TTY for readability
             if io::stdout().is_terminal() {
                 println!();
             }
@@ -161,6 +328,7 @@ fn run() -> anyhow::Result<()> {
             vault.rm(&name)?;
             println!("removed {name}");
         }
+        Commands::Init { .. } | Commands::Daemon { .. } => unreachable!(),
     }
     Ok(())
 }
@@ -177,7 +345,6 @@ fn resolve_password(
         return Ok(p);
     }
     if !io::stdin().is_terminal() {
-        // Non-interactive: read one line from stdin
         let mut s = String::new();
         io::stdin().read_line(&mut s)?;
         let s = s.trim_end_matches(['\r', '\n']).to_string();
@@ -203,7 +370,6 @@ fn resolve_password(
 
 fn read_secret_value() -> anyhow::Result<String> {
     if io::stdin().is_terminal() {
-        // Interactive: hidden prompt
         eprint!("Enter secret value (input hidden): ");
         let _ = io::stderr().flush();
         let v = rpassword::prompt_password("")?;
@@ -212,10 +378,8 @@ fn read_secret_value() -> anyhow::Result<String> {
         }
         return Ok(v);
     }
-    // Pipe: read all stdin
     let mut buf = String::new();
     io::stdin().read_to_string(&mut buf)?;
-    // Strip a single trailing newline commonly added by echo/pipes
     if buf.ends_with("\r\n") {
         buf.truncate(buf.len() - 2);
     } else if buf.ends_with('\n') {
@@ -228,3 +392,7 @@ fn read_secret_value() -> anyhow::Result<String> {
     }
     Ok(buf)
 }
+
+// silence unused import in some cfgs
+#[allow(dead_code)]
+fn _touch_describe(_: SecretDescribeResult) {}

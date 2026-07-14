@@ -11,4 +11,4 @@ pub use error::{Error, ErrorCode, Result};
 pub use paths::SmPaths;
 pub use session::Session;
 pub use types::{EntryMeta, SecretKind, SecretPayload};
-pub use vault::Vault;
+pub use vault::{Vault, VaultStatus};

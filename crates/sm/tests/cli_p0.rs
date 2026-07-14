@@ -7,7 +7,10 @@ use std::process::Command;
 use tempfile::tempdir;
 
 fn sm() -> assert_cmd::Command {
-    cargo_bin_cmd!("sm")
+    // P0 tests use local vault session without daemon for speed/isolation.
+    let mut c = cargo_bin_cmd!("sm");
+    c.env("SM_NO_DAEMON", "1");
+    c
 }
 
 #[test]

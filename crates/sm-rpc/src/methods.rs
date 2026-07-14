@@ -1,0 +1,62 @@
+/// Well-known JSON-RPC method names for sm daemon (P1 subset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Method {
+    RpcHello,
+    SessionUnlock,
+    SessionLock,
+    SessionStatus,
+    SecretList,
+    SecretDescribe,
+    SecretGet,
+    SecretSet,
+    SecretDelete,
+}
+
+pub const METHOD_NAMES: &[&str] = &[
+    "rpc.hello",
+    "session.unlock",
+    "session.lock",
+    "session.status",
+    "secret.list",
+    "secret.describe",
+    "secret.get",
+    "secret.set",
+    "secret.delete",
+];
+
+impl Method {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RpcHello => "rpc.hello",
+            Self::SessionUnlock => "session.unlock",
+            Self::SessionLock => "session.lock",
+            Self::SessionStatus => "session.status",
+            Self::SecretList => "secret.list",
+            Self::SecretDescribe => "secret.describe",
+            Self::SecretGet => "secret.get",
+            Self::SecretSet => "secret.set",
+            Self::SecretDelete => "secret.delete",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "rpc.hello" => Some(Self::RpcHello),
+            "session.unlock" => Some(Self::SessionUnlock),
+            "session.lock" => Some(Self::SessionLock),
+            "session.status" => Some(Self::SessionStatus),
+            "secret.list" => Some(Self::SecretList),
+            "secret.describe" => Some(Self::SecretDescribe),
+            "secret.get" => Some(Self::SecretGet),
+            "secret.set" => Some(Self::SecretSet),
+            "secret.delete" => Some(Self::SecretDelete),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Method {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}

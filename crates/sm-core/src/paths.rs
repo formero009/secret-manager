@@ -76,6 +76,24 @@ impl SmPaths {
         self.runtime_dir().join("session")
     }
 
+    pub fn socket_path(&self) -> PathBuf {
+        self.runtime_dir().join("smd.sock")
+    }
+
+    pub fn pid_file(&self) -> PathBuf {
+        self.runtime_dir().join("smd.pid")
+    }
+
+    /// Token authenticating the human CLI (0600).
+    pub fn human_token_file(&self) -> PathBuf {
+        self.runtime_dir().join("human.token")
+    }
+
+    /// Token authenticating agent clients (0600).
+    pub fn agent_token_file(&self) -> PathBuf {
+        self.runtime_dir().join("agent.token")
+    }
+
     pub fn is_initialized(&self) -> bool {
         self.manifest().is_file() && self.master_wrap().is_file()
     }

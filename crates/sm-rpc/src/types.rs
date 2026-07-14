@@ -1,0 +1,200 @@
+//! JSON-RPC 2.0 wire types and method params/results for P1.
+
+use serde::{Deserialize, Serialize};
+use sm_core::{EntryMeta, SecretKind};
+
+use crate::error::RpcError;
+use crate::permission::Principal;
+
+pub const JSONRPC_VERSION: &str = "2.0";
+
+/// Auth material sent with `rpc.hello` (and optionally echoed for one-shot).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthParams {
+    pub principal: Principal,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HelloResult {
+    pub principal: Principal,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnlockParams {
+    /// Password or recovery key (server tries both).
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub recovery_key: Option<String>,
+}
+
+impl UnlockParams {
+    pub fn secret(&self) -> Option<&str> {
+        self.password
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.recovery_key.as_deref().filter(|s| !s.is_empty()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionStatusResult {
+    pub unlocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+    pub principal: Principal,
+    pub initialized: bool,
+    pub home: String,
+    pub entry_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretListResult {
+    pub entries: Vec<SecretListEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretListEntry {
+    pub name: String,
+    pub kind: SecretKind,
+    #[serde(default)]
+    pub labels: Vec<String>,
+}
+
+impl From<&EntryMeta> for SecretListEntry {
+    fn from(m: &EntryMeta) -> Self {
+        Self {
+            name: m.name.clone(),
+            kind: m.kind,
+            labels: m.labels.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NameParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretDescribeResult {
+    pub name: String,
+    pub kind: SecretKind,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    pub id: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl From<&EntryMeta> for SecretDescribeResult {
+    fn from(m: &EntryMeta) -> Self {
+        Self {
+            name: m.name.clone(),
+            kind: m.kind,
+            labels: m.labels.clone(),
+            id: m.id.clone(),
+            created_at: m.created_at.to_rfc3339(),
+            updated_at: m.updated_at.to_rfc3339(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretGetResult {
+    pub kind: SecretKind,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretSetParams {
+    pub name: String,
+    pub kind: SecretKind,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretSetResult {
+    pub name: String,
+    pub kind: SecretKind,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OkResult {
+    pub ok: bool,
+}
+
+/// Incoming JSON-RPC request (line-delimited).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsonRpcRequest {
+    pub jsonrpc: String,
+    pub method: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+    pub id: serde_json::Value,
+}
+
+impl JsonRpcRequest {
+    pub fn new(id: impl Into<serde_json::Value>, method: &str, params: serde_json::Value) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.into(),
+            method: method.into(),
+            params,
+            id: id.into(),
+        }
+    }
+}
+
+/// Outgoing JSON-RPC response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsonRpcResponse {
+    pub jsonrpc: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<serde_json::Value>,
+    pub id: serde_json::Value,
+}
+
+impl JsonRpcResponse {
+    pub fn success(id: serde_json::Value, result: serde_json::Value) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.into(),
+            result: Some(result),
+            error: None,
+            id,
+        }
+    }
+
+    pub fn failure(id: serde_json::Value, err: &RpcError) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.into(),
+            result: None,
+            error: Some(err.to_jsonrpc_error()),
+            id,
+        }
+    }
+
+    pub fn sm_code(&self) -> Option<String> {
+        self.error
+            .as_ref()
+            .and_then(|e| e.get("data"))
+            .and_then(|d| d.get("sm_code"))
+            .and_then(|c| c.as_str())
+            .map(|s| s.to_string())
+    }
+}
+
+/// Parse sm_code from a JSON-RPC error response value.
+pub fn extract_sm_code(error: &serde_json::Value) -> Option<String> {
+    error
+        .get("data")
+        .and_then(|d| d.get("sm_code"))
+        .and_then(|c| c.as_str())
+        .map(|s| s.to_string())
+}
