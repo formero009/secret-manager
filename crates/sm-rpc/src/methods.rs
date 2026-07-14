@@ -17,6 +17,7 @@ pub enum Method {
     ProfileDelete,
     UseRun,
     UseSsh,
+    UseHttp,
 }
 
 pub const METHOD_NAMES: &[&str] = &[
@@ -35,6 +36,7 @@ pub const METHOD_NAMES: &[&str] = &[
     "profile.delete",
     "use.run",
     "use.ssh",
+    "use.http",
 ];
 
 impl Method {
@@ -55,6 +57,7 @@ impl Method {
             Self::ProfileDelete => "profile.delete",
             Self::UseRun => "use.run",
             Self::UseSsh => "use.ssh",
+            Self::UseHttp => "use.http",
         }
     }
 
@@ -75,6 +78,7 @@ impl Method {
             "profile.delete" => Some(Self::ProfileDelete),
             "use.run" => Some(Self::UseRun),
             "use.ssh" => Some(Self::UseSsh),
+            "use.http" => Some(Self::UseHttp),
             _ => None,
         }
     }

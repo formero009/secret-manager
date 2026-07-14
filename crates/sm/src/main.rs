@@ -12,8 +12,8 @@ use sm_core::{Error, ProfileAuth, SecretKind, SmPaths, Vault};
 use sm_rpc::{
     NameParams, OkResult, Principal, ProfileGetResult, ProfileListResult, ProfileSetParams,
     ProfileSetResult, SecretDescribeResult, SecretEnvBinding, SecretGetResult, SecretListResult,
-    SecretSetParams, SecretSetResult, SessionStatusResult, UnlockParams, UseRunParams, UseRunResult,
-    UseSshAuth, UseSshParams, UseSshResult,
+    SecretSetParams, SecretSetResult, SessionStatusResult, UnlockParams, UseHttpParams,
+    UseHttpResult, UseRunParams, UseRunResult, UseSshAuth, UseSshParams, UseSshResult,
 };
 
 #[derive(Parser, Debug)]
@@ -121,6 +121,30 @@ enum Commands {
         /// Remote command after `--`
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
+    },
+    /// HTTP request with server-side secret template expansion
+    Http {
+        /// HTTP method (default GET)
+        #[arg(long, default_value = "GET")]
+        method: String,
+        /// Request URL (may contain {{secret:name}} placeholders)
+        #[arg(long)]
+        url: String,
+        /// Header `Name: Value` (repeatable); value may contain {{secret:name}}
+        #[arg(long = "header", value_name = "Name: Value")]
+        headers: Vec<String>,
+        /// Request body string
+        #[arg(long)]
+        body: Option<String>,
+        /// Timeout milliseconds (default from policy, usually 30000)
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        /// Optional profile name (host allowlist)
+        #[arg(long, short = 'p')]
+        profile: Option<String>,
+        /// Emit JSON result
+        #[arg(long)]
+        json: bool,
     },
     /// Daemon lifecycle
     Daemon {
@@ -301,6 +325,19 @@ fn run_daemon_cmd(paths: SmPaths, cmd: DaemonCmd) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+
+fn parse_header_arg(spec: &str) -> anyhow::Result<(String, String)> {
+    let (name, value) = spec
+        .split_once(':')
+        .ok_or_else(|| Error::InvalidInput("--header expects 'Name: Value'".into()))?;
+    let name = name.trim();
+    let value = value.trim();
+    if name.is_empty() {
+        anyhow::bail!(Error::InvalidInput("header name must not be empty".into()));
+    }
+    Ok((name.to_string(), value.to_string()))
 }
 
 fn parse_with_bindings(specs: &[String]) -> anyhow::Result<Vec<SecretEnvBinding>> {
@@ -711,11 +748,69 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     }
                 }
             }
+            Commands::Http {
+                method,
+                url,
+                headers,
+                body,
+                timeout_ms,
+                profile,
+                json,
+            } => {
+                let mut header_map = std::collections::HashMap::new();
+                for h in headers {
+                    let (name, value) = parse_header_arg(&h)?;
+                    header_map.insert(name, value);
+                }
+                let params = UseHttpParams {
+                    method,
+                    url,
+                    headers: header_map,
+                    body,
+                    timeout_ms,
+                    profile,
+                };
+                let res: UseHttpResult = client
+                    .call("use.http", serde_json::to_value(params)?)
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("HTTP {}", res.status);
+                    if !res.headers.is_empty() {
+                        let mut keys: Vec<_> = res.headers.keys().collect();
+                        keys.sort();
+                        for k in keys {
+                            println!("{}: {}", k, res.headers.get(k).map(|s| s.as_str()).unwrap_or(""));
+                        }
+                        println!();
+                    }
+                    if !res.body.is_empty() {
+                        print!("{}", res.body);
+                        if !res.body.ends_with('\n') {
+                            println!();
+                        }
+                    }
+                    if res.timed_out {
+                        eprintln!("(timed out)");
+                    }
+                    if res.redacted {
+                        eprintln!("(output redacted)");
+                    }
+                    if res.timed_out {
+                        std::process::exit(124);
+                    }
+                    if !(200..300).contains(&res.status) {
+                        std::process::exit(1);
+                    }
+                }
+            }
             Commands::Init { .. } | Commands::Daemon { .. } => unreachable!(),
         }
         Ok(())
     })
 }
+
 
 fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
     let vault = Vault::new(paths);
@@ -774,9 +869,9 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 "sm run requires the daemon; unset SM_NO_DAEMON or use default RPC path"
             );
         }
-        Commands::Profile { .. } | Commands::Ssh { .. } => {
+        Commands::Profile { .. } | Commands::Ssh { .. } | Commands::Http { .. } => {
             anyhow::bail!(
-                "sm profile/ssh require the daemon; unset SM_NO_DAEMON or use default RPC path"
+                "sm profile/ssh/http require the daemon; unset SM_NO_DAEMON or use default RPC path"
             );
         }
         Commands::Init { .. } | Commands::Daemon { .. } => unreachable!(),

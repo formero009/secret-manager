@@ -350,3 +350,38 @@ pub struct UseSshResult {
     pub timed_out: bool,
 }
 
+// --- use.http (P5) ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UseHttpParams {
+    /// HTTP method (GET, POST, ...). Default GET.
+    #[serde(default = "default_http_method")]
+    pub method: String,
+    pub url: String,
+    /// Header map; values may contain `{{secret:name}}` templates (server-expanded).
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Optional saved HTTP profile name (host allowlist / defaults). MVP may ignore extras.
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+fn default_http_method() -> String {
+    "GET".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UseHttpResult {
+    pub status: u16,
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, String>,
+    pub body: String,
+    pub redacted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
+}
+

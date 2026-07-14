@@ -8,8 +8,10 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context};
 use fs_err as fs;
 use sm_actions::{
-    classify_ssh_failure, default_known_hosts, hop_label, redact_bytes, run_command, run_ssh,
-    RunSpec, SshAuthMaterial, SshHop, SshSpec, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS,
+    classify_ssh_failure, collect_all_refs, default_known_hosts, expand_request, hop_label,
+    host_from_url, redact_bytes, redact_str, run_command, run_http, run_ssh, HttpSpec, RunSpec,
+    SshAuthMaterial, SshHop, SshSpec, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_TIMEOUT_MS,
 };
 use sm_core::{
     audit_append, AuditEvent, Policy, ProfileAction, ProfileAuth, ProfileStore, SecretKind,
@@ -20,7 +22,8 @@ use sm_rpc::{
     OkResult, Principal, ProfileGetResult, ProfileListItem, ProfileListParams, ProfileListResult,
     ProfileSetParams, ProfileSetResult, RpcError, SecretDescribeResult, SecretGetResult,
     SecretListEntry, SecretListResult, SecretSetParams, SecretSetResult, SessionStatusResult,
-    UnlockParams, UseRunParams, UseRunResult, UseSshAuth, UseSshParams, UseSshResult,
+    UnlockParams, UseHttpParams, UseHttpResult, UseRunParams, UseRunResult, UseSshAuth,
+    UseSshParams, UseSshResult,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -342,6 +345,7 @@ async fn handle_method(
         }
         Method::UseRun => handle_use_run(state, principal, params).await,
         Method::UseSsh => handle_use_ssh(state, principal, params).await,
+        Method::UseHttp => handle_use_http(state, principal, params).await,
     }
 }
 
@@ -730,6 +734,175 @@ async fn handle_use_ssh(
         exit_code,
         stdout,
         stderr,
+        redacted,
+        timed_out: output.timed_out,
+    };
+    Ok(serde_json::to_value(result).unwrap())
+}
+
+
+async fn handle_use_http(
+    state: &Arc<Mutex<DaemonState>>,
+    principal: Principal,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let p: UseHttpParams = serde_json::from_value(params)
+        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+
+    if p.url.trim().is_empty() {
+        return Err(RpcError::invalid_params("url must not be empty"));
+    }
+    let method = if p.method.trim().is_empty() {
+        "GET".to_string()
+    } else {
+        p.method.trim().to_ascii_uppercase()
+    };
+
+    let (
+        expanded_url,
+        expanded_headers,
+        expanded_body,
+        secret_values,
+        secret_refs,
+        timeout_ms,
+        max_redirects,
+        host_for_audit,
+        paths,
+    ) = {
+        let st = state.lock().await;
+        if !st.vault.is_unlocked() {
+            return Err(RpcError::locked());
+        }
+
+        let policy = Policy::load(&st.paths).unwrap_or_default();
+
+        // Optional profile: only used for host allowlist metadata in MVP.
+        // Profiles are currently SSH-shaped; if name is set and exists, require host match profile.host
+        // when profile.action is http in the future. For now accept profile host as extra allowlist.
+        let mut profile_hosts: Option<Vec<String>> = None;
+        let mut profile_name: Option<String> = None;
+        if let Some(name) = p.profile.as_ref().filter(|s| !s.is_empty()) {
+            let store = ProfileStore::new(st.paths.clone());
+            match store.get(name) {
+                Ok(prof) => {
+                    profile_name = Some(name.clone());
+                    profile_hosts = Some(vec![prof.host.clone()]);
+                }
+                Err(sm_core::Error::NotFound(_)) => {
+                    return Err(RpcError::not_found(format!("profile not found: {name}")));
+                }
+                Err(e) => return Err(RpcError::from_core(&e)),
+            }
+        }
+        let _ = profile_name;
+
+        // Collect secret refs from templates BEFORE expansion (url may still contain placeholders;
+        // host policy uses host after expansion, but scheme/host should not embed secrets typically).
+        let refs = collect_all_refs(&p.url, &p.headers, p.body.as_deref());
+        let mut secret_map = HashMap::new();
+        let mut secret_values = Vec::new();
+        let mut secret_refs = Vec::new();
+        for name in &refs {
+            let payload = st.vault.get(name).map_err(|e| RpcError::from_core(&e))?;
+            let val = payload.value().to_string();
+            secret_values.push(val.clone());
+            secret_refs.push(name.clone());
+            secret_map.insert(name.clone(), val);
+        }
+
+        let (expanded_url, expanded_headers, expanded_body) =
+            expand_request(&p.url, &p.headers, p.body.as_deref(), &secret_map).map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("not found") {
+                    RpcError::not_found(msg)
+                } else {
+                    RpcError::invalid_params(msg)
+                }
+            })?;
+
+        let host = host_from_url(&expanded_url).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+
+        let profile_slice = profile_hosts.as_deref();
+        if let Err(msg) = policy.check_http_host(principal.to_policy(), &host, profile_slice) {
+            let _ = audit_append(
+                &st.paths,
+                &AuditEvent::new(principal.as_str(), "use.http")
+                    .with_secret_refs(secret_refs.clone())
+                    .with_host(&host)
+                    .with_result("policy_denied")
+                    .with_error_code("policy_denied"),
+            );
+            return Err(RpcError::policy_denied(msg));
+        }
+
+        let timeout_ms = p
+            .timeout_ms
+            .unwrap_or(policy.http.default_timeout_ms)
+            .max(1);
+        let max_redirects = policy.http.max_redirects;
+
+        (
+            expanded_url,
+            expanded_headers,
+            expanded_body,
+            secret_values,
+            secret_refs,
+            timeout_ms,
+            max_redirects,
+            host,
+            st.paths.clone(),
+        )
+    };
+
+    let output = run_http(HttpSpec {
+        method,
+        url: expanded_url,
+        headers: expanded_headers,
+        body: expanded_body,
+        timeout_ms,
+        max_redirects,
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+    })
+    .await
+    .map_err(|e| RpcError::exec_failed(e.to_string()))?;
+
+    // Redact known secrets from body and header values.
+    let (body, r_body) = redact_str(&output.body, &secret_values);
+    let mut headers = HashMap::new();
+    let mut r_hdr = false;
+    for (k, v) in output.headers {
+        let (rv, did) = redact_str(&v, &secret_values);
+        r_hdr |= did;
+        headers.insert(k, rv);
+    }
+    let redacted = r_body || r_hdr;
+    drop(secret_values);
+
+    let result_tag = if output.timed_out {
+        "timeout"
+    } else if (200..300).contains(&output.status) {
+        "ok"
+    } else {
+        "error"
+    };
+
+    let _ = audit_append(
+        &paths,
+        &AuditEvent::new(principal.as_str(), "use.http")
+            .with_secret_refs(secret_refs)
+            .with_host(host_for_audit)
+            .with_result(result_tag)
+            .with_exit_code(if output.timed_out {
+                None
+            } else {
+                Some(output.status as i32)
+            }),
+    );
+
+    let result = UseHttpResult {
+        status: output.status,
+        headers,
+        body,
         redacted,
         timed_out: output.timed_out,
     };

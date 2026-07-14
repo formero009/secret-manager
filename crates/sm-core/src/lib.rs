@@ -13,7 +13,7 @@ pub mod vault;
 pub use audit::{append as audit_append, AuditEvent};
 pub use error::{Error, ErrorCode, Result};
 pub use paths::SmPaths;
-pub use policy::{Policy, PolicyPrincipal, DEFAULT_POLICY_JSON};
+pub use policy::{HttpPolicy, Policy, PolicyPrincipal, DEFAULT_POLICY_JSON};
 pub use profile::{
     JumpHop, ProfileAction, ProfileAuth, ProfileListEntry, ProfileStore, SshOptions, SshProfile,
     SshProfileInput,

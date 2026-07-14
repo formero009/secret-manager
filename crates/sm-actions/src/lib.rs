@@ -1,9 +1,14 @@
-//! Action executors for sm (P2: use.run; P3: use.ssh + redaction).
+//! Action executors for sm (P2: use.run; P3/P4: use.ssh; P5: use.http).
 
+pub mod http;
 pub mod redact;
 pub mod run;
 pub mod ssh;
 
+pub use http::{
+    collect_all_refs, collect_secret_refs, expand_request, expand_templates, host_from_url,
+    run_http, HttpOutput, HttpSpec, DEFAULT_HTTP_TIMEOUT_MS, DEFAULT_MAX_BODY_BYTES,
+};
 pub use redact::{redact_bytes, redact_str, REDACTED};
 pub use run::{run_command, RunOutput, RunSpec, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS};
 pub use ssh::{

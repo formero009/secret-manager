@@ -50,6 +50,7 @@ pub fn allowed(principal: Principal, method: Method) -> bool {
         | Method::SecretDescribe
         | Method::UseRun
         | Method::UseSsh
+        | Method::UseHttp
         | Method::ProfileList
         | Method::ProfileGet => true,
         Method::SessionUnlock | Method::SessionLock => principal == Principal::Human,
@@ -91,13 +92,14 @@ mod tests {
     }
 
     #[test]
-    fn agent_can_list_describe_status_run_ssh_profile_meta() {
+    fn agent_can_list_describe_status_run_ssh_http_profile_meta() {
         assert!(allowed(Principal::Agent, Method::SecretList));
         assert!(allowed(Principal::Agent, Method::SecretDescribe));
         assert!(allowed(Principal::Agent, Method::SessionStatus));
         assert!(allowed(Principal::Agent, Method::RpcHello));
         assert!(allowed(Principal::Agent, Method::UseRun));
         assert!(allowed(Principal::Agent, Method::UseSsh));
+        assert!(allowed(Principal::Agent, Method::UseHttp));
         assert!(allowed(Principal::Agent, Method::ProfileList));
         assert!(allowed(Principal::Agent, Method::ProfileGet));
     }
@@ -119,6 +121,7 @@ mod tests {
             Method::ProfileDelete,
             Method::UseRun,
             Method::UseSsh,
+            Method::UseHttp,
         ] {
             assert!(allowed(Principal::Human, m), "{m:?}");
         }
