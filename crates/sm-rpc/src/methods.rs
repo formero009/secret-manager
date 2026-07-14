@@ -11,7 +11,12 @@ pub enum Method {
     SecretGet,
     SecretSet,
     SecretDelete,
+    ProfileList,
+    ProfileGet,
+    ProfileSet,
+    ProfileDelete,
     UseRun,
+    UseSsh,
 }
 
 pub const METHOD_NAMES: &[&str] = &[
@@ -24,7 +29,12 @@ pub const METHOD_NAMES: &[&str] = &[
     "secret.get",
     "secret.set",
     "secret.delete",
+    "profile.list",
+    "profile.get",
+    "profile.set",
+    "profile.delete",
     "use.run",
+    "use.ssh",
 ];
 
 impl Method {
@@ -39,7 +49,12 @@ impl Method {
             Self::SecretGet => "secret.get",
             Self::SecretSet => "secret.set",
             Self::SecretDelete => "secret.delete",
+            Self::ProfileList => "profile.list",
+            Self::ProfileGet => "profile.get",
+            Self::ProfileSet => "profile.set",
+            Self::ProfileDelete => "profile.delete",
             Self::UseRun => "use.run",
+            Self::UseSsh => "use.ssh",
         }
     }
 
@@ -54,7 +69,12 @@ impl Method {
             "secret.get" => Some(Self::SecretGet),
             "secret.set" => Some(Self::SecretSet),
             "secret.delete" => Some(Self::SecretDelete),
+            "profile.list" => Some(Self::ProfileList),
+            "profile.get" => Some(Self::ProfileGet),
+            "profile.set" => Some(Self::ProfileSet),
+            "profile.delete" => Some(Self::ProfileDelete),
             "use.run" => Some(Self::UseRun),
+            "use.ssh" => Some(Self::UseSsh),
             _ => None,
         }
     }

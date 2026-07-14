@@ -45,13 +45,18 @@ impl std::fmt::Display for Principal {
 pub fn allowed(principal: Principal, method: Method) -> bool {
     match method {
         Method::RpcHello => true,
-        Method::SessionStatus | Method::SecretList | Method::SecretDescribe | Method::UseRun => {
-            true
-        }
+        Method::SessionStatus
+        | Method::SecretList
+        | Method::SecretDescribe
+        | Method::UseRun
+        | Method::UseSsh
+        | Method::ProfileList
+        | Method::ProfileGet => true,
         Method::SessionUnlock | Method::SessionLock => principal == Principal::Human,
         Method::SecretGet | Method::SecretSet | Method::SecretDelete => {
             principal == Principal::Human
         }
+        Method::ProfileSet | Method::ProfileDelete => principal == Principal::Human,
     }
 }
 
@@ -81,15 +86,20 @@ mod tests {
         assert!(!allowed(Principal::Agent, Method::SecretDelete));
         assert!(!allowed(Principal::Agent, Method::SessionUnlock));
         assert!(!allowed(Principal::Agent, Method::SessionLock));
+        assert!(!allowed(Principal::Agent, Method::ProfileSet));
+        assert!(!allowed(Principal::Agent, Method::ProfileDelete));
     }
 
     #[test]
-    fn agent_can_list_describe_status_run() {
+    fn agent_can_list_describe_status_run_ssh_profile_meta() {
         assert!(allowed(Principal::Agent, Method::SecretList));
         assert!(allowed(Principal::Agent, Method::SecretDescribe));
         assert!(allowed(Principal::Agent, Method::SessionStatus));
         assert!(allowed(Principal::Agent, Method::RpcHello));
         assert!(allowed(Principal::Agent, Method::UseRun));
+        assert!(allowed(Principal::Agent, Method::UseSsh));
+        assert!(allowed(Principal::Agent, Method::ProfileList));
+        assert!(allowed(Principal::Agent, Method::ProfileGet));
     }
 
     #[test]
@@ -103,7 +113,12 @@ mod tests {
             Method::SecretGet,
             Method::SecretSet,
             Method::SecretDelete,
+            Method::ProfileList,
+            Method::ProfileGet,
+            Method::ProfileSet,
+            Method::ProfileDelete,
             Method::UseRun,
+            Method::UseSsh,
         ] {
             assert!(allowed(Principal::Human, m), "{m:?}");
         }
@@ -112,6 +127,8 @@ mod tests {
     #[test]
     fn check_returns_permission_denied() {
         let err = check(Principal::Agent, Method::SecretGet).unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::PermissionDenied);
+        let err = check(Principal::Agent, Method::ProfileSet).unwrap_err();
         assert_eq!(err.code, RpcErrorCode::PermissionDenied);
     }
 }

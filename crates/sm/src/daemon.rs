@@ -7,13 +7,20 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Context};
 use fs_err as fs;
-use sm_actions::{redact_bytes, run_command, RunSpec, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS};
-use sm_core::{audit_append, AuditEvent, Policy, SecretKind, SmPaths, Vault};
+use sm_actions::{
+    default_known_hosts, redact_bytes, run_command, run_ssh, RunSpec, SshAuthMaterial, SshHop,
+    SshSpec, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS, JUMPS_NOT_IMPLEMENTED,
+};
+use sm_core::{
+    audit_append, AuditEvent, Policy, ProfileAction, ProfileAuth, ProfileStore, SecretKind,
+    SmPaths, SshProfileInput, Vault,
+};
 use sm_rpc::{
     allowed, AuthParams, HelloResult, JsonRpcRequest, JsonRpcResponse, Method, NameParams,
-    OkResult, Principal, RpcError, SecretDescribeResult, SecretGetResult, SecretListEntry,
-    SecretListResult, SecretSetParams, SecretSetResult, SessionStatusResult, UnlockParams,
-    UseRunParams, UseRunResult,
+    OkResult, Principal, ProfileGetResult, ProfileListItem, ProfileListParams, ProfileListResult,
+    ProfileSetParams, ProfileSetResult, RpcError, SecretDescribeResult, SecretGetResult,
+    SecretListEntry, SecretListResult, SecretSetParams, SecretSetResult, SessionStatusResult,
+    UnlockParams, UseRunParams, UseRunResult, UseSshAuth, UseSshParams, UseSshResult,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -269,7 +276,72 @@ async fn handle_method(
             st.vault.rm(&p.name).map_err(|e| RpcError::from_core(&e))?;
             Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
         }
+        Method::ProfileList => {
+            let st = state.lock().await;
+            let p: ProfileListParams = serde_json::from_value(params).unwrap_or(ProfileListParams {
+                action: None,
+            });
+            let filter = match p.action.as_deref() {
+                None | Some("") => None,
+                Some(a) => Some(
+                    ProfileAction::parse(a)
+                        .ok_or_else(|| RpcError::invalid_params(format!("unknown action: {a}")))?,
+                ),
+            };
+            let store = ProfileStore::new(st.paths.clone());
+            let profiles = store.list(filter).map_err(|e| RpcError::from_core(&e))?;
+            let result = ProfileListResult {
+                profiles: profiles.iter().map(ProfileListItem::from).collect(),
+            };
+            Ok(serde_json::to_value(result).unwrap())
+        }
+        Method::ProfileGet => {
+            let st = state.lock().await;
+            let p: NameParams = serde_json::from_value(params)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            let store = ProfileStore::new(st.paths.clone());
+            let profile = store.get(&p.name).map_err(|e| match e {
+                sm_core::Error::NotFound(n) => RpcError::not_found(n),
+                other => RpcError::from_core(&other),
+            })?;
+            Ok(serde_json::to_value(ProfileGetResult { profile }).unwrap())
+        }
+        Method::ProfileSet => {
+            let st = state.lock().await;
+            let p: ProfileSetParams = serde_json::from_value(params)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            let store = ProfileStore::new(st.paths.clone());
+            let profile = store
+                .set(SshProfileInput {
+                    name: p.name,
+                    host: p.host,
+                    port: p.port,
+                    user: p.user,
+                    auth: p.auth,
+                    jumps: p.jumps,
+                    options: p.options,
+                })
+                .map_err(|e| RpcError::from_core(&e))?;
+            let result = ProfileSetResult {
+                name: profile.name,
+                id: profile.id,
+                action: profile.action.as_str().into(),
+            };
+            Ok(serde_json::to_value(result).unwrap())
+        }
+        Method::ProfileDelete => {
+            let st = state.lock().await;
+            let p: NameParams = serde_json::from_value(params)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            let store = ProfileStore::new(st.paths.clone());
+            store.delete(&p.name).map_err(|e| match e {
+                sm_core::Error::NotFound(n) => RpcError::not_found(n),
+                other => RpcError::from_core(&other),
+            })?;
+            Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
+        }
         Method::UseRun => handle_use_run(state, principal, params).await,
+        Method::UseSsh => handle_use_ssh(state, principal, params).await,
     }
 }
 
@@ -383,6 +455,212 @@ async fn handle_use_run(
     );
 
     let result = UseRunResult {
+        exit_code,
+        stdout,
+        stderr,
+        redacted,
+        timed_out: output.timed_out,
+    };
+    Ok(serde_json::to_value(result).unwrap())
+}
+
+
+fn profile_auth_to_use(auth: &ProfileAuth) -> UseSshAuth {
+    match auth {
+        ProfileAuth::Password { secret } => UseSshAuth::Password {
+            secret: secret.clone(),
+        },
+        ProfileAuth::PrivateKey { secret } => UseSshAuth::PrivateKey {
+            secret: secret.clone(),
+        },
+    }
+}
+
+fn resolve_auth_material(
+    vault: &Vault,
+    auth: &UseSshAuth,
+) -> Result<(SshAuthMaterial, String, String), RpcError> {
+    let (secret_name, want_key) = match auth {
+        UseSshAuth::Password { secret } => (secret.as_str(), false),
+        UseSshAuth::PrivateKey { secret } => (secret.as_str(), true),
+    };
+    let payload = vault.get(secret_name).map_err(|e| RpcError::from_core(&e))?;
+    let value = payload.value().to_string();
+    let material = if want_key {
+        SshAuthMaterial::PrivateKey { pem: value.clone() }
+    } else {
+        SshAuthMaterial::Password(value.clone())
+    };
+    Ok((material, secret_name.to_string(), value))
+}
+
+async fn handle_use_ssh(
+    state: &Arc<Mutex<DaemonState>>,
+    principal: Principal,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let p: UseSshParams = serde_json::from_value(params)
+        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+
+    if p.command.is_empty() {
+        return Err(RpcError::invalid_params("command must not be empty"));
+    }
+    if p.allocate_tty == Some(true) {
+        return Err(RpcError::invalid_params(
+            "allocate_tty is not supported in P3 (remote command only)",
+        ));
+    }
+
+    let (
+        host,
+        port,
+        user,
+        material,
+        profile_name,
+        secret_values,
+        secret_refs,
+        timeout_ms,
+        paths,
+        strict,
+        tmp_dir,
+        askpass_helper,
+    ) = {
+        let st = state.lock().await;
+        if !st.vault.is_unlocked() {
+            return Err(RpcError::locked());
+        }
+
+        let (host, port, user, auth, profile_name, strict) =
+            if let Some(name) = p.profile.as_ref().filter(|s| !s.is_empty()) {
+                let store = ProfileStore::new(st.paths.clone());
+                let profile = store.get(name).map_err(|e| match e {
+                    sm_core::Error::NotFound(n) => RpcError::not_found(n),
+                    other => RpcError::from_core(&other),
+                })?;
+                if !profile.jumps.is_empty() {
+                    let _ = audit_append(
+                        &st.paths,
+                        &AuditEvent::new(principal.as_str(), "use.ssh")
+                            .with_profile(name.clone())
+                            .with_host(profile.host.clone())
+                            .with_result("error")
+                            .with_error_code("invalid_params"),
+                    );
+                    return Err(RpcError::invalid_params(JUMPS_NOT_IMPLEMENTED));
+                }
+                (
+                    profile.host.clone(),
+                    profile.port,
+                    profile.user.clone(),
+                    profile_auth_to_use(&profile.auth),
+                    Some(name.clone()),
+                    profile.options.strict_host_key_checking.clone(),
+                )
+            } else {
+                let host = p
+                    .host
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| RpcError::invalid_params("profile or host required"))?;
+                let user = p
+                    .user
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| RpcError::invalid_params("user required for ad-hoc ssh"))?;
+                let auth = p
+                    .auth
+                    .clone()
+                    .ok_or_else(|| RpcError::invalid_params("auth required for ad-hoc ssh"))?;
+                if !p.jumps.is_empty() {
+                    return Err(RpcError::invalid_params(JUMPS_NOT_IMPLEMENTED));
+                }
+                (
+                    host,
+                    p.port.unwrap_or(22),
+                    user,
+                    auth,
+                    None,
+                    "accept-new".to_string(),
+                )
+            };
+
+        let (material, secret_ref, secret_value) = resolve_auth_material(&st.vault, &auth)?;
+        let secret_values = vec![secret_value];
+        let secret_refs = vec![secret_ref];
+
+        let timeout_ms = p.timeout_ms.unwrap_or(120_000);
+        let tmp_dir = st.paths.runtime_dir().join("tmp");
+        let _ = fs::create_dir_all(&tmp_dir);
+        let askpass_helper = std::env::current_exe().map_err(|e| {
+            RpcError::new(
+                sm_rpc::RpcErrorCode::Internal,
+                format!("current_exe: {e}"),
+            )
+        })?;
+
+        (
+            host,
+            port,
+            user,
+            material,
+            profile_name,
+            secret_values,
+            secret_refs,
+            timeout_ms,
+            st.paths.clone(),
+            strict,
+            tmp_dir,
+            askpass_helper,
+        )
+    };
+
+    let spec = SshSpec {
+        target: SshHop {
+            host: host.clone(),
+            port,
+            user,
+            auth: material,
+        },
+        jumps: vec![],
+        command: p.command.clone(),
+        timeout_ms,
+        max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        ssh_bin: "ssh".into(),
+        known_hosts: default_known_hosts(),
+        tmp_dir,
+        askpass_helper,
+        strict_host_key_checking: strict,
+    };
+
+    let output = run_ssh(spec)
+        .await
+        .map_err(|e| RpcError::exec_failed(e.to_string()))?;
+
+    let (stdout, r1) = redact_bytes(&output.stdout, &secret_values);
+    let (stderr, r2) = redact_bytes(&output.stderr, &secret_values);
+    let redacted = r1 || r2;
+    drop(secret_values);
+
+    let exit_code = output.exit_code;
+    let result_tag = if output.timed_out {
+        "timeout"
+    } else if exit_code == Some(0) {
+        "ok"
+    } else {
+        "error"
+    };
+
+    let mut ev = AuditEvent::new(principal.as_str(), "use.ssh")
+        .with_secret_refs(secret_refs)
+        .with_host(host)
+        .with_exit_code(exit_code)
+        .with_result(result_tag);
+    if let Some(pn) = profile_name {
+        ev = ev.with_profile(pn);
+    }
+    let _ = audit_append(&paths, &ev);
+
+    let result = UseSshResult {
         exit_code,
         stdout,
         stderr,

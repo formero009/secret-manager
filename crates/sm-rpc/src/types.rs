@@ -228,3 +228,125 @@ pub struct UseRunResult {
     pub timed_out: bool,
 }
 
+// --- profile.* + use.ssh (P3) ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileListParams {
+    #[serde(default)]
+    pub action: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileListResult {
+    pub profiles: Vec<ProfileListItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileListItem {
+    pub name: String,
+    pub action: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub auth_type: String,
+    pub secret_ref: String,
+    pub jump_count: usize,
+}
+
+impl From<&sm_core::SshProfile> for ProfileListItem {
+    fn from(p: &sm_core::SshProfile) -> Self {
+        Self {
+            name: p.name.clone(),
+            action: p.action.as_str().to_string(),
+            host: p.host.clone(),
+            port: p.port,
+            user: p.user.clone(),
+            auth_type: p.auth.auth_type().to_string(),
+            secret_ref: p.auth.secret_ref().to_string(),
+            jump_count: p.jumps.len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileGetResult {
+    pub profile: sm_core::SshProfile,
+}
+
+/// profile.set params: either full profile object or SshProfileInput fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileSetParams {
+    pub name: String,
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub user: String,
+    pub auth: sm_core::ProfileAuth,
+    #[serde(default)]
+    pub jumps: Vec<sm_core::JumpHop>,
+    #[serde(default)]
+    pub options: sm_core::SshOptions,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileSetResult {
+    pub name: String,
+    pub id: String,
+    pub action: String,
+}
+
+/// Ad-hoc auth in use.ssh params.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UseSshAuth {
+    Password { secret: String },
+    PrivateKey { secret: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UseSshJump {
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub user: String,
+    pub auth: UseSshAuth,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UseSshParams {
+    /// Saved profile name (preferred).
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Ad-hoc target when profile is absent.
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub auth: Option<UseSshAuth>,
+    #[serde(default)]
+    pub jumps: Vec<UseSshJump>,
+    /// Remote command argv (required).
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub allocate_tty: Option<bool>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UseSshResult {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub redacted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
+}
+

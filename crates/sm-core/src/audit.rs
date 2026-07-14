@@ -18,6 +18,10 @@ pub struct AuditEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argv0: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
@@ -33,6 +37,8 @@ impl AuditEvent {
             method: method.to_string(),
             secret_refs: Vec::new(),
             argv0: None,
+            profile: None,
+            host: None,
             exit_code: None,
             result: None,
             error_code: None,
@@ -46,6 +52,16 @@ impl AuditEvent {
 
     pub fn with_argv0(mut self, argv0: impl Into<String>) -> Self {
         self.argv0 = Some(argv0.into());
+        self
+    }
+
+    pub fn with_profile(mut self, profile: impl Into<String>) -> Self {
+        self.profile = Some(profile.into());
+        self
+    }
+
+    pub fn with_host(mut self, host: impl Into<String>) -> Self {
+        self.host = Some(host.into());
         self
     }
 
@@ -75,7 +91,6 @@ pub fn append_to_path(path: &Path, event: &AuditEvent) -> Result<()> {
     }
     let line = serde_json::to_string(event)
         .map_err(|e| Error::Internal(format!("audit encode: {e}")))?;
-    // Ensure no accidental secret field names we know about — callers must not put values.
     let mut f = fs_err::OpenOptions::new()
         .create(true)
         .append(true)
