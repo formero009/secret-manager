@@ -246,7 +246,7 @@ fn agent_can_list_profile_but_not_set_or_get_secret() {
 }
 
 #[test]
-fn use_ssh_rejects_jumps_and_empty_command() {
+fn use_ssh_accepts_jumps_schema_and_rejects_empty_command() {
     let dir = tempdir().unwrap();
     let home = dir.path();
     setup_unlocked(home);
@@ -288,6 +288,7 @@ fn use_ssh_rejects_jumps_and_empty_command() {
     let human_token = std::fs::read_to_string(home.join("runtime/human.token")).unwrap();
     let human_token = human_token.trim();
 
+    // P4: jumps are executed (will fail to connect to fake hosts) — must not hard-reject.
     let resp = rpc_call(
         &sock,
         "human",
@@ -299,12 +300,13 @@ fn use_ssh_rejects_jumps_and_empty_command() {
             "timeout_ms": 3000
         }),
     );
-    assert!(resp.get("error").is_some(), "{resp}");
-    let msg = resp["error"]["message"].as_str().unwrap_or("");
+    let body = resp.to_string();
     assert!(
-        msg.contains("jump not implemented") || resp["error"]["data"]["sm_code"] == "invalid_params",
-        "{resp}"
+        !body.contains("jump not implemented"),
+        "jumps must be implemented: {resp}"
     );
+    assert!(!body.contains("p3-ssh-password-secret"), "{resp}");
+    assert!(!body.contains("FAKE_P3_KEY"), "{resp}");
 
     let empty = rpc_call(
         &sock,

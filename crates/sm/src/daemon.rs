@@ -8,8 +8,8 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context};
 use fs_err as fs;
 use sm_actions::{
-    default_known_hosts, redact_bytes, run_command, run_ssh, RunSpec, SshAuthMaterial, SshHop,
-    SshSpec, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS, JUMPS_NOT_IMPLEMENTED,
+    classify_ssh_failure, default_known_hosts, hop_label, redact_bytes, run_command, run_ssh,
+    RunSpec, SshAuthMaterial, SshHop, SshSpec, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS,
 };
 use sm_core::{
     audit_append, AuditEvent, Policy, ProfileAction, ProfileAuth, ProfileStore, SecretKind,
@@ -507,15 +507,13 @@ async fn handle_use_ssh(
     }
     if p.allocate_tty == Some(true) {
         return Err(RpcError::invalid_params(
-            "allocate_tty is not supported in P3 (remote command only)",
+            "allocate_tty is not supported (remote command only)",
         ));
     }
 
     let (
-        host,
-        port,
-        user,
-        material,
+        target_hop,
+        jump_hops,
         profile_name,
         secret_values,
         secret_refs,
@@ -524,35 +522,39 @@ async fn handle_use_ssh(
         strict,
         tmp_dir,
         askpass_helper,
+        host_for_audit,
+        jump_hosts_meta,
     ) = {
         let st = state.lock().await;
         if !st.vault.is_unlocked() {
             return Err(RpcError::locked());
         }
 
-        let (host, port, user, auth, profile_name, strict) =
+        let (host, port, user, auth, jump_auths, profile_name, strict) =
             if let Some(name) = p.profile.as_ref().filter(|s| !s.is_empty()) {
                 let store = ProfileStore::new(st.paths.clone());
                 let profile = store.get(name).map_err(|e| match e {
                     sm_core::Error::NotFound(n) => RpcError::not_found(n),
                     other => RpcError::from_core(&other),
                 })?;
-                if !profile.jumps.is_empty() {
-                    let _ = audit_append(
-                        &st.paths,
-                        &AuditEvent::new(principal.as_str(), "use.ssh")
-                            .with_profile(name.clone())
-                            .with_host(profile.host.clone())
-                            .with_result("error")
-                            .with_error_code("invalid_params"),
-                    );
-                    return Err(RpcError::invalid_params(JUMPS_NOT_IMPLEMENTED));
-                }
+                let jump_auths: Vec<(String, u16, String, UseSshAuth)> = profile
+                    .jumps
+                    .iter()
+                    .map(|j| {
+                        (
+                            j.host.clone(),
+                            j.port,
+                            j.user.clone(),
+                            profile_auth_to_use(&j.auth),
+                        )
+                    })
+                    .collect();
                 (
                     profile.host.clone(),
                     profile.port,
                     profile.user.clone(),
                     profile_auth_to_use(&profile.auth),
+                    jump_auths,
                     Some(name.clone()),
                     profile.options.strict_host_key_checking.clone(),
                 )
@@ -571,22 +573,69 @@ async fn handle_use_ssh(
                     .auth
                     .clone()
                     .ok_or_else(|| RpcError::invalid_params("auth required for ad-hoc ssh"))?;
-                if !p.jumps.is_empty() {
-                    return Err(RpcError::invalid_params(JUMPS_NOT_IMPLEMENTED));
-                }
+                let jump_auths: Vec<(String, u16, String, UseSshAuth)> = p
+                    .jumps
+                    .iter()
+                    .map(|j| (j.host.clone(), j.port, j.user.clone(), j.auth.clone()))
+                    .collect();
                 (
                     host,
                     p.port.unwrap_or(22),
                     user,
                     auth,
+                    jump_auths,
                     None,
                     "accept-new".to_string(),
                 )
             };
 
+        let mut secret_values = Vec::new();
+        let mut secret_refs = Vec::new();
+        let mut jump_hops = Vec::with_capacity(jump_auths.len());
+        let mut jump_hosts_meta = Vec::with_capacity(jump_auths.len());
+
+        for (i, (jhost, jport, juser, jauth)) in jump_auths.into_iter().enumerate() {
+            if jhost.is_empty() || juser.is_empty() {
+                return Err(RpcError::invalid_params(format!(
+                    "jumps[{i}] host and user are required"
+                )));
+            }
+            let (material, secret_ref, secret_value) = resolve_auth_material(&st.vault, &jauth)
+                .map_err(|e| {
+                    // Annotate hop without leaking secret.
+                    let mut err = RpcError::new(
+                        e.code,
+                        format!(
+                            "failed to resolve auth for jump[{i}] ({juser}@{jhost}): {}",
+                            e.message
+                        ),
+                    );
+                    if let Some(data) = e.data {
+                        err = err.with_data(data);
+                    }
+                    err
+                })?;
+            secret_values.push(secret_value);
+            secret_refs.push(secret_ref);
+            jump_hosts_meta.push(format!("{juser}@{jhost}:{jport}"));
+            jump_hops.push(SshHop {
+                host: jhost,
+                port: jport,
+                user: juser,
+                auth: material,
+            });
+        }
+
         let (material, secret_ref, secret_value) = resolve_auth_material(&st.vault, &auth)?;
-        let secret_values = vec![secret_value];
-        let secret_refs = vec![secret_ref];
+        secret_values.push(secret_value);
+        secret_refs.push(secret_ref);
+
+        let target_hop = SshHop {
+            host: host.clone(),
+            port,
+            user,
+            auth: material,
+        };
 
         let timeout_ms = p.timeout_ms.unwrap_or(120_000);
         let tmp_dir = st.paths.runtime_dir().join("tmp");
@@ -599,10 +648,8 @@ async fn handle_use_ssh(
         })?;
 
         (
-            host,
-            port,
-            user,
-            material,
+            target_hop,
+            jump_hops,
             profile_name,
             secret_values,
             secret_refs,
@@ -611,17 +658,20 @@ async fn handle_use_ssh(
             strict,
             tmp_dir,
             askpass_helper,
+            host,
+            jump_hosts_meta,
         )
     };
 
+    let hop_labels: Vec<String> = jump_hops
+        .iter()
+        .map(hop_label)
+        .chain(std::iter::once(hop_label(&target_hop)))
+        .collect();
+
     let spec = SshSpec {
-        target: SshHop {
-            host: host.clone(),
-            port,
-            user,
-            auth: material,
-        },
-        jumps: vec![],
+        target: target_hop,
+        jumps: jump_hops,
         command: p.command.clone(),
         timeout_ms,
         max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
@@ -632,14 +682,29 @@ async fn handle_use_ssh(
         strict_host_key_checking: strict,
     };
 
-    let output = run_ssh(spec)
-        .await
-        .map_err(|e| RpcError::exec_failed(e.to_string()))?;
+    let output = run_ssh(spec).await.map_err(|e| {
+        // Never include secret material; classify if message looks like stage info.
+        let msg = e.to_string();
+        let stage = classify_ssh_failure(&msg, &hop_labels);
+        RpcError::exec_failed(if stage == "ssh failed" {
+            msg
+        } else {
+            format!("{stage}: {msg}")
+        })
+    })?;
 
     let (stdout, r1) = redact_bytes(&output.stdout, &secret_values);
-    let (stderr, r2) = redact_bytes(&output.stderr, &secret_values);
+    let (mut stderr, r2) = redact_bytes(&output.stderr, &secret_values);
     let redacted = r1 || r2;
     drop(secret_values);
+
+    // If failed, prefix stage hint (no secrets) for operator diagnosis.
+    if output.exit_code != Some(0) && !output.timed_out {
+        let stage = classify_ssh_failure(&stderr, &hop_labels);
+        if !stderr.contains("ssh failed at") && stage != "ssh failed" {
+            stderr = format!("{stage}\n{stderr}");
+        }
+    }
 
     let exit_code = output.exit_code;
     let result_tag = if output.timed_out {
@@ -652,7 +717,8 @@ async fn handle_use_ssh(
 
     let mut ev = AuditEvent::new(principal.as_str(), "use.ssh")
         .with_secret_refs(secret_refs)
-        .with_host(host)
+        .with_host(host_for_audit)
+        .with_jumps(jump_hosts_meta)
         .with_exit_code(exit_code)
         .with_result(result_tag);
     if let Some(pn) = profile_name {

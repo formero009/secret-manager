@@ -21,6 +21,9 @@ pub struct AuditEvent {
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// Jump hop labels (`user@host:port`), never secrets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jumps: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,6 +42,7 @@ impl AuditEvent {
             argv0: None,
             profile: None,
             host: None,
+            jumps: Vec::new(),
             exit_code: None,
             result: None,
             error_code: None,
@@ -62,6 +66,11 @@ impl AuditEvent {
 
     pub fn with_host(mut self, host: impl Into<String>) -> Self {
         self.host = Some(host.into());
+        self
+    }
+
+    pub fn with_jumps(mut self, jumps: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.jumps = jumps.into_iter().map(|s| s.into()).collect();
         self
     }
 

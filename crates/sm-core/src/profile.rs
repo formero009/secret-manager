@@ -66,7 +66,7 @@ impl ProfileAuth {
     }
 }
 
-/// One hop in a ProxyJump chain (schema reserved; execution may be P4).
+/// One hop in a ProxyJump chain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JumpHop {
     pub host: String,
@@ -110,7 +110,7 @@ pub struct SshProfile {
     pub port: u16,
     pub user: String,
     pub auth: ProfileAuth,
-    /// Ordered jump chain (P3 may reject non-empty at exec time).
+    /// Ordered jump chain (jump0 → … → target). Executed by use.ssh (P4).
     #[serde(default)]
     pub jumps: Vec<JumpHop>,
     #[serde(default)]

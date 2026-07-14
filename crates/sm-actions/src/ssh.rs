@@ -1,9 +1,12 @@
 //! SSH remote-command executor via system OpenSSH client.
 //!
 //! Password: never in argv — `SSH_ASKPASS` + `SSH_ASKPASS_REQUIRE=force`.
-//! Private key: temp 0600 file + `ssh -i`, deleted after use.
+//! Multi-password: askpass looks up by host/user from a 0600 map file (cleaned after).
+//! Private key: temp 0600 file(s) + `ssh -i` / config IdentityFile, deleted after use.
+//! Jumps: OpenSSH ProxyJump (`-J`) + multi IdentityFile; mixed auth supported.
 //! Host keys: user `~/.ssh/known_hosts`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -38,7 +41,7 @@ pub struct SshHop {
 pub struct SshSpec {
     /// Final target.
     pub target: SshHop,
-    /// Jump chain (empty for direct). P3 may reject non-empty before call.
+    /// Jump chain (ordered: jump0 → jump1 → … → target).
     pub jumps: Vec<SshHop>,
     /// Remote command argv (required; non-interactive).
     pub command: Vec<String>,
@@ -63,29 +66,75 @@ pub struct SshArgvPlan {
     pub args: Vec<String>,
     /// Env keys we will set (values may be secret — not included here except names).
     pub env_keys: Vec<String>,
-    /// Whether a temp identity file will be created.
+    /// Whether any temp identity file will be created.
     pub uses_identity_file: bool,
     /// Whether askpass will be used.
     pub uses_askpass: bool,
+    /// Number of private-key hops (identity files).
+    pub identity_count: usize,
+    /// Number of password hops.
+    pub password_count: usize,
+    /// ProxyJump destination list (`user@host:port,...`) when jumps non-empty.
+    pub proxy_jump: Option<String>,
+    /// Ordered hop labels `user@host:port` for jumps then target (no secrets).
+    pub hop_labels: Vec<String>,
+    /// Whether a temp ssh config will be written (multi-hop or multi-key).
+    pub uses_ssh_config: bool,
 }
 
-/// Error when jumps are present but not implemented.
-pub const JUMPS_NOT_IMPLEMENTED: &str = "jump not implemented until P4";
+/// Format `user@host:port` for a hop (no secret).
+pub fn hop_label(hop: &SshHop) -> String {
+    format!("{}@{}:{}", hop.user, hop.host, hop.port)
+}
 
-/// Plan argv/options without spawning. Rejects non-empty jumps (P3).
+/// Build OpenSSH ProxyJump string: `user@host:port,user2@host2:port2`.
+pub fn proxy_jump_string(jumps: &[SshHop]) -> String {
+    jumps
+        .iter()
+        .map(|j| format!("{}@{}:{}", j.user, j.host, j.port))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Plan argv/options without spawning. Supports empty and non-empty jumps.
 pub fn plan_ssh_argv(spec: &SshSpec) -> anyhow::Result<SshArgvPlan> {
-    if !spec.jumps.is_empty() {
-        anyhow::bail!(JUMPS_NOT_IMPLEMENTED);
-    }
     if spec.command.is_empty() {
         anyhow::bail!("remote command must not be empty");
     }
     if spec.target.host.is_empty() || spec.target.user.is_empty() {
         anyhow::bail!("host and user are required");
     }
+    for (i, j) in spec.jumps.iter().enumerate() {
+        if j.host.is_empty() || j.user.is_empty() {
+            anyhow::bail!("jumps[{i}] host and user are required");
+        }
+        if j.port == 0 {
+            anyhow::bail!("jumps[{i}].port must be non-zero");
+        }
+    }
+    if spec.target.port == 0 {
+        anyhow::bail!("target port must be non-zero");
+    }
+
+    let mut hop_labels: Vec<String> = spec.jumps.iter().map(hop_label).collect();
+    hop_labels.push(hop_label(&spec.target));
+
+    let mut identity_count = 0usize;
+    let mut password_count = 0usize;
+    for hop in spec.jumps.iter().chain(std::iter::once(&spec.target)) {
+        match &hop.auth {
+            SshAuthMaterial::PrivateKey { .. } => identity_count += 1,
+            SshAuthMaterial::Password(_) => password_count += 1,
+        }
+    }
+
+    let uses_identity = identity_count > 0;
+    let uses_askpass = password_count > 0;
+    let has_jumps = !spec.jumps.is_empty();
+    // Config file gives per-host IdentityFile / PreferredAuthentications for mixed multi-hop.
+    let uses_ssh_config = has_jumps;
 
     let mut args = Vec::new();
-    // Reuse user known_hosts; disable global to avoid system-wide surprises but still set both to user path per SPEC.
     let kh = spec.known_hosts.display().to_string();
     args.push("-o".into());
     args.push(format!("UserKnownHostsFile={kh}"));
@@ -96,47 +145,51 @@ pub fn plan_ssh_argv(spec: &SshSpec) -> anyhow::Result<SshArgvPlan> {
         "StrictHostKeyChecking={}",
         spec.strict_host_key_checking
     ));
-    // Prefer no host-key prompts hanging forever in agent mode; accept-new still works.
     args.push("-o".into());
     args.push("ConnectTimeout=30".into());
     args.push("-o".into());
     args.push("NumberOfPasswordPrompts=1".into());
-    // Do not read ~/.ssh/config identity that could confuse tests (optional).
-    // Keep config for ProxyJump etc. later; for P3 direct is fine.
-    args.push("-p".into());
-    args.push(spec.target.port.to_string());
-    args.push("-l".into());
-    args.push(spec.target.user.clone());
 
-    let mut uses_identity = false;
-    let mut uses_askpass = false;
-    match &spec.target.auth {
-        SshAuthMaterial::PrivateKey { .. } => {
-            uses_identity = true;
-            // placeholder; real path substituted at exec
-            args.push("-i".into());
-            args.push("__IDENTITY__".into());
-            args.push("-o".into());
-            args.push("IdentitiesOnly=yes".into());
-            args.push("-o".into());
-            args.push("BatchMode=yes".into());
-            args.push("-o".into());
-            args.push("PreferredAuthentications=publickey".into());
+    let proxy_jump = if has_jumps {
+        Some(proxy_jump_string(&spec.jumps))
+    } else {
+        None
+    };
+
+    if uses_ssh_config {
+        // Placeholder replaced at exec with real config path.
+        args.push("-F".into());
+        args.push("__SSH_CONFIG__".into());
+        // Destination is the Host alias in the generated config.
+        args.push("sm-target".into());
+    } else {
+        // Direct connection (P3 path).
+        args.push("-p".into());
+        args.push(spec.target.port.to_string());
+        args.push("-l".into());
+        args.push(spec.target.user.clone());
+
+        match &spec.target.auth {
+            SshAuthMaterial::PrivateKey { .. } => {
+                args.push("-i".into());
+                args.push("__IDENTITY_0__".into());
+                args.push("-o".into());
+                args.push("IdentitiesOnly=yes".into());
+                args.push("-o".into());
+                args.push("BatchMode=yes".into());
+                args.push("-o".into());
+                args.push("PreferredAuthentications=publickey".into());
+            }
+            SshAuthMaterial::Password(_) => {
+                args.push("-o".into());
+                args.push("PreferredAuthentications=password,keyboard-interactive".into());
+                args.push("-o".into());
+                args.push("PubkeyAuthentication=no".into());
+            }
         }
-        SshAuthMaterial::Password(_) => {
-            uses_askpass = true;
-            args.push("-o".into());
-            args.push("PreferredAuthentications=password,keyboard-interactive".into());
-            args.push("-o".into());
-            args.push("PubkeyAuthentication=no".into());
-            // BatchMode would disable password; do not set.
-        }
+        args.push(spec.target.host.clone());
     }
 
-    args.push(spec.target.host.clone());
-    // Separate remote command: OpenSSH treats remaining as remote command when no shell.
-    // Use `--` is not universally supported by all ssh; pass command as single remote string via joining is safer?
-    // SPEC: `ssh [opts] user@host -- command...` — OpenSSH accepts remote command as trailing args.
     for c in &spec.command {
         args.push(c.clone());
     }
@@ -147,11 +200,13 @@ pub fn plan_ssh_argv(spec: &SshSpec) -> anyhow::Result<SshArgvPlan> {
             [
                 "SSH_ASKPASS",
                 "SSH_ASKPASS_REQUIRE",
-                "SM_ASKPASS_FILE",
+                "SM_ASKPASS_MAP",
                 "DISPLAY",
             ]
             .map(String::from),
         );
+        // Backward-compatible single-password env name (map preferred).
+        env_keys.push("SM_ASKPASS_FILE".into());
     }
 
     Ok(SshArgvPlan {
@@ -160,6 +215,11 @@ pub fn plan_ssh_argv(spec: &SshSpec) -> anyhow::Result<SshArgvPlan> {
         env_keys,
         uses_identity_file: uses_identity,
         uses_askpass,
+        identity_count,
+        password_count,
+        proxy_jump,
+        hop_labels,
+        uses_ssh_config,
     })
 }
 
@@ -167,6 +227,38 @@ pub fn plan_ssh_argv(spec: &SshSpec) -> anyhow::Result<SshArgvPlan> {
 pub fn assert_argv_has_no_secrets(plan: &SshArgvPlan, secrets: &[&str]) -> bool {
     let joined = plan.args.join(" ");
     !secrets.iter().any(|s| !s.is_empty() && joined.contains(s))
+}
+
+/// Build password lookup map keys used by askpass (host, user@host, user@host:port).
+pub fn password_map_keys(hop: &SshHop) -> Vec<String> {
+    vec![
+        hop.host.clone(),
+        format!("{}@{}", hop.user, hop.host),
+        format!("{}@{}:{}", hop.user, hop.host, hop.port),
+        hop.user.clone(),
+    ]
+}
+
+/// Resolve which password an askpass prompt is asking for.
+/// OpenSSH prompts look like: `user@host's password:` or `(user@host) Password:`.
+pub fn lookup_password_for_prompt(prompt: &str, map: &HashMap<String, String>) -> Option<String> {
+    // Direct key hit (tests / custom).
+    if let Some(v) = map.get(prompt) {
+        return Some(v.clone());
+    }
+    // Try longest keys first so user@host:port wins over host.
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_by_key(|k| std::cmp::Reverse(k.len()));
+    for k in keys {
+        if prompt.contains(k.as_str()) {
+            return map.get(k).cloned();
+        }
+    }
+    // Fallback: single entry map.
+    if map.len() == 1 {
+        return map.values().next().cloned();
+    }
+    None
 }
 
 struct TempPaths {
@@ -210,11 +302,7 @@ fn write_private_file(dir: &Path, prefix: &str, data: &[u8]) -> anyhow::Result<P
         perms.set_mode(0o700);
         let _ = std::fs::set_permissions(dir, perms);
     }
-    let name = format!(
-        "{prefix}-{}-{}",
-        std::process::id(),
-        &uuid_simple()
-    );
+    let name = format!("{prefix}-{}-{}", std::process::id(), &uuid_simple());
     let path = dir.join(name);
     {
         use std::io::Write;
@@ -263,22 +351,251 @@ pub fn default_known_hosts() -> PathBuf {
     PathBuf::from(".ssh/known_hosts")
 }
 
+/// Classify OpenSSH failure stage from stderr (no secrets).
+pub fn classify_ssh_failure(stderr: &str, hops: &[String]) -> String {
+    let lower = stderr.to_lowercase();
+    // Match hop hosts from last to first (target often mentioned on final failure).
+    for (idx, label) in hops.iter().enumerate().rev() {
+        // label = user@host:port
+        let host = label
+            .rsplit('@')
+            .next()
+            .unwrap_or(label)
+            .split(':')
+            .next()
+            .unwrap_or(label);
+        if stderr.contains(host) || lower.contains(&host.to_lowercase()) {
+            let stage = if idx + 1 == hops.len() {
+                "target".to_string()
+            } else {
+                format!("jump[{idx}]")
+            };
+            return format!("ssh failed at {stage} ({label})");
+        }
+    }
+    if lower.contains("permission denied") {
+        return "ssh authentication failed".into();
+    }
+    if lower.contains("connection timed out") || lower.contains("timed out") {
+        return "ssh connection timed out".into();
+    }
+    if lower.contains("could not resolve") || lower.contains("name or service not known") {
+        return "ssh host resolution failed".into();
+    }
+    "ssh failed".into()
+}
+
+fn auth_config_lines(hop: &SshHop, identity_placeholder: Option<&str>) -> Vec<String> {
+    let mut lines = Vec::new();
+    match &hop.auth {
+        SshAuthMaterial::PrivateKey { .. } => {
+            if let Some(ph) = identity_placeholder {
+                lines.push(format!("  IdentityFile {ph}"));
+            }
+            lines.push("  IdentitiesOnly yes".into());
+            lines.push("  PreferredAuthentications publickey".into());
+            // BatchMode only when this hop is key-only; for multi-hop mixed, avoid global BatchMode.
+            lines.push("  PubkeyAuthentication yes".into());
+            lines.push("  PasswordAuthentication no".into());
+        }
+        SshAuthMaterial::Password(_) => {
+            lines.push("  PreferredAuthentications password,keyboard-interactive".into());
+            lines.push("  PubkeyAuthentication no".into());
+            lines.push("  PasswordAuthentication yes".into());
+            lines.push("  NumberOfPasswordPrompts 1".into());
+        }
+    }
+    lines
+}
+
+/// Build temporary ssh_config for multi-hop (aliases sm-h0.. and sm-target).
+pub fn build_ssh_config(
+    jumps: &[SshHop],
+    target: &SshHop,
+    identity_paths: &HashMap<usize, PathBuf>,
+    known_hosts: &Path,
+    strict: &str,
+) -> String {
+    let mut out = String::new();
+    out.push_str("# generated by sm — temporary, do not edit\n");
+    out.push_str("Host *\n");
+    out.push_str(&format!(
+        "  UserKnownHostsFile {}\n",
+        known_hosts.display()
+    ));
+    out.push_str(&format!(
+        "  GlobalKnownHostsFile {}\n",
+        known_hosts.display()
+    ));
+    out.push_str(&format!("  StrictHostKeyChecking {strict}\n"));
+    out.push_str("  ConnectTimeout 30\n");
+    out.push_str("  ClearAllForwardings yes\n");
+    out.push('\n');
+
+    // Assign identity index in order of key hops across jumps then target.
+    let mut key_idx = 0usize;
+    let mut hop_aliases: Vec<String> = Vec::new();
+
+    for (i, j) in jumps.iter().enumerate() {
+        let alias = format!("sm-h{i}");
+        out.push_str(&format!("Host {alias}\n"));
+        out.push_str(&format!("  HostName {}\n", j.host));
+        out.push_str(&format!("  Port {}\n", j.port));
+        out.push_str(&format!("  User {}\n", j.user));
+        if i > 0 {
+            out.push_str(&format!("  ProxyJump sm-h{}\n", i - 1));
+        }
+        let id_ph = match &j.auth {
+            SshAuthMaterial::PrivateKey { .. } => {
+                let p = identity_paths
+                    .get(&key_idx)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| format!("__IDENTITY_{key_idx}__"));
+                key_idx += 1;
+                Some(p)
+            }
+            SshAuthMaterial::Password(_) => None,
+        };
+        for line in auth_config_lines(j, id_ph.as_deref()) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out.push('\n');
+        hop_aliases.push(alias);
+    }
+
+    out.push_str("Host sm-target\n");
+    out.push_str(&format!("  HostName {}\n", target.host));
+    out.push_str(&format!("  Port {}\n", target.port));
+    out.push_str(&format!("  User {}\n", target.user));
+    if let Some(last) = hop_aliases.last() {
+        out.push_str(&format!("  ProxyJump {last}\n"));
+    }
+    let id_ph = match &target.auth {
+        SshAuthMaterial::PrivateKey { .. } => {
+            let p = identity_paths
+                .get(&key_idx)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| format!("__IDENTITY_{key_idx}__"));
+            Some(p)
+        }
+        SshAuthMaterial::Password(_) => None,
+    };
+    for line in auth_config_lines(target, id_ph.as_deref()) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push('\n');
+    out
+}
+
+/// Collect private key PEMs in hop order (jumps then target).
+fn collect_key_pems(spec: &SshSpec) -> Vec<String> {
+    let mut out = Vec::new();
+    for hop in spec.jumps.iter().chain(std::iter::once(&spec.target)) {
+        if let SshAuthMaterial::PrivateKey { pem } = &hop.auth {
+            out.push(pem.clone());
+        }
+    }
+    out
+}
+
+/// Collect password map for all password hops.
+fn collect_password_map(spec: &SshSpec) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for hop in spec.jumps.iter().chain(std::iter::once(&spec.target)) {
+        if let SshAuthMaterial::Password(pw) = &hop.auth {
+            for k in password_map_keys(hop) {
+                map.insert(k, pw.clone());
+            }
+        }
+    }
+    map
+}
+
+/// Shell askpass helper: reads SM_ASKPASS_MAP (JSON object) or SM_ASKPASS_FILE; matches prompt.
+fn askpass_script() -> &'static str {
+    r#"#!/bin/sh
+# sm multi-host askpass — secrets only via SM_ASKPASS_MAP / SM_ASKPASS_FILE (0600).
+PROMPT="${1-}"
+if [ -n "$SM_ASKPASS_MAP" ] && [ -f "$SM_ASKPASS_MAP" ]; then
+  # Prefer python3 for JSON + prompt match; fall back to single-file.
+  if command -v python3 >/dev/null 2>&1; then
+    exec python3 - "$PROMPT" <<'PY'
+import json, os, sys
+prompt = sys.argv[1] if len(sys.argv) > 1 else ""
+path = os.environ.get("SM_ASKPASS_MAP", "")
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        m = json.load(f)
+except Exception:
+    sys.exit(1)
+if not isinstance(m, dict) or not m:
+    sys.exit(1)
+# exact
+if prompt in m:
+    sys.stdout.write(str(m[prompt]))
+    sys.exit(0)
+# substring, longest key first
+keys = sorted(m.keys(), key=len, reverse=True)
+for k in keys:
+    if k and k in prompt:
+        sys.stdout.write(str(m[k]))
+        sys.exit(0)
+if len(m) == 1:
+    sys.stdout.write(str(next(iter(m.values()))))
+    sys.exit(0)
+sys.exit(1)
+PY
+  fi
+fi
+if [ -n "$SM_ASKPASS_FILE" ] && [ -f "$SM_ASKPASS_FILE" ]; then
+  cat "$SM_ASKPASS_FILE"
+  exit 0
+fi
+exit 1
+"#
+}
+
 /// Execute SSH remote command with credential injection; returns captured output.
 pub async fn run_ssh(spec: SshSpec) -> anyhow::Result<RunOutput> {
     let plan = plan_ssh_argv(&spec)?;
     let mut temps = TempPaths::new();
+    let hop_labels = plan.hop_labels.clone();
+
+    // Materialize identity files (ordered: jumps then target key hops).
+    let pems = collect_key_pems(&spec);
+    let mut identity_paths: HashMap<usize, PathBuf> = HashMap::new();
+    for (i, pem) in pems.iter().enumerate() {
+        let key_path = write_private_file(&spec.tmp_dir, &format!("id{i}"), pem.as_bytes())?;
+        temps.push(key_path.clone());
+        identity_paths.insert(i, key_path);
+    }
 
     let mut args = plan.args;
-    // Replace identity placeholder
-    if plan.uses_identity_file {
-        let pem = match &spec.target.auth {
-            SshAuthMaterial::PrivateKey { pem } => pem.as_bytes(),
-            _ => anyhow::bail!("internal: identity planned without key"),
-        };
-        let key_path = write_private_file(&spec.tmp_dir, "id", pem)?;
-        temps.push(key_path.clone());
+
+    if plan.uses_ssh_config {
+        let conf = build_ssh_config(
+            &spec.jumps,
+            &spec.target,
+            &identity_paths,
+            &spec.known_hosts,
+            &spec.strict_host_key_checking,
+        );
+        let conf_path = write_private_file(&spec.tmp_dir, "sshconf", conf.as_bytes())?;
+        temps.push(conf_path.clone());
         for a in args.iter_mut() {
-            if a == "__IDENTITY__" {
+            if a == "__SSH_CONFIG__" {
+                *a = conf_path.display().to_string();
+            }
+        }
+    } else if plan.uses_identity_file {
+        // Direct: single identity placeholder __IDENTITY_0__
+        let key_path = identity_paths
+            .get(&0)
+            .ok_or_else(|| anyhow::anyhow!("internal: identity planned without key"))?;
+        for a in args.iter_mut() {
+            if a == "__IDENTITY_0__" {
                 *a = key_path.display().to_string();
             }
         }
@@ -295,16 +612,26 @@ pub async fn run_ssh(spec: SshSpec) -> anyhow::Result<RunOutput> {
     cmd.env_remove("SSH_AUTH_SOCK");
 
     if plan.uses_askpass {
-        let password = match &spec.target.auth {
-            SshAuthMaterial::Password(p) => p.as_bytes(),
-            _ => anyhow::bail!("internal: askpass planned without password"),
-        };
-        let pass_file = write_private_file(&spec.tmp_dir, "pw", password)?;
-        temps.push(pass_file.clone());
+        let map = collect_password_map(&spec);
+        let map_json = serde_json::to_vec(&map)
+            .map_err(|e| anyhow::anyhow!("encode askpass map: {e}"))?;
+        let map_file = write_private_file(&spec.tmp_dir, "pwmap", &map_json)?;
+        temps.push(map_file.clone());
 
-        // sm-controlled askpass: shell helper that only cats SM_ASKPASS_FILE (no secret on argv).
-        let script = "#!/bin/sh\n# sm askpass helper\nif [ -n \"$SM_ASKPASS_FILE\" ] && [ -f \"$SM_ASKPASS_FILE\" ]; then\n  cat \"$SM_ASKPASS_FILE\"\n  exit 0\nfi\nexit 1\n";
-        let helper = write_private_file(&spec.tmp_dir, "askpass", script.as_bytes())?;
+        // Single-password compat: also write first password file if only one unique password value.
+        let unique_pw: Vec<String> = {
+            let mut v: Vec<String> = map.values().cloned().collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        if unique_pw.len() == 1 {
+            let pass_file = write_private_file(&spec.tmp_dir, "pw", unique_pw[0].as_bytes())?;
+            temps.push(pass_file.clone());
+            cmd.env("SM_ASKPASS_FILE", &pass_file);
+        }
+
+        let helper = write_private_file(&spec.tmp_dir, "askpass", askpass_script().as_bytes())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -316,8 +643,7 @@ pub async fn run_ssh(spec: SshSpec) -> anyhow::Result<RunOutput> {
 
         cmd.env("SSH_ASKPASS", &helper);
         cmd.env("SSH_ASKPASS_REQUIRE", "force");
-        cmd.env("SM_ASKPASS_FILE", &pass_file);
-        // OpenSSH may require DISPLAY to enable askpass path.
+        cmd.env("SM_ASKPASS_MAP", &map_file);
         if std::env::var_os("DISPLAY").is_none() {
             cmd.env("DISPLAY", ":0");
         }
@@ -378,6 +704,8 @@ pub async fn run_ssh(spec: SshSpec) -> anyhow::Result<RunOutput> {
         Ok(Ok(status)) => {
             let stdout = out_task.await??;
             let stderr = err_task.await??;
+            // Annotate non-zero with stage hint in stderr only for caller mapping if empty? Keep raw.
+            let _ = (&hop_labels, status);
             Ok(RunOutput {
                 exit_code: status.code(),
                 stdout,
@@ -456,31 +784,153 @@ mod tests {
         assert!(plan.args.iter().any(|a| a.contains("UserKnownHostsFile=")));
         assert!(plan.args.iter().any(|a| a == "10.0.0.5"));
         assert!(plan.args.iter().any(|a| a == "uname"));
+        assert_eq!(plan.password_count, 1);
+        assert!(plan.proxy_jump.is_none());
     }
 
     #[test]
     fn private_key_uses_identity_placeholder_not_pem() {
         let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nFAKEKEY\n-----END OPENSSH PRIVATE KEY-----";
-        let spec = base_spec(SshAuthMaterial::PrivateKey {
-            pem: pem.into(),
-        });
+        let spec = base_spec(SshAuthMaterial::PrivateKey { pem: pem.into() });
         let plan = plan_ssh_argv(&spec).unwrap();
         assert!(plan.uses_identity_file);
         assert!(assert_argv_has_no_secrets(&plan, &[pem, "FAKEKEY"]));
         assert!(plan.args.iter().any(|a| a == "-i"));
+        assert_eq!(plan.identity_count, 1);
     }
 
     #[test]
-    fn jumps_rejected() {
-        let mut spec = base_spec(SshAuthMaterial::Password("x".into()));
-        spec.jumps.push(SshHop {
-            host: "j".into(),
-            port: 22,
-            user: "u".into(),
-            auth: SshAuthMaterial::Password("y".into()),
+    fn jumps_proxyjump_and_mixed_auth_plan() {
+        let jump_pw = "jump-secret-pw";
+        let target_pem =
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nTARGETKEY\n-----END OPENSSH PRIVATE KEY-----";
+        let mut spec = base_spec(SshAuthMaterial::PrivateKey {
+            pem: target_pem.into(),
         });
-        let err = plan_ssh_argv(&spec).unwrap_err().to_string();
-        assert!(err.contains("jump not implemented"), "{err}");
+        spec.jumps.push(SshHop {
+            host: "jumper.example".into(),
+            port: 2222,
+            user: "jump".into(),
+            auth: SshAuthMaterial::Password(jump_pw.into()),
+        });
+        let plan = plan_ssh_argv(&spec).unwrap();
+        assert!(plan.uses_ssh_config);
+        assert!(plan.uses_askpass);
+        assert!(plan.uses_identity_file);
+        assert_eq!(plan.password_count, 1);
+        assert_eq!(plan.identity_count, 1);
+        assert_eq!(
+            plan.proxy_jump.as_deref(),
+            Some("jump@jumper.example:2222")
+        );
+        assert_eq!(
+            plan.hop_labels,
+            vec![
+                "jump@jumper.example:2222".to_string(),
+                "deploy@10.0.0.5:22".to_string()
+            ]
+        );
+        assert!(plan.args.iter().any(|a| a == "-F"));
+        assert!(plan.args.iter().any(|a| a == "sm-target"));
+        assert!(assert_argv_has_no_secrets(&plan, &[jump_pw, target_pem, "TARGETKEY"]));
+        // No password in argv
+        assert!(!plan.args.join(" ").contains(jump_pw));
+    }
+
+    #[test]
+    fn two_jumps_proxy_string_and_multi_identity() {
+        let mut spec = base_spec(SshAuthMaterial::PrivateKey {
+            pem: "KEY-TARGET".into(),
+        });
+        spec.jumps = vec![
+            SshHop {
+                host: "j1".into(),
+                port: 22,
+                user: "u1".into(),
+                auth: SshAuthMaterial::PrivateKey {
+                    pem: "KEY-J1".into(),
+                },
+            },
+            SshHop {
+                host: "j2".into(),
+                port: 2200,
+                user: "u2".into(),
+                auth: SshAuthMaterial::Password("pw-j2".into()),
+            },
+        ];
+        let plan = plan_ssh_argv(&spec).unwrap();
+        assert_eq!(plan.proxy_jump.as_deref(), Some("u1@j1:22,u2@j2:2200"));
+        assert_eq!(plan.identity_count, 2);
+        assert_eq!(plan.password_count, 1);
+        assert!(assert_argv_has_no_secrets(
+            &plan,
+            &["KEY-TARGET", "KEY-J1", "pw-j2"]
+        ));
+
+        // Config content includes ProxyJump chain and no secrets when using placeholders.
+        let conf = build_ssh_config(
+            &spec.jumps,
+            &spec.target,
+            &HashMap::new(),
+            Path::new("/tmp/known_hosts_test"),
+            "accept-new",
+        );
+        assert!(conf.contains("Host sm-h0"));
+        assert!(conf.contains("Host sm-h1"));
+        assert!(conf.contains("Host sm-target"));
+        assert!(conf.contains("ProxyJump sm-h0"));
+        assert!(conf.contains("ProxyJump sm-h1"));
+        assert!(conf.contains("HostName j1"));
+        assert!(conf.contains("HostName j2"));
+        assert!(conf.contains("Port 2200"));
+        assert!(!conf.contains("KEY-TARGET"));
+        assert!(!conf.contains("pw-j2"));
+        assert!(conf.contains("UserKnownHostsFile /tmp/known_hosts_test"));
+    }
+
+    #[test]
+    fn multi_password_askpass_map_lookup() {
+        let mut map = HashMap::new();
+        map.insert("jump@jumper.example".into(), "pw-jump".into());
+        map.insert("root@target.example".into(), "pw-target".into());
+        map.insert("jumper.example".into(), "pw-jump".into());
+
+        assert_eq!(
+            lookup_password_for_prompt("jump@jumper.example's password:", &map)
+                .as_deref(),
+            Some("pw-jump")
+        );
+        assert_eq!(
+            lookup_password_for_prompt("Password for root@target.example: ", &map)
+                .as_deref(),
+            Some("pw-target")
+        );
+        // longest key preference: user@host over host alone would both match; ensure user@host works
+        assert_eq!(
+            lookup_password_for_prompt("root@target.example's password:", &map)
+                .as_deref(),
+            Some("pw-target")
+        );
+    }
+
+    #[test]
+    fn classify_failure_names_stage() {
+        let hops = vec![
+            "jump@jumper.example:22".into(),
+            "deploy@10.0.0.5:22".into(),
+        ];
+        let msg = classify_ssh_failure(
+            "ssh: connect to host jumper.example port 22: Connection refused",
+            &hops,
+        );
+        assert!(msg.contains("jump[0]"), "{msg}");
+        assert!(!msg.contains("password"));
+
+        let msg2 = classify_ssh_failure(
+            "deploy@10.0.0.5: Permission denied (publickey).",
+            &hops,
+        );
+        assert!(msg2.contains("target") || msg2.contains("10.0.0.5"), "{msg2}");
     }
 
     #[test]
@@ -498,6 +948,18 @@ mod tests {
     fn empty_command_rejected() {
         let mut spec = base_spec(SshAuthMaterial::Password("x".into()));
         spec.command.clear();
+        assert!(plan_ssh_argv(&spec).is_err());
+    }
+
+    #[test]
+    fn jumps_empty_host_rejected() {
+        let mut spec = base_spec(SshAuthMaterial::Password("x".into()));
+        spec.jumps.push(SshHop {
+            host: "".into(),
+            port: 22,
+            user: "u".into(),
+            auth: SshAuthMaterial::Password("y".into()),
+        });
         assert!(plan_ssh_argv(&spec).is_err());
     }
 }
