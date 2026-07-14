@@ -1,0 +1,109 @@
+//! Append-only audit log (`$SM_HOME/vault/audit.log`). Never log secret plaintext.
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::Path;
+
+use crate::error::{Error, Result};
+use crate::paths::SmPaths;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub ts: String,
+    pub principal: String,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv0: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+}
+
+impl AuditEvent {
+    pub fn new(principal: &str, method: &str) -> Self {
+        Self {
+            ts: Utc::now().to_rfc3339(),
+            principal: principal.to_string(),
+            method: method.to_string(),
+            secret_refs: Vec::new(),
+            argv0: None,
+            exit_code: None,
+            result: None,
+            error_code: None,
+        }
+    }
+
+    pub fn with_secret_refs(mut self, refs: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.secret_refs = refs.into_iter().map(|s| s.into()).collect();
+        self
+    }
+
+    pub fn with_argv0(mut self, argv0: impl Into<String>) -> Self {
+        self.argv0 = Some(argv0.into());
+        self
+    }
+
+    pub fn with_exit_code(mut self, code: Option<i32>) -> Self {
+        self.exit_code = code;
+        self
+    }
+
+    pub fn with_result(mut self, result: impl Into<String>) -> Self {
+        self.result = Some(result.into());
+        self
+    }
+
+    pub fn with_error_code(mut self, code: impl Into<String>) -> Self {
+        self.error_code = Some(code.into());
+        self
+    }
+}
+
+pub fn append(paths: &SmPaths, event: &AuditEvent) -> Result<()> {
+    append_to_path(&paths.audit_log(), event)
+}
+
+pub fn append_to_path(path: &Path, event: &AuditEvent) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs_err::create_dir_all(parent)?;
+    }
+    let line = serde_json::to_string(event)
+        .map_err(|e| Error::Internal(format!("audit encode: {e}")))?;
+    // Ensure no accidental secret field names we know about — callers must not put values.
+    let mut f = fs_err::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(f, "{line}")?;
+    f.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn append_json_line_no_value_field() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let ev = AuditEvent::new("agent", "use.run")
+            .with_secret_refs(["api/github"])
+            .with_argv0("printenv")
+            .with_exit_code(Some(0))
+            .with_result("ok");
+        append_to_path(&path, &ev).unwrap();
+        let s = fs_err::read_to_string(&path).unwrap();
+        assert!(s.contains("\"method\":\"use.run\""));
+        assert!(s.contains("api/github"));
+        assert!(!s.contains("password"));
+        assert!(!s.contains("\"value\""));
+    }
+}

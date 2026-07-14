@@ -1,4 +1,4 @@
-//! `sm` CLI — P0 vault + P1 daemon/RPC client.
+//! `sm` CLI — vault + daemon/RPC client + use.run.
 
 mod auth_tokens;
 mod daemon;
@@ -11,7 +11,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use sm_core::{Error, SecretKind, SmPaths, Vault};
 use sm_rpc::{
     NameParams, OkResult, Principal, SecretDescribeResult, SecretGetResult, SecretListResult,
-    SecretSetParams, SecretSetResult, SessionStatusResult, UnlockParams,
+    SecretSetParams, SecretSetResult, SessionStatusResult, UnlockParams, UseRunParams,
+    UseRunResult, SecretEnvBinding,
 };
 
 #[derive(Parser, Debug)]
@@ -63,6 +64,24 @@ enum Commands {
     /// Remove a secret
     Rm {
         name: String,
+    },
+    /// Run a command with secrets injected as environment variables
+    Run {
+        /// Secret bindings: NAME or NAME=ENV_VAR (ENV defaults from last path segment uppercased)
+        #[arg(long = "with", value_name = "NAME[=ENV]")]
+        with_secrets: Vec<String>,
+        /// Timeout milliseconds (default 60000)
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        /// Working directory
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Emit JSON result
+        #[arg(long)]
+        json: bool,
+        /// Command and args after `--`
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        cmd: Vec<String>,
     },
     /// Daemon lifecycle
     Daemon {
@@ -179,6 +198,44 @@ fn run_daemon_cmd(paths: SmPaths, cmd: DaemonCmd) -> anyhow::Result<()> {
     }
 }
 
+fn parse_with_bindings(specs: &[String]) -> anyhow::Result<Vec<SecretEnvBinding>> {
+    let mut out = Vec::new();
+    for s in specs {
+        if s.is_empty() {
+            anyhow::bail!(Error::InvalidInput("empty --with binding".into()));
+        }
+        let (secret, as_env) = if let Some((name, env)) = s.split_once('=') {
+            if name.is_empty() || env.is_empty() {
+                anyhow::bail!(Error::InvalidInput(
+                    "--with expects NAME or NAME=ENV".into()
+                ));
+            }
+            (name.to_string(), env.to_string())
+        } else {
+            let env = default_env_name(s);
+            (s.clone(), env)
+        };
+        out.push(SecretEnvBinding { secret, as_env });
+    }
+    Ok(out)
+}
+
+fn default_env_name(secret_name: &str) -> String {
+    let last = secret_name
+        .rsplit('/')
+        .next()
+        .unwrap_or(secret_name);
+    last.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
     daemon::ensure_daemon_running(&paths)?;
     let token = auth_tokens::read_human_token(&paths)?;
@@ -270,6 +327,65 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     .await?;
                 println!("removed {name}");
             }
+            Commands::Run {
+                with_secrets,
+                timeout_ms,
+                cwd,
+                json,
+                cmd,
+            } => {
+                // Allow `sm run --with x -- cmd` or `sm run --with x cmd` (strip leading --)
+                let mut argv = cmd;
+                if argv.first().map(|s| s.as_str()) == Some("--") {
+                    argv.remove(0);
+                }
+                if argv.is_empty() {
+                    anyhow::bail!(Error::InvalidInput("run requires a command".into()));
+                }
+                let bindings = parse_with_bindings(&with_secrets)?;
+                let params = UseRunParams {
+                    with_secrets: bindings,
+                    argv,
+                    cwd,
+                    timeout_ms,
+                };
+                let res: UseRunResult = client
+                    .call("use.run", serde_json::to_value(params)?)
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    if !res.stdout.is_empty() {
+                        print!("{}", res.stdout);
+                        if !res.stdout.ends_with('\n') {
+                            println!();
+                        }
+                    }
+                    if !res.stderr.is_empty() {
+                        eprint!("{}", res.stderr);
+                        if !res.stderr.ends_with('\n') {
+                            eprintln!();
+                        }
+                    }
+                    if res.timed_out {
+                        eprintln!("(timed out)");
+                    }
+                    if res.redacted {
+                        eprintln!("(output redacted)");
+                    }
+                }
+                // Propagate exit code via process exit when not JSON? Keep CLI success if RPC ok.
+                // User can inspect exit_code in --json.
+                if !json {
+                    if let Some(code) = res.exit_code {
+                        if code != 0 {
+                            std::process::exit(code.clamp(0, 255) as u8 as i32);
+                        }
+                    } else if res.timed_out {
+                        std::process::exit(124);
+                    }
+                }
+            }
             Commands::Init { .. } | Commands::Daemon { .. } => unreachable!(),
         }
         Ok(())
@@ -327,6 +443,11 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
         Commands::Rm { name } => {
             vault.rm(&name)?;
             println!("removed {name}");
+        }
+        Commands::Run { .. } => {
+            anyhow::bail!(
+                "sm run requires the daemon; unset SM_NO_DAEMON or use default RPC path"
+            );
         }
         Commands::Init { .. } | Commands::Daemon { .. } => unreachable!(),
     }

@@ -96,10 +96,10 @@ impl Vault {
         let config = "format_version = 1\n# sm config (P0)\n";
         write_bytes_private(&self.paths.config_toml(), config.as_bytes())?;
 
-        // Empty policy placeholder
+        // Default policy (agent run allowlist, human allow-all)
         write_bytes_private(
             &self.paths.policy_json(),
-            b"{\n  \"version\": 1,\n  \"notes\": \"P0 placeholder\"\n}\n",
+            crate::policy::DEFAULT_POLICY_JSON.as_bytes(),
         )?;
 
         // Auto-unlock after init for convenience

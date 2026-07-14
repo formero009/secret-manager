@@ -198,3 +198,33 @@ pub fn extract_sm_code(error: &serde_json::Value) -> Option<String> {
         .and_then(|c| c.as_str())
         .map(|s| s.to_string())
 }
+
+// --- use.run (P2) ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretEnvBinding {
+    pub secret: String,
+    pub as_env: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UseRunParams {
+    #[serde(default, rename = "with")]
+    pub with_secrets: Vec<SecretEnvBinding>,
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UseRunResult {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub redacted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
+}
+

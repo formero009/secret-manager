@@ -123,6 +123,14 @@ impl RpcError {
         Self::new(RpcErrorCode::InvalidParams, msg)
     }
 
+    pub fn policy_denied(msg: impl Into<String>) -> Self {
+        Self::new(RpcErrorCode::PolicyDenied, msg)
+    }
+
+    pub fn exec_failed(msg: impl Into<String>) -> Self {
+        Self::new(RpcErrorCode::ExecFailed, msg)
+    }
+
     pub fn unauthorized(msg: impl Into<String>) -> Self {
         Self::new(RpcErrorCode::Unauthorized, msg)
     }

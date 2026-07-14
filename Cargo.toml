@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/sm-core",
     "crates/sm-rpc",
+    "crates/sm-actions",
     "crates/sm",
 ]
 
@@ -15,6 +16,7 @@ authors = ["sm contributors"]
 [workspace.dependencies]
 sm-core = { path = "crates/sm-core" }
 sm-rpc = { path = "crates/sm-rpc" }
+sm-actions = { path = "crates/sm-actions" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

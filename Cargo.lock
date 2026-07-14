@@ -857,6 +857,7 @@ dependencies = [
  "rpassword",
  "serde",
  "serde_json",
+ "sm-actions",
  "sm-core",
  "sm-rpc",
  "tempfile",
@@ -864,6 +865,20 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zeroize",
+]
+
+[[package]]
+name = "sm-actions"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "sm-core",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

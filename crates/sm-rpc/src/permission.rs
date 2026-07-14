@@ -26,6 +26,13 @@ impl Principal {
             _ => None,
         }
     }
+
+    pub fn to_policy(self) -> sm_core::PolicyPrincipal {
+        match self {
+            Self::Human => sm_core::PolicyPrincipal::Human,
+            Self::Agent => sm_core::PolicyPrincipal::Agent,
+        }
+    }
 }
 
 impl std::fmt::Display for Principal {
@@ -34,25 +41,13 @@ impl std::fmt::Display for Principal {
     }
 }
 
-/// Permission matrix for P1 methods (SPEC §4 / docs/03-rpc-and-cli.md).
-///
-/// | method            | human | agent |
-/// |-------------------|-------|-------|
-/// | rpc.hello         | ✅    | ✅    |
-/// | session.unlock    | ✅    | ❌    |
-/// | session.lock      | ✅    | ❌    |
-/// | session.status    | ✅    | ✅*   |
-/// | secret.list       | ✅    | ✅    |
-/// | secret.describe   | ✅    | ✅    |
-/// | secret.get        | ✅    | ❌    |
-/// | secret.set        | ✅    | ❌    |
-/// | secret.delete     | ✅    | ❌    |
-///
-/// \* agent status is allowed but must not reveal sensitive material.
+/// Permission matrix (SPEC §4 / docs/03-rpc-and-cli.md).
 pub fn allowed(principal: Principal, method: Method) -> bool {
     match method {
         Method::RpcHello => true,
-        Method::SessionStatus | Method::SecretList | Method::SecretDescribe => true,
+        Method::SessionStatus | Method::SecretList | Method::SecretDescribe | Method::UseRun => {
+            true
+        }
         Method::SessionUnlock | Method::SessionLock => principal == Principal::Human,
         Method::SecretGet | Method::SecretSet | Method::SecretDelete => {
             principal == Principal::Human
@@ -89,15 +84,16 @@ mod tests {
     }
 
     #[test]
-    fn agent_can_list_describe_status() {
+    fn agent_can_list_describe_status_run() {
         assert!(allowed(Principal::Agent, Method::SecretList));
         assert!(allowed(Principal::Agent, Method::SecretDescribe));
         assert!(allowed(Principal::Agent, Method::SessionStatus));
         assert!(allowed(Principal::Agent, Method::RpcHello));
+        assert!(allowed(Principal::Agent, Method::UseRun));
     }
 
     #[test]
-    fn human_full_access_p1() {
+    fn human_full_access() {
         for m in [
             Method::SessionUnlock,
             Method::SessionLock,
@@ -107,6 +103,7 @@ mod tests {
             Method::SecretGet,
             Method::SecretSet,
             Method::SecretDelete,
+            Method::UseRun,
         ] {
             assert!(allowed(Principal::Human, m), "{m:?}");
         }

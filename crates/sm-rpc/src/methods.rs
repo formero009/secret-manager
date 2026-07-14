@@ -1,4 +1,5 @@
-/// Well-known JSON-RPC method names for sm daemon (P1 subset).
+//! Well-known JSON-RPC method names for sm daemon.
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Method {
     RpcHello,
@@ -10,6 +11,7 @@ pub enum Method {
     SecretGet,
     SecretSet,
     SecretDelete,
+    UseRun,
 }
 
 pub const METHOD_NAMES: &[&str] = &[
@@ -22,6 +24,7 @@ pub const METHOD_NAMES: &[&str] = &[
     "secret.get",
     "secret.set",
     "secret.delete",
+    "use.run",
 ];
 
 impl Method {
@@ -36,6 +39,7 @@ impl Method {
             Self::SecretGet => "secret.get",
             Self::SecretSet => "secret.set",
             Self::SecretDelete => "secret.delete",
+            Self::UseRun => "use.run",
         }
     }
 
@@ -50,6 +54,7 @@ impl Method {
             "secret.get" => Some(Self::SecretGet),
             "secret.set" => Some(Self::SecretSet),
             "secret.delete" => Some(Self::SecretDelete),
+            "use.run" => Some(Self::UseRun),
             _ => None,
         }
     }

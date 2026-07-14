@@ -1,16 +1,19 @@
 //! Local daemon: Unix socket JSON-RPC, principal auth, vault session.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context};
 use fs_err as fs;
-use sm_core::{SecretKind, SmPaths, Vault};
+use sm_actions::{redact_bytes, run_command, RunSpec, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS};
+use sm_core::{audit_append, AuditEvent, Policy, SecretKind, SmPaths, Vault};
 use sm_rpc::{
-    allowed, Method, NameParams, OkResult, Principal, RpcError, SecretDescribeResult,
-    SecretGetResult, SecretListEntry, SecretListResult, SecretSetParams, SecretSetResult,
-    SessionStatusResult, UnlockParams, AuthParams, HelloResult, JsonRpcRequest, JsonRpcResponse,
+    allowed, AuthParams, HelloResult, JsonRpcRequest, JsonRpcResponse, Method, NameParams,
+    OkResult, Principal, RpcError, SecretDescribeResult, SecretGetResult, SecretListEntry,
+    SecretListResult, SecretSetParams, SecretSetResult, SessionStatusResult, UnlockParams,
+    UseRunParams, UseRunResult,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -182,10 +185,10 @@ async fn handle_method(
     method: Method,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
-    let st = state.lock().await;
     match method {
         Method::RpcHello => unreachable!(),
         Method::SessionUnlock => {
+            let st = state.lock().await;
             let p: UnlockParams = serde_json::from_value(params)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             let secret = p
@@ -197,10 +200,12 @@ async fn handle_method(
             Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
         }
         Method::SessionLock => {
+            let st = state.lock().await;
             st.vault.lock().map_err(|e| RpcError::from_core(&e))?;
             Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
         }
         Method::SessionStatus => {
+            let st = state.lock().await;
             let vs = st.vault.status();
             let result = SessionStatusResult {
                 unlocked: vs.unlocked,
@@ -213,6 +218,7 @@ async fn handle_method(
             Ok(serde_json::to_value(result).unwrap())
         }
         Method::SecretList => {
+            let st = state.lock().await;
             let entries = st.vault.list().map_err(|e| RpcError::from_core(&e))?;
             let result = SecretListResult {
                 entries: entries.iter().map(SecretListEntry::from).collect(),
@@ -220,6 +226,7 @@ async fn handle_method(
             Ok(serde_json::to_value(result).unwrap())
         }
         Method::SecretDescribe => {
+            let st = state.lock().await;
             let p: NameParams = serde_json::from_value(params)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             let entries = st.vault.list().map_err(|e| RpcError::from_core(&e))?;
@@ -230,6 +237,7 @@ async fn handle_method(
             Ok(serde_json::to_value(SecretDescribeResult::from(meta)).unwrap())
         }
         Method::SecretGet => {
+            let st = state.lock().await;
             let p: NameParams = serde_json::from_value(params)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             let payload = st.vault.get(&p.name).map_err(|e| RpcError::from_core(&e))?;
@@ -240,6 +248,7 @@ async fn handle_method(
             Ok(serde_json::to_value(result).unwrap())
         }
         Method::SecretSet => {
+            let st = state.lock().await;
             let p: SecretSetParams = serde_json::from_value(params)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             let meta = st
@@ -254,12 +263,133 @@ async fn handle_method(
             Ok(serde_json::to_value(result).unwrap())
         }
         Method::SecretDelete => {
+            let st = state.lock().await;
             let p: NameParams = serde_json::from_value(params)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             st.vault.rm(&p.name).map_err(|e| RpcError::from_core(&e))?;
             Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
         }
+        Method::UseRun => handle_use_run(state, principal, params).await,
     }
+}
+
+async fn handle_use_run(
+    state: &Arc<Mutex<DaemonState>>,
+    principal: Principal,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let p: UseRunParams = serde_json::from_value(params)
+        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+
+    if p.argv.is_empty() {
+        return Err(RpcError::invalid_params("argv must not be empty"));
+    }
+    for b in &p.with_secrets {
+        if b.secret.is_empty() || b.as_env.is_empty() {
+            return Err(RpcError::invalid_params(
+                "with[].secret and with[].as_env must be non-empty",
+            ));
+        }
+        if b.as_env.contains('=') || b.as_env.contains('\0') {
+            return Err(RpcError::invalid_params("invalid as_env name"));
+        }
+    }
+
+    // Resolve secrets + policy under lock, then drop lock before exec.
+    let (env_map, secret_values, secret_refs, argv, cwd, timeout_ms, paths, argv0_name) = {
+        let st = state.lock().await;
+        if !st.vault.is_unlocked() {
+            return Err(RpcError::locked());
+        }
+
+        let policy = Policy::load(&st.paths).unwrap_or_default();
+        let argv0 = p.argv[0].as_str();
+        let argv0_name = match policy.check_run_binary(principal.to_policy(), argv0) {
+            Ok(name) => name,
+            Err(msg) => {
+                let _ = audit_append(
+                    &st.paths,
+                    &AuditEvent::new(principal.as_str(), "use.run")
+                        .with_secret_refs(p.with_secrets.iter().map(|b| b.secret.clone()))
+                        .with_argv0(sm_core::policy::binary_name(argv0))
+                        .with_result("policy_denied")
+                        .with_error_code("policy_denied"),
+                );
+                return Err(RpcError::policy_denied(msg));
+            }
+        };
+
+        let mut env_map = HashMap::new();
+        let mut secret_values = Vec::new();
+        let mut secret_refs = Vec::new();
+        for b in &p.with_secrets {
+            let payload = st
+                .vault
+                .get(&b.secret)
+                .map_err(|e| RpcError::from_core(&e))?;
+            let val = payload.value().to_string();
+            secret_values.push(val.clone());
+            secret_refs.push(b.secret.clone());
+            env_map.insert(b.as_env.clone(), val);
+        }
+
+        let cwd = p.cwd.as_ref().map(PathBuf::from);
+        let timeout_ms = p.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+        (
+            env_map,
+            secret_values,
+            secret_refs,
+            p.argv.clone(),
+            cwd,
+            timeout_ms,
+            st.paths.clone(),
+            argv0_name,
+        )
+    };
+
+    let output = run_command(RunSpec {
+        argv: argv.clone(),
+        env: env_map,
+        cwd,
+        timeout_ms,
+        max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+    })
+    .await
+    .map_err(|e| RpcError::exec_failed(e.to_string()))?;
+
+    let (stdout, r1) = redact_bytes(&output.stdout, &secret_values);
+    let (stderr, r2) = redact_bytes(&output.stderr, &secret_values);
+    let redacted = r1 || r2;
+
+    // Drop secret material from this scope ASAP (values only used for redaction above).
+    drop(secret_values);
+
+    let exit_code = output.exit_code;
+    let result_tag = if output.timed_out {
+        "timeout"
+    } else if exit_code == Some(0) {
+        "ok"
+    } else {
+        "error"
+    };
+
+    let _ = audit_append(
+        &paths,
+        &AuditEvent::new(principal.as_str(), "use.run")
+            .with_secret_refs(secret_refs)
+            .with_argv0(argv0_name)
+            .with_exit_code(exit_code)
+            .with_result(result_tag),
+    );
+
+    let result = UseRunResult {
+        exit_code,
+        stdout,
+        stderr,
+        redacted,
+        timed_out: output.timed_out,
+    };
+    Ok(serde_json::to_value(result).unwrap())
 }
 
 /// Spawn `sm daemon run` in background if socket not alive.
