@@ -1,7 +1,7 @@
 # sm — local secret manager
 
 本地 Rust CLI + daemon：统一保管密码、Token、SSH 私钥等敏感数据。  
-规格见 [`docs/SPEC.md`](docs/SPEC.md)。当前进度：**P0–P6**（vault、daemon、RPC、run/ssh/http、migrate）。
+规格见 [`docs/SPEC.md`](docs/SPEC.md)。当前进度：**P0–P7**（vault、daemon、RPC、run/ssh/http、migrate、agent/MCP）。
 
 ## Build / Test
 
@@ -45,7 +45,7 @@ sm migrate export ./backup.tgz
 sm migrate import ./backup.tgz && sm unlock
 ```
 
-## Daemon / Agent
+## Daemon / Agent / MCP
 
 ```bash
 cargo run -p sm -- daemon start   # 或 CLI 自动 start
@@ -56,6 +56,54 @@ cargo run -p sm -- daemon start   # 或 CLI 自动 start
 
 Agent 连接：先 `rpc.hello`（`principal=agent` + agent token），再 `secret.list` / `use.*`。  
 **`secret.get` 对 agent 恒为 `permission_denied`。**
+
+完整 RPC 契约见 [`docs/rpc-schema.md`](docs/rpc-schema.md)。
+
+### 示例 agent 客户端（Python）
+
+```bash
+export SM_HOME=~/.sm
+sm daemon start && sm unlock
+python3 examples/agent_client.py
+# list 成功；get → permission_denied
+```
+
+### MCP 适配（`sm mcp`）
+
+MCP 仅为 agent 适配层：stdio JSON-RPC → 本地 RPC（固定 principal=agent）。  
+工具：`secret_list`、`secret_describe`、`use_run`、`use_ssh`、`use_http`。**无 `secret_get`。**
+
+Claude Code / Claude Desktop 配置示例：
+
+```json
+{
+  "mcpServers": {
+    "sm": {
+      "command": "sm",
+      "args": ["mcp"],
+      "env": {
+        "SM_HOME": "/Users/you/.sm"
+      }
+    }
+  }
+}
+```
+
+开发时可用 cargo 路径：
+
+```json
+{
+  "mcpServers": {
+    "sm": {
+      "command": "cargo",
+      "args": ["run", "-q", "-p", "sm", "--", "mcp"],
+      "env": { "SM_HOME": "/Users/you/.sm" }
+    }
+  }
+}
+```
+
+前置：`sm daemon start`（或任意 CLI 自动拉起）、`sm unlock`。可选环境变量：`SM_SOCKET`、`SM_AGENT_TOKEN`。
 
 ## 命令
 
@@ -70,6 +118,7 @@ Agent 连接：先 `rpc.hello`（`principal=agent` + agent token），再 `secre
 | `sm passwd` | 改口令（**保留恢复密钥 slot**） |
 | `sm audit [-n N]` | 查看最近审计行（元数据，无明文） |
 | `sm daemon run\|start\|stop\|status` | 守护进程 |
+| `sm mcp` | MCP stdio 适配（agent，无 get） |
 
 ## 迁移
 

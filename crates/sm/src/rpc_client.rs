@@ -10,6 +10,7 @@ use sm_rpc::{
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+#[allow(dead_code)]
 pub struct RpcClient {
     stream: BufReader<UnixStream>,
     next_id: u64,
@@ -45,6 +46,7 @@ impl RpcClient {
         Ok(client)
     }
 
+    #[allow(dead_code)]
     pub fn principal(&self) -> Principal {
         self.principal
     }
@@ -54,6 +56,16 @@ impl RpcClient {
         method: &str,
         params: serde_json::Value,
     ) -> anyhow::Result<T> {
+        let result = self.call_raw(method, params).await?;
+        Ok(serde_json::from_value(result)?)
+    }
+
+    /// Call RPC and return the raw JSON result (or map error to anyhow with sm_code).
+    pub async fn call_raw(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
         let id = self.next_id;
         self.next_id += 1;
         let req = JsonRpcRequest::new(id, method, params);
@@ -87,14 +99,13 @@ impl RpcClient {
                 .to_string();
             return Err(anyhow!(RpcError::new(code, message)));
         }
-        let result = resp
-            .result
-            .ok_or_else(|| anyhow!("rpc response missing result"))?;
-        Ok(serde_json::from_value(result)?)
+        resp.result
+            .ok_or_else(|| anyhow!("rpc response missing result"))
     }
 }
 
 /// Wait until socket exists and accepts connections (for auto-start).
+#[allow(dead_code)]
 pub async fn wait_socket(socket: &Path, timeout: Duration) -> anyhow::Result<()> {
     let start = std::time::Instant::now();
     loop {

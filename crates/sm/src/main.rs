@@ -2,6 +2,7 @@
 
 mod auth_tokens;
 mod daemon;
+mod mcp;
 mod rpc_client;
 
 use std::io::{self, IsTerminal, Read, Write};
@@ -176,6 +177,8 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// MCP stdio server (agent principal adapter; no secret_get)
+    Mcp,
 }
 
 #[derive(Subcommand, Debug)]
@@ -312,6 +315,7 @@ fn run() -> anyhow::Result<()> {
 
     match cli.command {
         Commands::Daemon { cmd } => return run_daemon_cmd(paths, cmd),
+        Commands::Mcp => return run_mcp(paths),
         Commands::Init { password } => {
             let password = resolve_password(password, "New vault password: ", true)?;
             let vault = Vault::new(paths.clone());
@@ -448,6 +452,19 @@ fn run_daemon_cmd(paths: SmPaths, cmd: DaemonCmd) -> anyhow::Result<()> {
     }
 }
 
+
+fn run_mcp(paths: SmPaths) -> anyhow::Result<()> {
+    // MCP speaks on stdout; keep logs on stderr only.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::from_default_env()
+                .add_directive("sm=warn".parse().unwrap()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(mcp::run_mcp_stdio(paths))
+}
 
 fn parse_header_arg(spec: &str) -> anyhow::Result<(String, String)> {
     let (name, value) = spec
@@ -928,6 +945,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
             }
             Commands::Init { .. }
             | Commands::Daemon { .. }
+            | Commands::Mcp
             | Commands::Migrate { .. }
             | Commands::Passwd { .. }
             | Commands::Audit { .. } => unreachable!(),
@@ -1001,6 +1019,7 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
         }
         Commands::Init { .. }
         | Commands::Daemon { .. }
+        | Commands::Mcp
         | Commands::Migrate { .. }
         | Commands::Passwd { .. }
         | Commands::Audit { .. } => unreachable!(),
