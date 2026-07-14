@@ -123,6 +123,35 @@ impl Vault {
         Ok(())
     }
 
+    /// Change the vault password while keeping the recovery-key slot.
+    ///
+    /// Requires an unlocked session (or will unlock with `current_password` if locked).
+    /// Recovery key continues to unlock the same master key.
+    pub fn change_password(&self, current_password: &str, new_password: &str) -> Result<()> {
+        if !self.is_initialized() {
+            return Err(Error::NotInitialized);
+        }
+        if new_password.is_empty() {
+            return Err(Error::InvalidInput("password must not be empty".into()));
+        }
+        let wrap: MasterWrap = read_json(&self.paths.master_wrap())?;
+        // Prefer verifying with the provided current password (works even if unlocked via recovery).
+        let master = wrap
+            .unlock_with_password(current_password)
+            .map_err(|_| Error::UnlockFailed)?;
+        // If session is unlocked, also ensure it matches (defense in depth).
+        if let Ok(session_mk) = Session::load(&self.paths) {
+            if session_mk.as_bytes() != master.as_bytes() {
+                return Err(Error::UnlockFailed);
+            }
+        }
+        let new_wrap = wrap.change_password(&master, new_password)?;
+        write_json_private(&self.paths.master_wrap(), &new_wrap)?;
+        // Keep session unlocked with same master.
+        Session::save(&self.paths, &master)?;
+        Ok(())
+    }
+
     pub fn require_master(&self) -> Result<MasterKey> {
         if !self.is_initialized() {
             return Err(Error::NotInitialized);
@@ -383,6 +412,21 @@ mod tests {
 
         // double init fails
         assert!(matches!(v.init("x"), Err(Error::AlreadyInitialized)));
+    }
+
+    #[test]
+    fn change_password_keeps_recovery() {
+        let (_dir, v) = temp_vault();
+        let recovery = v.init("old-pass").unwrap();
+        v.set("x", SecretKind::Password, "val".into()).unwrap();
+        v.change_password("old-pass", "new-pass").unwrap();
+        v.lock().unwrap();
+        assert!(matches!(v.unlock("old-pass"), Err(Error::UnlockFailed)));
+        v.unlock("new-pass").unwrap();
+        assert_eq!(v.get("x").unwrap().value(), "val");
+        v.lock().unwrap();
+        v.unlock(&recovery).unwrap();
+        assert_eq!(v.get("x").unwrap().value(), "val");
     }
 
     #[test]

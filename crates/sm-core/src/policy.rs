@@ -6,6 +6,16 @@ use std::path::Path;
 use crate::error::Result;
 use crate::paths::SmPaths;
 
+/// Default `vault/policy.json` written at `sm init`.
+///
+/// Field notes:
+/// - `run.human_allow_all`: human may run any binary via `sm run` when true.
+/// - `run.human_allowed_binaries`: used only when `human_allow_all` is false.
+/// - `run.agent_allowed_binaries`: agent `use.run` allowlist (basename of argv[0]).
+/// - `http.human_allow_all` / `http.human_allowed_hosts`: human HTTP host policy.
+/// - `http.agent_allow_localhost`: agent may call loopback without explicit hosts.
+/// - `http.agent_allowed_hosts`: extra hosts for agent (`*.example.com` ok).
+/// - `http.max_redirects` / `http.default_timeout_ms`: client limits for `use.http`.
 pub const DEFAULT_POLICY_JSON: &str = r#"{
   "version": 1,
   "run": {

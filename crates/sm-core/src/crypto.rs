@@ -173,6 +173,31 @@ impl MasterWrap {
             Err(_) => Err(Error::UnlockFailed),
         }
     }
+
+    /// Replace the password slot while preserving recovery (and any other) slots.
+    ///
+    /// Caller must supply the current master key (vault unlocked). Recovery key material
+    /// is unchanged — only the password wrapping is re-derived.
+    pub fn change_password(&self, master: &MasterKey, new_password: &str) -> Result<Self> {
+        if new_password.is_empty() {
+            return Err(Error::InvalidInput("password must not be empty".into()));
+        }
+        // Verify the provided master actually unwraps with at least one existing slot
+        // is caller's responsibility; we only rewrap.
+        let mut slots: Vec<WrapSlot> = self
+            .slots
+            .iter()
+            .filter(|s| s.id != "password")
+            .cloned()
+            .collect();
+        let password_slot = wrap_slot("password", master, new_password.as_bytes())?;
+        // Keep password first for readability.
+        slots.insert(0, password_slot);
+        Ok(Self {
+            format_version: self.format_version,
+            slots,
+        })
+    }
 }
 
 fn derive_wrapping_key(password: &[u8], kdf: &KdfParams) -> Result<Zeroizing<[u8; MASTER_KEY_LEN]>> {
@@ -373,5 +398,25 @@ mod tests {
             master.as_bytes()
         );
         assert!(matches!(wrap.unlock_auto("nope"), Err(Error::UnlockFailed)));
+    }
+
+    #[test]
+    fn change_password_keeps_recovery_slot() {
+        let master = MasterKey::generate();
+        let recovery = RecoveryKey::generate();
+        let wrap = MasterWrap::create(&master, "old-pass", &recovery).unwrap();
+        let wrap2 = wrap.change_password(&master, "new-pass").unwrap();
+        assert!(matches!(
+            wrap2.unlock_with_password("old-pass"),
+            Err(Error::UnlockFailed)
+        ));
+        assert_eq!(
+            wrap2.unlock_with_password("new-pass").unwrap().as_bytes(),
+            master.as_bytes()
+        );
+        assert_eq!(
+            wrap2.unlock_with_recovery(&recovery).unwrap().as_bytes(),
+            master.as_bytes()
+        );
     }
 }

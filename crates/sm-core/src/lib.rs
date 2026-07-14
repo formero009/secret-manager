@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod crypto;
 pub mod error;
+pub mod migrate;
 pub mod paths;
 pub mod policy;
 pub mod profile;
@@ -10,8 +11,9 @@ pub mod session;
 pub mod types;
 pub mod vault;
 
-pub use audit::{append as audit_append, AuditEvent};
+pub use audit::{append as audit_append, tail as audit_tail, AuditEvent};
 pub use error::{Error, ErrorCode, Result};
+pub use migrate::{export_vault, import_vault, MigrateManifest};
 pub use paths::SmPaths;
 pub use policy::{HttpPolicy, Policy, PolicyPrincipal, DEFAULT_POLICY_JSON};
 pub use profile::{
@@ -20,4 +22,4 @@ pub use profile::{
 };
 pub use session::Session;
 pub use types::{EntryMeta, SecretKind, SecretPayload};
-pub use vault::{Vault, VaultStatus};
+pub use vault::{Vault, VaultStatus, FORMAT_VERSION};

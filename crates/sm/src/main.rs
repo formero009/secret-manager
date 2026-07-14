@@ -8,7 +8,9 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use sm_core::{Error, ProfileAuth, SecretKind, SmPaths, Vault};
+use sm_core::{
+    audit_tail, export_vault, import_vault, Error, ProfileAuth, SecretKind, SmPaths, Vault,
+};
 use sm_rpc::{
     NameParams, OkResult, Principal, ProfileGetResult, ProfileListResult, ProfileSetParams,
     ProfileSetResult, SecretDescribeResult, SecretEnvBinding, SecretGetResult, SecretListResult,
@@ -151,6 +153,43 @@ enum Commands {
         #[command(subcommand)]
         cmd: DaemonCmd,
     },
+    /// Export / import vault packages (no runtime/)
+    Migrate {
+        #[command(subcommand)]
+        cmd: MigrateCmd,
+    },
+    /// Change vault password (keeps recovery-key slot)
+    Passwd {
+        /// Current password (or SM_PASSWORD / prompt)
+        #[arg(long, env = "SM_PASSWORD")]
+        password: Option<String>,
+        /// New password (or prompt)
+        #[arg(long)]
+        new_password: Option<String>,
+    },
+    /// Show recent audit log lines (metadata only; no secret plaintext)
+    Audit {
+        /// Number of trailing lines (default 50)
+        #[arg(long, short = 'n', default_value_t = 50)]
+        limit: usize,
+        /// Emit raw JSON lines only
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum MigrateCmd {
+    /// Pack vault + config into a .tgz (excludes runtime/)
+    Export {
+        /// Destination archive path (e.g. backup.tgz)
+        path: std::path::PathBuf,
+    },
+    /// Import a migrate package into empty $SM_HOME (then unlock)
+    Import {
+        /// Source archive path
+        path: std::path::PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -287,6 +326,12 @@ fn run() -> anyhow::Result<()> {
             println!("Vault is unlocked for this session.");
             return Ok(());
         }
+        Commands::Migrate { cmd } => return run_migrate(paths, cmd),
+        Commands::Passwd {
+            password,
+            new_password,
+        } => return run_passwd(paths, password, new_password),
+        Commands::Audit { limit, json } => return run_audit(paths, limit, json),
         _ => {}
     }
 
@@ -295,6 +340,82 @@ fn run() -> anyhow::Result<()> {
         return run_via_rpc(paths, cli.command);
     }
     run_local(paths, cli.command)
+}
+
+fn run_migrate(paths: SmPaths, cmd: MigrateCmd) -> anyhow::Result<()> {
+    match cmd {
+        MigrateCmd::Export { path } => {
+            export_vault(&paths, &path)?;
+            println!("exported {}", path.display());
+            println!("(runtime/ session, socket, tokens excluded)");
+        }
+        MigrateCmd::Import { path } => {
+            import_vault(&paths, &path)?;
+            auth_tokens::ensure_tokens(&paths)?;
+            println!("imported into {}", paths.root().display());
+            println!("Vault is locked. Run `sm unlock` with the original password or recovery key.");
+        }
+    }
+    Ok(())
+}
+
+fn run_passwd(
+    paths: SmPaths,
+    password: Option<String>,
+    new_password: Option<String>,
+) -> anyhow::Result<()> {
+    let vault = Vault::new(paths);
+    let current = resolve_password(password, "Current password: ", false)?;
+    let new_pw = resolve_password(new_password, "New password: ", true)?;
+    vault.change_password(&current, &new_pw)?;
+    println!("Password updated. Recovery key is unchanged.");
+    Ok(())
+}
+
+fn run_audit(paths: SmPaths, limit: usize, json: bool) -> anyhow::Result<()> {
+    let lines = audit_tail(&paths, limit)?;
+    if lines.is_empty() {
+        if !json {
+            println!("(no audit entries)");
+        }
+        return Ok(());
+    }
+    for line in lines {
+        if json {
+            println!("{line}");
+        } else {
+            // Pretty-print known fields when possible; never invent secret fields.
+            match serde_json::from_str::<serde_json::Value>(&line) {
+                Ok(v) => {
+                    let ts = v.get("ts").and_then(|x| x.as_str()).unwrap_or("-");
+                    let principal = v.get("principal").and_then(|x| x.as_str()).unwrap_or("-");
+                    let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("-");
+                    let result = v
+                        .get("result")
+                        .and_then(|x| x.as_str())
+                        .or_else(|| v.get("error_code").and_then(|x| x.as_str()))
+                        .unwrap_or("-");
+                    let refs = v
+                        .get("secret_refs")
+                        .and_then(|x| x.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_default();
+                    if refs.is_empty() {
+                        println!("{ts}  {principal:<6}  {method:<16}  {result}");
+                    } else {
+                        println!("{ts}  {principal:<6}  {method:<16}  {result}  refs={refs}");
+                    }
+                }
+                Err(_) => println!("{line}"),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_daemon_cmd(paths: SmPaths, cmd: DaemonCmd) -> anyhow::Result<()> {
@@ -805,7 +926,11 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     }
                 }
             }
-            Commands::Init { .. } | Commands::Daemon { .. } => unreachable!(),
+            Commands::Init { .. }
+            | Commands::Daemon { .. }
+            | Commands::Migrate { .. }
+            | Commands::Passwd { .. }
+            | Commands::Audit { .. } => unreachable!(),
         }
         Ok(())
     })
@@ -874,7 +999,11 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 "sm profile/ssh/http require the daemon; unset SM_NO_DAEMON or use default RPC path"
             );
         }
-        Commands::Init { .. } | Commands::Daemon { .. } => unreachable!(),
+        Commands::Init { .. }
+        | Commands::Daemon { .. }
+        | Commands::Migrate { .. }
+        | Commands::Passwd { .. }
+        | Commands::Audit { .. } => unreachable!(),
     }
     Ok(())
 }

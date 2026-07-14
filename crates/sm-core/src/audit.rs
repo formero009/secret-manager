@@ -109,6 +109,30 @@ pub fn append_to_path(path: &Path, event: &AuditEvent) -> Result<()> {
     Ok(())
 }
 
+/// Return the last `limit` JSONL audit lines (raw strings, newest last).
+///
+/// Does not parse secret values; lines are metadata-only by construction.
+pub fn tail(paths: &SmPaths, limit: usize) -> Result<Vec<String>> {
+    tail_path(&paths.audit_log(), limit)
+}
+
+pub fn tail_path(path: &Path, limit: usize) -> Result<Vec<String>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let data = fs_err::read_to_string(path)?;
+    let lines: Vec<&str> = data
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(limit);
+    Ok(lines[start..].iter().map(|s| (*s).to_string()).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,5 +153,24 @@ mod tests {
         assert!(s.contains("api/github"));
         assert!(!s.contains("password"));
         assert!(!s.contains("\"value\""));
+    }
+
+    #[test]
+    fn tail_returns_last_n() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        for i in 0..5 {
+            let ev = AuditEvent::new("human", "secret.list")
+                .with_result(format!("n{i}"));
+            append_to_path(&path, &ev).unwrap();
+        }
+        let lines = tail_path(&path, 2).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("n3"));
+        assert!(lines[1].contains("n4"));
+        assert!(tail_path(&path, 0).unwrap().is_empty());
+        assert!(tail_path(&dir.path().join("missing"), 10)
+            .unwrap()
+            .is_empty());
     }
 }
