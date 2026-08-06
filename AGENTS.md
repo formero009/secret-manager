@@ -54,6 +54,17 @@ cargo run -p sm -- unlock
 ./scripts/smoke.sh
 ```
 
+## 本机部署约束
+
+- 修改代码并安装到本机后，**必须**使用 `./scripts/install-local.sh`，不得在 daemon
+  运行时直接执行 `cargo install`、`cp` 或 `install` 覆盖 `sm` 二进制。
+- 部署流程必须满足：release 构建成功 → 停止现有 daemon / `launchctl` 任务 →
+  原子安装 → 启动新版 → 校验 RPC API、构建指纹、PID 和实际可执行文件路径。
+- 部署结束前必须确认只有一个 `sm daemon run`，且 `sm daemon status` 中
+  `alive: true`、`server` 与 `build` 均通过兼容性校验。
+- 若安装目录需要管理员权限，不得索要或回显管理员密码；改用用户目录安装，或让
+  用户自行完成系统授权操作。
+
 ## Architecture
 
 - **Broker 模型**：跨 agent 边界只传 secret 引用 / profile 名；daemon 内解密并执行。
