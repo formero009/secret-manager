@@ -19,10 +19,13 @@ P4  use.ssh 跳板（jumps）+ known_hosts
 P5  use.http
 P6  migrate export/import 打磨 + 策略完善
 P7  Agent 客户端（RPC 示例 + MCP 适配）
-P8  硬化、文档、发布（macOS 完整可用）
+P8  硬化、文档、发布（macOS command 路径可用）
+P11 Agent 必备：use.transfer put/get + CLI + MCP + SPEC §8.7（优先）
 P9  Linux 验证（可选同期）
-P10 Windows 移植（后置，不挡 MVP 宣布）
+P10 Windows 移植（后置）
 ```
+
+> **P11** 编号接在历史 P8 之后，避免改写已完成阶段含义；能力以 SPEC §5.5a / §8.7 为准。
 
 ### 0.2 依赖关系
 
@@ -33,7 +36,7 @@ P0 ──► P1 ──► P2 ──► P3 ──► P4
               ▼
              P6（可与 P4/P5 部分并行，但依赖条目/profile 稳定）
               ▼
-             P7 ──► P8 ──►（P9）──► P10
+             P7 ──► P8 ──► P11（transfer）──►（P9）──► P10
 ```
 
 ### 0.3 建议仓库结构（P0 起定型，后续只加模块）
@@ -386,11 +389,44 @@ Daemon、RPC、agent、run/ssh/http、migrate 包（可先手动拷目录验证�
 - [ ] README + SPEC + 验收记录齐全  
 - [ ] 无已知「明文回传」类缺陷  
 
-**P8 结束 = MVP 主线完成。**
+**P8 结束 = remote command 主线可用。Agent 文件类运维闭环见 P11 / SPEC §8.7。**
 
 ---
 
-## P9 — Linux 对齐（建议，不挡 macOS MVP）
+## P11 — Agent 必备：`use.transfer`（优先于扩展平台）
+
+**目标**：路径级 put/get，与 `use.ssh` 共用认证/jumps；文件正文不进 RPC/MCP。
+
+### 交付物
+
+- RPC `use.transfer` + 权限矩阵（human/agent ✅）
+- CLI：`sm transfer put|get`（或 `sm scp`，语义对齐）
+- MCP：`use_transfer`
+- 执行器：系统 `scp`（或等价）复用 ASKPASS / IdentityFile / ProxyJump
+- 策略：大小上限、本地路径约束；审计无正文
+- 测试：直连 + 一跳 put/get；agent 调用；超限失败
+
+### 任务拆分
+
+1. `sm-rpc` 类型与权限
+2. `sm-actions` transfer 执行与清理
+3. daemon 路由 + 审计字段
+4. CLI / MCP 适配
+5. 文档与 SPEC §8.7 勾选
+6. 回归：不得破坏现有 `use.ssh`
+
+### 完成标准
+
+- [ ] SPEC §5.5a 行为满足
+- [ ] SPEC §8.7 项可验证
+- [ ] agent 响应无正文、无密钥路径
+- [ ] put/get 至少直连自动化；一跳可重复验证
+
+**P11 结束 = Agent 部署向日常路径闭环（list/profile → transfer → ssh → http）。**
+
+---
+
+## P9 — Linux 对齐（建议，不挡 macOS 主线）
 
 **目标**：同语义在 Linux 可用。
 
@@ -434,7 +470,8 @@ Daemon、RPC、agent、run/ssh/http、migrate 包（可先手动拷目录验证�
 | 涉及 secret 的 PR | Review 必问：是否进入 RPC/日志/argv？ |
 | Schema 变更 | 更新 SPEC 或 format_version + migrate 说明 |
 | P4 后 | 任何 SSH 改动跑跳板回归清单 |
-| P8 前 | 完整 §8 验收，不得「已知明文泄漏」带病发布 |
+| P8 前 | §8.1–8.6 验收，不得「已知明文泄漏」带病发布 |
+| P11 前 | §8.7 + transfer 无正文回传 |
 
 ---
 
@@ -451,6 +488,7 @@ Daemon、RPC、agent、run/ssh/http、migrate 包（可先手动拷目录验证�
 | P6 | 2–3 天 | ~5.5 周 |
 | P7 | 3–5 天 | ~6.5 周 |
 | P8 | 2–4 天 | ~7 周 |
+| P11 | 3–5 天 | Agent 闭环优先 |
 | P9 | 1–2 天 | 可选 |
 | P10 | 1–2 周 | 后置 |
 

@@ -1,11 +1,15 @@
 //! Line-delimited JSON-RPC client over Unix domain socket.
 
+use std::io::{BufRead as _, BufReader as StdBufReader, Read as _, Write as _};
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 use sm_rpc::{
     AuthParams, HelloResult, JsonRpcRequest, JsonRpcResponse, Principal, RpcError, RpcErrorCode,
+    DAEMON_API_ID,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -43,6 +47,7 @@ impl RpcClient {
         if !hello.ok {
             anyhow::bail!("rpc.hello rejected");
         }
+        validate_daemon_compatibility(&hello)?;
         Ok(client)
     }
 
@@ -125,4 +130,185 @@ pub fn socket_alive(socket: &Path) -> bool {
     }
     // Best-effort sync check via std
     std::os::unix::net::UnixStream::connect(socket).is_ok()
+}
+
+/// Fingerprint the executable bytes once per process.
+///
+/// The daemon caches this before binding its socket. After an atomic binary
+/// replacement, new clients therefore reject the still-running old process
+/// even when the public RPC API identifier did not change.
+pub fn current_executable_fingerprint() -> anyhow::Result<String> {
+    static FINGERPRINT: OnceLock<Result<String, String>> = OnceLock::new();
+    FINGERPRINT
+        .get_or_init(|| {
+            let path = std::env::current_exe().map_err(|e| e.to_string())?;
+            fingerprint_file(&path).map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(|error| anyhow!(error))
+}
+
+fn fingerprint_file(path: &Path) -> std::io::Result<String> {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut hash = FNV_OFFSET;
+    let mut size = 0u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        size += read as u64;
+        for byte in &buffer[..read] {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    }
+    Ok(format!("fnv1a64:{size}:{hash:016x}"))
+}
+
+fn validate_daemon_compatibility(hello: &HelloResult) -> anyhow::Result<()> {
+    if hello.server.as_deref() != Some(DAEMON_API_ID) {
+        anyhow::bail!(
+            "incompatible sm daemon: expected {DAEMON_API_ID}, got {}. Stop the old daemon and restart with the same sm binary as the client",
+            hello.server.as_deref().unwrap_or("unknown")
+        );
+    }
+    let expected_build = current_executable_fingerprint()?;
+    if hello.build_id.as_deref() != Some(expected_build.as_str()) {
+        anyhow::bail!(
+            "stale sm daemon build: expected {expected_build}, got {}. Restart the daemon after installing a new sm binary",
+            hello.build_id.as_deref().unwrap_or("unknown")
+        );
+    }
+    Ok(())
+}
+
+/// Synchronously probe the daemon contract before reusing an existing socket.
+pub fn probe_compatible_daemon(
+    socket: &Path,
+    principal: Principal,
+    token: &str,
+) -> anyhow::Result<HelloResult> {
+    let mut stream = StdUnixStream::connect(socket)
+        .with_context(|| format!("connect to {}", socket.display()))?;
+    let timeout = Some(Duration::from_secs(2));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    let request = JsonRpcRequest::new(
+        1,
+        "rpc.hello",
+        serde_json::to_value(AuthParams {
+            principal,
+            token: token.to_string(),
+        })?,
+    );
+    serde_json::to_writer(&mut stream, &request)?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+
+    let mut line = String::new();
+    StdBufReader::new(stream).read_line(&mut line)?;
+    if line.is_empty() {
+        anyhow::bail!("daemon closed connection during rpc.hello");
+    }
+    let response: JsonRpcResponse = serde_json::from_str(line.trim())?;
+    if let Some(error) = response.error {
+        anyhow::bail!("rpc.hello failed: {error}");
+    }
+    let hello: HelloResult = serde_json::from_value(
+        response
+            .result
+            .ok_or_else(|| anyhow!("rpc.hello response missing result"))?,
+    )?;
+    validate_daemon_compatibility(&hello)?;
+    Ok(hello)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    #[tokio::test]
+    async fn async_client_rejects_legacy_daemon_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("legacy.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut request)
+                .unwrap();
+            assert!(request.contains("rpc.hello"));
+            writeln!(
+                stream,
+                "{}",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "principal": "agent",
+                        "ok": true,
+                        "server": "sm-daemon/0.1.0"
+                    }
+                })
+            )
+            .unwrap();
+        });
+
+        let error = match RpcClient::connect(&socket, Principal::Agent, "test-token").await {
+            Ok(_) => panic!("legacy daemon must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("incompatible sm daemon"),
+            "unexpected error: {error:#}"
+        );
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_client_rejects_stale_daemon_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stale.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut request)
+                .unwrap();
+            writeln!(
+                stream,
+                "{}",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "principal": "agent",
+                        "ok": true,
+                        "server": DAEMON_API_ID,
+                        "build_id": "fnv1a64:1:0000000000000000"
+                    }
+                })
+            )
+            .unwrap();
+        });
+
+        let error = match RpcClient::connect(&socket, Principal::Agent, "test-token").await {
+            Ok(_) => panic!("stale daemon build must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("stale sm daemon build"),
+            "unexpected error: {error:#}"
+        );
+        server.join().unwrap();
+    }
 }

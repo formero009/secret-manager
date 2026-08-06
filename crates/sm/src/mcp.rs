@@ -18,8 +18,11 @@ use crate::rpc_client::RpcClient;
 pub const MCP_TOOL_NAMES: &[&str] = &[
     "secret_list",
     "secret_describe",
+    "profile_list",
+    "profile_get",
     "use_run",
     "use_ssh",
+    "use_transfer",
     "use_http",
 ];
 
@@ -27,12 +30,7 @@ pub const MCP_TOOL_NAMES: &[&str] = &[
 pub fn is_forbidden_get_tool(name: &str) -> bool {
     matches!(
         name,
-        "secret_get"
-            | "secret.get"
-            | "get_secret"
-            | "get"
-            | "secrets_get"
-            | "sm_secret_get"
+        "secret_get" | "secret.get" | "get_secret" | "get" | "secrets_get" | "sm_secret_get"
     )
 }
 
@@ -63,8 +61,41 @@ fn tool_defs() -> Value {
             }
         },
         {
+            "name": "profile_list",
+            "description": "List profile metadata only (SSH connection templates and config packages); never returns secret plaintext. Use action=ssh and query (such as a host suffix, environment, or profile-name fragment) to locate one target before profile_get. For remote commands, then call use_ssh with that profile — do not use use_run to invoke sm or ssh.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "description": "Optional filter: ssh | config | http"
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive metadata filter: profile name, host, user, label, or action. Example: \"239\"."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "profile_get",
+            "description": "Get one profile by name. SSH: host/user/auth secret refs. Config: full JSON data with sensitive fields as {\"$secret\":\"name\"} only — NEVER expanded. Use secret refs with use_http/use_run; do not ask for plaintext secrets.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Profile name (e.g. llm/openai, prod-jumper)"
+                    }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "use_run",
-            "description": "Run a local command with secrets injected as environment variables by the sm daemon. Pass secret names (not values). Output may be redacted. Do not request or echo secret plaintext.",
+            "description": "Run an allowlisted LOCAL program with secrets injected as environment variables by the sm daemon. Pass secret names (not values). Do NOT invoke sm, ssh, or a remote command here: use use_ssh with a saved SSH profile instead. Output may be redacted; do not request or echo secret plaintext.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -94,7 +125,7 @@ fn tool_defs() -> Value {
         },
         {
             "name": "use_ssh",
-            "description": "Run a remote command over SSH via sm (profile or ad-hoc). Auth uses secret refs only — never pass passwords/keys. Response has no secret material.",
+            "description": "Preferred tool for remote commands: sm opens SSH from the saved profile and supplies referenced credentials itself. First use profile_list(action=ssh, query=...) only if the profile name is unknown; otherwise call this tool directly. Auth uses secret refs only — never pass passwords/keys. Response has no secret material.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -120,12 +151,44 @@ fn tool_defs() -> Value {
                     "command": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Remote command argv"
+                        "description": "Remote program argv, e.g. [\"cat\", \"/path/to/file\"]. sm supplies SSH itself: do not pass a shell string such as \"ssh root@host ...\". Use script for multi-line shell text."
+                    },
+                    "script": {
+                        "type": "string",
+                        "description": "Explicit multi-line POSIX shell script sent through SSH stdin to sh -s. Use instead of command for heredocs or multi-line Python; do not provide both."
                     },
                     "allocate_tty": { "type": "boolean" },
                     "timeout_ms": { "type": "integer" }
                 },
-                "required": ["command"],
+                "anyOf": [
+                    { "required": ["command"] },
+                    { "required": ["script"] }
+                ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "use_transfer",
+            "description": "Transfer a file or directory by SSH through sm. Pass a profile or secret references, and local/remote paths only; never pass file content, passwords, or private keys. The response contains only a transfer summary.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "direction": { "type": "string", "enum": ["put", "get"] },
+                    "profile": { "type": "string", "description": "Saved SSH profile name (preferred)" },
+                    "host": { "type": "string" },
+                    "port": { "type": "integer" },
+                    "user": { "type": "string" },
+                    "auth": {
+                        "type": "object",
+                        "description": "Ad-hoc auth: {\"type\":\"password|private_key\",\"secret\":\"name\"}"
+                    },
+                    "jumps": { "type": "array", "items": { "type": "object" } },
+                    "local_path": { "type": "string", "description": "Daemon-visible local source (put) or destination (get)" },
+                    "remote_path": { "type": "string" },
+                    "recursive": { "type": "boolean" },
+                    "timeout_ms": { "type": "integer" }
+                },
+                "required": ["direction", "local_path", "remote_path"],
                 "additionalProperties": false
             }
         },
@@ -173,7 +236,10 @@ fn resolve_agent_token(paths: &SmPaths) -> anyhow::Result<String> {
     auth_tokens::read_agent_token(paths)
 }
 
-/// Run MCP server on stdin/stdout (line-delimited or Content-Length framed JSON-RPC).
+/// Run MCP server on stdin/stdout.
+///
+/// Wire format: **NDJSON** (one JSON-RPC object per line), matching the official
+/// MCP SDK stdio transport and Claude Code. Content-Length requests are still accepted.
 pub async fn run_mcp_stdio(paths: SmPaths) -> anyhow::Result<()> {
     crate::daemon::ensure_daemon_running(&paths)?;
     let sock = resolve_socket(&paths);
@@ -194,10 +260,7 @@ pub async fn run_mcp_stdio(paths: SmPaths) -> anyhow::Result<()> {
 
         // Notifications have no id (or null) and need no response for some methods.
         let id = msg.get("id").cloned();
-        let method = msg
-            .get("method")
-            .and_then(|m| m.as_str())
-            .unwrap_or("");
+        let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
         // JSON-RPC response to a previous request (shouldn't happen on server stdin)
         if method.is_empty() {
@@ -217,7 +280,7 @@ pub async fn run_mcp_stdio(paths: SmPaths) -> anyhow::Result<()> {
                         "name": "sm-mcp",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "sm secret broker for agents. Use secret names/refs and use_* tools. Never request plaintext secrets; secret_get is not available."
+                    "instructions": "sm secret broker for agents. Use secret names/refs, profile_list/profile_get for non-sensitive config packages (config profiles keep secrets as {\"$secret\":\"name\"} only), and use_* tools. Never request plaintext secrets; secret_get is not available."
                 });
                 mcp_result(id.clone().unwrap_or(Value::Null), result)
             }
@@ -232,20 +295,15 @@ pub async fn run_mcp_stdio(paths: SmPaths) -> anyhow::Result<()> {
             }
             "tools/call" => {
                 let params = msg.get("params").cloned().unwrap_or(json!({}));
-                let tool_name = params
-                    .get("name")
-                    .and_then(|n| n.as_str())
-                    .unwrap_or("");
-                let arguments = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or(json!({}));
+                let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
                 let call_result = call_tool(&mut client, tool_name, arguments).await;
                 mcp_result(id.clone().unwrap_or(Value::Null), call_result)
             }
-            "resources/list" => {
-                mcp_result(id.clone().unwrap_or(Value::Null), json!({ "resources": [] }))
-            }
+            "resources/list" => mcp_result(
+                id.clone().unwrap_or(Value::Null),
+                json!({ "resources": [] }),
+            ),
             "prompts/list" => {
                 mcp_result(id.clone().unwrap_or(Value::Null), json!({ "prompts": [] }))
             }
@@ -275,16 +333,30 @@ async fn call_tool(client: &mut RpcClient, name: &str, arguments: Value) -> Valu
     let rpc_result = match name {
         "secret_list" => client.call_raw("secret.list", json!({})).await,
         "secret_describe" => {
-            let n = arguments
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let n = arguments.get("name").and_then(|v| v.as_str()).unwrap_or("");
             if n.is_empty() {
                 return tool_error("name is required");
             }
             client
                 .call_raw("secret.describe", json!({ "name": n }))
                 .await
+        }
+        "profile_list" => {
+            let action = arguments.get("action").cloned().unwrap_or(Value::Null);
+            match client
+                .call_raw("profile.list", json!({ "action": action }))
+                .await
+            {
+                Ok(result) => filter_profile_list(result, arguments.get("query")),
+                Err(error) => Err(error),
+            }
+        }
+        "profile_get" => {
+            let n = arguments.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if n.is_empty() {
+                return tool_error("name is required");
+            }
+            client.call_raw("profile.get", json!({ "name": n })).await
         }
         "use_run" => {
             let mut params = arguments.clone();
@@ -297,7 +369,13 @@ async fn call_tool(client: &mut RpcClient, name: &str, arguments: Value) -> Valu
             // rename is already "with" in schema; RPC also uses "with"
             client.call_raw("use.run", params).await
         }
-        "use_ssh" => client.call_raw("use.ssh", arguments).await,
+        "use_ssh" => {
+            if let Err(message) = validate_use_ssh_arguments(&arguments) {
+                return tool_error(message);
+            }
+            client.call_raw("use.ssh", arguments).await
+        }
+        "use_transfer" => client.call_raw("use.transfer", arguments).await,
         "use_http" => {
             let mut params = arguments.clone();
             if params.get("method").and_then(|m| m.as_str()).is_none() {
@@ -319,6 +397,88 @@ async fn call_tool(client: &mut RpcClient, name: &str, arguments: Value) -> Valu
         Ok(v) => tool_success(&v),
         Err(e) => tool_error(format!("{e:#}")),
     }
+}
+
+/// Apply an MCP-only metadata filter after the authoritative RPC action filter.
+///
+/// The daemon deliberately keeps `profile.list` small and stable. Filtering at
+/// the adapter avoids an RPC schema change while preventing agents from pulling
+/// every profile merely to locate one known environment (for example `239`).
+fn filter_profile_list(result: Value, query: Option<&Value>) -> anyhow::Result<Value> {
+    let Some(query) = query
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+    else {
+        return Ok(result);
+    };
+    let needle = query.to_lowercase();
+    let profiles = result
+        .get("profiles")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("profile.list response is missing profiles"))?;
+    let filtered: Vec<Value> = profiles
+        .iter()
+        .filter(|profile| profile_metadata_matches(profile, &needle))
+        .cloned()
+        .collect();
+    Ok(json!({ "profiles": filtered }))
+}
+
+fn profile_metadata_matches(profile: &Value, needle: &str) -> bool {
+    let matches_text = |key: &str| {
+        profile
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.to_lowercase().contains(needle))
+    };
+    matches_text("name")
+        || matches_text("action")
+        || matches_text("host")
+        || matches_text("user")
+        || profile
+            .get("labels")
+            .and_then(Value::as_array)
+            .is_some_and(|labels| {
+                labels.iter().any(|label| {
+                    label
+                        .as_str()
+                        .is_some_and(|value| value.to_lowercase().contains(needle))
+                })
+            })
+}
+
+fn validate_use_ssh_arguments(arguments: &Value) -> Result<(), String> {
+    let command = arguments.get("command");
+    let script = arguments.get("script");
+    if let Some(value) = command {
+        let Some(items) = value.as_array() else {
+            return Err("command must be a string array, for example [\"cat\", \"/path/to/file\"]. sm opens SSH from the selected profile; do not pass an ssh command string.".into());
+        };
+        if items.iter().any(|item| !item.is_string()) {
+            return Err("command must contain only strings, for example [\"systemctl\", \"status\", \"nginx\"].".into());
+        }
+        if items.is_empty() {
+            return Err("command must not be empty. Provide a string array or use script for multi-line shell text.".into());
+        }
+    }
+    if let Some(value) = script {
+        if !value.is_string() {
+            return Err("script must be a string containing a POSIX shell script.".into());
+        }
+        if value.as_str().is_some_and(str::is_empty) {
+            return Err("script must not be empty.".into());
+        }
+    }
+    if command.is_some() && script.is_some() {
+        return Err(
+            "provide either command (string array) or script (multi-line text), not both.".into(),
+        );
+    }
+    if command.is_none() && script.is_none() {
+        return Err("command is required as a string array, for example [\"cat\", \"/path/to/file\"]. Use script only for multi-line shell text.".into());
+    }
+    Ok(())
 }
 
 fn tool_success(value: &Value) -> Value {
@@ -361,7 +521,11 @@ fn mcp_error(id: Value, code: i32, message: impl Into<String>) -> Value {
     })
 }
 
-/// Read one MCP message: prefer Content-Length framing; fall back to newline JSON.
+/// Read one MCP message.
+///
+/// Claude Code / official `@modelcontextprotocol/sdk` stdio transport uses
+/// **newline-delimited JSON** (`JSON\n`). We also accept legacy Content-Length
+/// framing for manual tools and older clients.
 fn read_mcp_message(reader: &mut impl BufRead) -> anyhow::Result<Option<Value>> {
     let mut first = String::new();
     let n = reader.read_line(&mut first)?;
@@ -397,7 +561,7 @@ fn read_mcp_message(reader: &mut impl BufRead) -> anyhow::Result<Option<Value>> 
         return Ok(Some(v));
     }
 
-    // Line-delimited JSON (handy for tests and simple clients)
+    // Newline-delimited JSON (Claude Code / official MCP SDK stdio)
     let v: Value = serde_json::from_str(trimmed)
         .with_context(|| format!("invalid MCP JSON line: {trimmed}"))?;
     Ok(Some(v))
@@ -416,9 +580,10 @@ fn parse_content_length(headers: &str) -> Option<usize> {
 }
 
 fn write_mcp_message(out: &mut impl Write, msg: &Value) -> anyhow::Result<()> {
-    let body = serde_json::to_vec(msg)?;
-    // Content-Length framing is the MCP stdio standard.
-    write!(out, "Content-Length: {}\r\n\r\n", body.len())?;
+    // Official MCP SDK stdio transport: one JSON object per line (NDJSON).
+    // Claude Code health-checks with this framing; Content-Length replies time out.
+    let mut body = serde_json::to_vec(msg)?;
+    body.push(b'\n');
     out.write_all(&body)?;
     out.flush()?;
     Ok(())
@@ -435,8 +600,11 @@ pub fn tool_to_rpc_method(tool: &str) -> Option<&'static str> {
     match tool {
         "secret_list" => Some("secret.list"),
         "secret_describe" => Some("secret.describe"),
+        "profile_list" => Some("profile.list"),
+        "profile_get" => Some("profile.get"),
         "use_run" => Some("use.run"),
         "use_ssh" => Some("use.ssh"),
+        "use_transfer" => Some("use.transfer"),
         "use_http" => Some("use.http"),
         _ => None,
     }
@@ -456,15 +624,19 @@ mod tests {
             .collect();
         assert_eq!(names, MCP_TOOL_NAMES);
         for n in &names {
-            assert!(!n.contains("get") || *n == "secret_describe"); // describe ok
+            // secret_get forbidden; profile_get is allowed (refs/meta only).
             assert_ne!(*n, "secret_get");
             assert!(!is_forbidden_get_tool(n));
         }
+        assert!(names.contains(&"profile_list"));
+        assert!(names.contains(&"profile_get"));
         assert!(is_forbidden_get_tool("secret_get"));
         assert!(is_forbidden_get_tool("secret.get"));
         assert!(tool_to_rpc_method("secret_get").is_none());
         assert_eq!(tool_to_rpc_method("secret_list"), Some("secret.list"));
+        assert_eq!(tool_to_rpc_method("profile_get"), Some("profile.get"));
         assert_eq!(tool_to_rpc_method("use_ssh"), Some("use.ssh"));
+        assert_eq!(tool_to_rpc_method("use_transfer"), Some("use.transfer"));
     }
 
     #[test]
@@ -484,5 +656,59 @@ mod tests {
             );
         }
     }
-}
 
+    #[test]
+    fn ssh_command_validation_explains_the_expected_array() {
+        let err = validate_use_ssh_arguments(&json!({ "command": "ssh root@example cat /x" }))
+            .unwrap_err();
+        assert!(err.contains("string array"));
+        assert!(err.contains("cat"));
+        assert!(validate_use_ssh_arguments(&json!({ "command": ["cat", "/x"] })).is_ok());
+        assert!(validate_use_ssh_arguments(&json!({ "script": "printf ok\\n" })).is_ok());
+    }
+
+    #[test]
+    fn profile_list_query_filters_metadata() {
+        let result = json!({
+            "profiles": [
+                {"name": "smartit_239", "action": "ssh", "host": "10.10.91.239", "user": "root", "secret_ref": "private"},
+                {"name": "llm/default", "action": "config", "labels": ["llm", "default"], "secret_ref": "another-private"}
+            ]
+        });
+        let filtered = filter_profile_list(result, Some(&json!("239"))).unwrap();
+        assert_eq!(filtered["profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["profiles"][0]["name"], "smartit_239");
+
+        let labels = filter_profile_list(
+            json!({"profiles": [{"name": "x", "labels": ["production"]}]}),
+            Some(&json!("PROD")),
+        )
+        .unwrap();
+        assert_eq!(labels["profiles"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn tool_descriptions_direct_agents_to_use_ssh() {
+        let tools = tool_defs();
+        let run = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "use_run")
+            .unwrap();
+        let ssh = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "use_ssh")
+            .unwrap();
+        assert!(run["description"]
+            .as_str()
+            .unwrap()
+            .contains("Do NOT invoke sm, ssh"));
+        assert!(ssh["description"]
+            .as_str()
+            .unwrap()
+            .contains("Preferred tool"));
+    }
+}

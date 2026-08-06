@@ -84,6 +84,10 @@ impl SmPaths {
         self.runtime_dir().join("smd.pid")
     }
 
+    pub fn daemon_lock_file(&self) -> PathBuf {
+        self.runtime_dir().join("smd.lock")
+    }
+
     /// Token authenticating the human CLI (0600).
     pub fn human_token_file(&self) -> PathBuf {
         self.runtime_dir().join("human.token")

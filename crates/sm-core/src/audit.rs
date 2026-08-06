@@ -30,6 +30,15 @@ pub struct AuditEvent {
     pub result: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
+    /// transfer direction: put | get
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
 }
 
 impl AuditEvent {
@@ -46,6 +55,10 @@ impl AuditEvent {
             exit_code: None,
             result: None,
             error_code: None,
+            direction: None,
+            local_path: None,
+            remote_path: None,
+            bytes: None,
         }
     }
 
@@ -86,6 +99,26 @@ impl AuditEvent {
 
     pub fn with_error_code(mut self, code: impl Into<String>) -> Self {
         self.error_code = Some(code.into());
+        self
+    }
+
+    pub fn with_direction(mut self, direction: impl Into<String>) -> Self {
+        self.direction = Some(direction.into());
+        self
+    }
+
+    pub fn with_local_path(mut self, path: impl Into<String>) -> Self {
+        self.local_path = Some(path.into());
+        self
+    }
+
+    pub fn with_remote_path(mut self, path: impl Into<String>) -> Self {
+        self.remote_path = Some(path.into());
+        self
+    }
+
+    pub fn with_bytes(mut self, bytes: u64) -> Self {
+        self.bytes = Some(bytes);
         self
     }
 }

@@ -37,6 +37,7 @@ MCP adapter ┘         │
 | `profile.list` / `get` / `set` / `delete` | ✅ | list/get(meta) ✅；改 ❌ |
 | `use.run` | ✅ | ✅（更严策略） |
 | `use.ssh` | ✅ | ✅ |
+| `use.transfer` | ✅ | ✅（可更严：大小/路径） |
 | `use.http` | ✅ | ✅ |
 | `audit.query` | ✅ | ❌ 或只读摘要 |
 | `migrate.export` | ✅ | ❌ |
@@ -74,11 +75,29 @@ MCP adapter ┘         │
 ### profile
 
 ```json
-{ "method": "profile.list", "params": { "action": "ssh" } }
+{ "method": "profile.list", "params": { "action": "ssh|config" } }
 { "method": "profile.get", "params": { "name": "prod-jumper" } }
-{ "method": "profile.set", "params": { /* ssh/http profile 对象 */ } }
+{ "method": "profile.set", "params": { /* ssh 或 config 对象，仅 secret 引用 */ } }
 ```
 
+Config 示例：
+
+```json
+{
+  "method": "profile.set",
+  "params": {
+    "name": "llm/openai",
+    "action": "config",
+    "data": {
+      "base_url": "https://api.openai.com/v1",
+      "model": "gpt-4o",
+      "api_key": { "$secret": "llm/openai" }
+    }
+  }
+}
+```
+
+Agent 可 get/list；`data` 中 `$secret` **不展开**。
 ### use.run
 
 ```json
@@ -143,6 +162,37 @@ MCP adapter ┘         │
 - 跳板：按 `jumps` 链构造 ProxyJump 或等价多跳；**每跳 auth 独立**
 - 返回：exit_code + 脱敏 stdout/stderr；无 secret 字段
 
+### use.transfer
+
+路径级文件传输（**Agent 必备**）。认证模型与 `use.ssh` 相同；**文件正文不得**出现在请求「内容字段」或响应中（请求只带路径）。
+
+```json
+{
+  "method": "use.transfer",
+  "params": {
+    "direction": "put",
+    "profile": "prod-jumper",
+    "local_path": "/home/user/work/app.tgz",
+    "remote_path": "/opt/app/app.tgz",
+    "recursive": false,
+    "timeout_ms": 300000
+  }
+}
+→ {
+  "exit_code": 0,
+  "bytes": 1048576,
+  "sha256": "optional-hex",
+  "stderr_redacted": "",
+  "duration_ms": 1200
+}
+```
+
+`direction`: `put` | `get`。
+ad-hoc host/user/auth/jumps 与 `use.ssh` 对齐（仍不返回密钥）。
+实现：系统 `scp`（或等价）+ 现有 ASKPASS / IdentityFile / ProxyJump。
+策略：本地路径 allowlist 或禁 `..`、大小上限；超限 → `policy_denied` / `invalid_params`。
+**禁止**：响应或错误信息中的临时私钥路径、文件正文。
+
 ### use.http
 
 ```json
@@ -172,10 +222,12 @@ sm get <name>
 sm list
 sm rm <name>
 
-sm profile list|show|edit   # SSH/HTTP profiles
-
+sm profile list|show|set|rm   # SSH / config profiles
+# config 例：
+# sm profile set llm/openai --action config --data '{"base_url":"…","model":"…","api_key":{"$secret":"llm/openai"}}'
 sm run  --with <name>[=ENV] -- <cmd>...
 sm ssh  <profile|--host ...> -- <remote command...>
+sm transfer put|get --profile <name> --local <path> --remote <path> [--recursive]
 sm http --url ... --header "Authorization: Bearer {{secret:api/x}}"
 
 sm daemon start|stop|status
@@ -209,3 +261,5 @@ Agent **不提供** `sm get` 的 RPC 等价物；CLI 若检测为 agent 环境�
   "exit_code": 0
 }
 ```
+
+transfer 审计另含 `direction`、`local_path`、`remote_path`、`bytes`（无正文）。

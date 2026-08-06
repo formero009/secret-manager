@@ -51,13 +51,14 @@ pub fn allowed(principal: Principal, method: Method) -> bool {
         | Method::UseRun
         | Method::UseSsh
         | Method::UseHttp
+        | Method::UseTransfer
         | Method::ProfileList
         | Method::ProfileGet => true,
         Method::SessionUnlock | Method::SessionLock => principal == Principal::Human,
         Method::SecretGet | Method::SecretSet | Method::SecretDelete => {
             principal == Principal::Human
         }
-        Method::ProfileSet | Method::ProfileDelete => principal == Principal::Human,
+        Method::ProfileSet | Method::ProfileClone | Method::ProfileDelete => principal == Principal::Human,
     }
 }
 
@@ -88,6 +89,7 @@ mod tests {
         assert!(!allowed(Principal::Agent, Method::SessionUnlock));
         assert!(!allowed(Principal::Agent, Method::SessionLock));
         assert!(!allowed(Principal::Agent, Method::ProfileSet));
+        assert!(!allowed(Principal::Agent, Method::ProfileClone));
         assert!(!allowed(Principal::Agent, Method::ProfileDelete));
     }
 
@@ -100,6 +102,7 @@ mod tests {
         assert!(allowed(Principal::Agent, Method::UseRun));
         assert!(allowed(Principal::Agent, Method::UseSsh));
         assert!(allowed(Principal::Agent, Method::UseHttp));
+        assert!(allowed(Principal::Agent, Method::UseTransfer));
         assert!(allowed(Principal::Agent, Method::ProfileList));
         assert!(allowed(Principal::Agent, Method::ProfileGet));
     }
@@ -118,10 +121,12 @@ mod tests {
             Method::ProfileList,
             Method::ProfileGet,
             Method::ProfileSet,
+            Method::ProfileClone,
             Method::ProfileDelete,
             Method::UseRun,
             Method::UseSsh,
             Method::UseHttp,
+            Method::UseTransfer,
         ] {
             assert!(allowed(Principal::Human, m), "{m:?}");
         }
@@ -132,6 +137,8 @@ mod tests {
         let err = check(Principal::Agent, Method::SecretGet).unwrap_err();
         assert_eq!(err.code, RpcErrorCode::PermissionDenied);
         let err = check(Principal::Agent, Method::ProfileSet).unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::PermissionDenied);
+        let err = check(Principal::Agent, Method::ProfileClone).unwrap_err();
         assert_eq!(err.code, RpcErrorCode::PermissionDenied);
     }
 }

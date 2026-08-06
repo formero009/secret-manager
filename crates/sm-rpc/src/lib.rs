@@ -13,3 +13,10 @@ pub use error::{RpcError, RpcErrorCode};
 pub use methods::{Method, METHOD_NAMES};
 pub use permission::{allowed, Principal};
 pub use types::*;
+
+/// Compatibility identifier for the daemon RPC contract.
+///
+/// This is intentionally independent from the package version so an installed
+/// old daemon cannot silently serve a newer CLI/MCP adapter with incompatible
+/// request semantics.
+pub const DAEMON_API_ID: &str = "sm-daemon-api/2";

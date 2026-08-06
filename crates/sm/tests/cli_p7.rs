@@ -64,36 +64,19 @@ fn rpc_call(
     serde_json::from_str(line.trim()).expect("parse response")
 }
 
-/// Read one Content-Length framed MCP message.
+/// Read one NDJSON MCP message (official MCP SDK / Claude Code stdio framing).
 fn read_framed(reader: &mut impl BufRead) -> serde_json::Value {
-    let mut headers = String::new();
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).expect("read header");
-        assert!(n > 0, "eof waiting for MCP headers");
-        headers.push_str(&line);
-        if line == "\n" || line == "\r\n" {
-            break;
-        }
-    }
-    let mut len = None;
-    for line in headers.lines() {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                len = Some(v.trim().parse::<usize>().unwrap());
-            }
-        }
-    }
-    let len = len.expect("content-length");
-    let mut buf = vec![0u8; len];
-    std::io::Read::read_exact(&mut *reader, &mut buf).unwrap();
-    serde_json::from_slice(&buf).expect("mcp json")
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).expect("read mcp line");
+    assert!(n > 0, "eof waiting for MCP message");
+    serde_json::from_str(line.trim()).expect("mcp json")
 }
 
 fn write_framed(writer: &mut impl Write, msg: &serde_json::Value) {
+    // Newline-delimited JSON — matches @modelcontextprotocol/sdk StdioClientTransport.
     let body = serde_json::to_vec(msg).unwrap();
-    write!(writer, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
     writer.write_all(&body).unwrap();
+    writer.write_all(b"\n").unwrap();
     writer.flush().unwrap();
 }
 
@@ -302,11 +285,15 @@ fn mcp_tools_list_has_no_get_and_list_works() {
         .collect();
     assert!(names.contains(&"secret_list"));
     assert!(names.contains(&"secret_describe"));
+    assert!(names.contains(&"profile_list"));
+    assert!(names.contains(&"profile_get"));
     assert!(names.contains(&"use_run"));
     assert!(names.contains(&"use_ssh"));
+    assert!(names.contains(&"use_transfer"));
     assert!(names.contains(&"use_http"));
-    assert!(!names.iter().any(|n| n.contains("get") && *n != "secret_describe"));
+    // profile_get is allowed (config/meta only); secret_get is not.
     assert!(!names.contains(&"secret_get"));
+    assert!(!names.iter().any(|n| *n == "secret_get" || *n == "secret.get" || *n == "get_secret"));
     for t in tools {
         let n = t["name"].as_str().unwrap();
         assert_ne!(n, "secret_get");
@@ -378,4 +365,14 @@ fn mcp_help_lists_subcommand() {
         .assert()
         .success()
         .stdout(predicate::str::contains("MCP").or(predicate::str::contains("mcp")));
+}
+
+#[test]
+fn transfer_help_lists_put_and_get() {
+    sm_cmd()
+        .args(["transfer", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("put"))
+        .stdout(predicate::str::contains("get"));
 }

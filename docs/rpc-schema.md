@@ -233,13 +233,53 @@
 ### 4.3 profile
 
 ```json
-{ "method": "profile.list", "params": { "action": "ssh" } }
+{ "method": "profile.list", "params": { "action": "ssh|config" } }
 { "method": "profile.get", "params": { "name": "prod-jumper" } }
-{ "method": "profile.set", "params": { /* SSH profile 对象，仅 secret 引用 */ } }
+{ "method": "profile.set", "params": { /* 见下 */ } }
 { "method": "profile.delete", "params": { "name": "prod-jumper" } }
 ```
 
-`profile.get` / list 可含 `secret_ref`，**不含**密钥内容。
+- `profile.list` / `profile.get`：**human 与 agent 均可**；只含元数据与 **secret 引用**，**永不含**密钥明文。
+- `profile.set` / `profile.delete`：仅 human。
+
+#### SSH profile.set
+
+```json
+{
+  "method": "profile.set",
+  "params": {
+    "name": "prod-jumper",
+    "action": "ssh",
+    "host": "10.0.0.5",
+    "port": 22,
+    "user": "deploy",
+    "auth": { "type": "password", "secret": "ssh/prod" },
+    "jumps": []
+  }
+}
+```
+
+省略 `action` 时默认 `ssh`（兼容旧客户端）。
+
+#### Config profile.set（整套非敏感配置 + `$secret` 引用）
+
+```json
+{
+  "method": "profile.set",
+  "params": {
+    "name": "llm/openai",
+    "action": "config",
+    "labels": ["llm"],
+    "data": {
+      "base_url": "https://api.openai.com/v1",
+      "model": "gpt-4o",
+      "api_key": { "$secret": "llm/openai" }
+    }
+  }
+}
+```
+
+`profile.get` 对 config 原样返回 `data`（含 `{"$secret":"…"}` 节点），**不 resolve**。Agent 应读取非敏感字段，并用 ref 调用 `use.*`。
 
 ### 4.4 `use.run`
 

@@ -1,4 +1,4 @@
-//! Action executors for sm (P2: use.run; P3/P4: use.ssh; P5: use.http).
+//! Action executors for sm (P2: use.run; P3/P4: use.ssh; P5: use.http; P11: transfer).
 
 pub mod http;
 pub mod redact;
@@ -14,5 +14,6 @@ pub use run::{run_command, RunOutput, RunSpec, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT
 pub use ssh::{
     assert_argv_has_no_secrets, build_ssh_config, classify_ssh_failure, cleanup_temp,
     default_known_hosts, hop_label, lookup_password_for_prompt, password_map_keys, plan_ssh_argv,
-    proxy_jump_string, run_ssh, write_temp_key, SshArgvPlan, SshAuthMaterial, SshHop, SshSpec,
+    plan_scp_argv, proxy_jump_string, render_remote_command, run_scp, run_ssh, write_temp_key, ScpArgvPlan,
+    ScpDirection, ScpOutput, ScpSpec, SshArgvPlan, SshAuthMaterial, SshHop, SshSpec,
 };

@@ -443,3 +443,59 @@ fn use_ssh_private_key_path_no_pem_in_response() {
         .args(["daemon", "stop"])
         .ok();
 }
+
+#[test]
+fn cli_ssh_accepts_serialized_null_script() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    setup_unlocked(home);
+
+    let sock = home.join("runtime/smd.sock");
+    let human_token = std::fs::read_to_string(home.join("runtime/human.token")).unwrap();
+    let response = rpc_call(
+        &sock,
+        "human",
+        human_token.trim(),
+        "use.ssh",
+        serde_json::json!({
+            "host": "127.0.0.1",
+            "port": 1,
+            "user": "nobody",
+            "auth": { "type": "password", "secret": "ssh/prod" },
+            "command": ["true"],
+            "script": null,
+            "timeout_ms": 1000
+        }),
+    );
+    assert_ne!(response["error"]["data"]["sm_code"], "invalid_params");
+
+    sm_cmd()
+        .env("SM_HOME", home)
+        .args([
+            "ssh",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "1",
+            "--user",
+            "nobody",
+            "--auth-type",
+            "password",
+            "--secret",
+            "ssh/prod",
+            "--timeout-ms",
+            "1000",
+            "--json",
+            "--",
+            "true",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("exit_code"))
+        .stderr(predicate::str::contains("ssh requires a remote command").not());
+
+    let _ = sm_cmd()
+        .env("SM_HOME", home)
+        .args(["daemon", "stop"])
+        .ok();
+}

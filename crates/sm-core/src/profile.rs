@@ -1,10 +1,14 @@
-//! SSH (and future HTTP) profile storage under `vault/profiles/`.
-//! Profiles never store secret plaintext — only refs + connection params.
+//! Profile storage under `vault/profiles/`.
+//!
+//! Profiles never store secret **plaintext**. SSH/HTTP profiles hold connection
+//! params + secret refs; **config** profiles hold arbitrary JSON with
+//! `{"$secret":"name"}` nodes for sensitive fields (refs only, never values).
 
 use chrono::{DateTime, Utc};
 use fs_err as fs;
 use fs_err::os::unix::fs::OpenOptionsExt;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -19,6 +23,8 @@ use crate::paths::SmPaths;
 pub enum ProfileAction {
     Ssh,
     Http,
+    /// Generic non-secret configuration package for agents (LLM, services, …).
+    Config,
 }
 
 impl ProfileAction {
@@ -26,6 +32,7 @@ impl ProfileAction {
         match self {
             Self::Ssh => "ssh",
             Self::Http => "http",
+            Self::Config => "config",
         }
     }
 
@@ -33,6 +40,7 @@ impl ProfileAction {
         match s {
             "ssh" => Some(Self::Ssh),
             "http" => Some(Self::Http),
+            "config" => Some(Self::Config),
             _ => None,
         }
     }
@@ -125,7 +133,127 @@ fn default_action_ssh() -> ProfileAction {
     ProfileAction::Ssh
 }
 
-/// Metadata-only view safe for list (no extra fields beyond connection meta).
+fn default_action_config() -> ProfileAction {
+    ProfileAction::Config
+}
+
+/// Generic configuration profile: non-sensitive fields + `$secret` refs.
+///
+/// Sensitive values must be referenced as pure objects:
+/// `{"$secret": "vault/secret-name"}` — never plaintext tokens/passwords.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_action_config")]
+    pub action: ProfileAction,
+    /// Arbitrary JSON (object recommended). Secret leaves are `{"$secret":"…"}`.
+    pub data: Value,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default = "Utc::now")]
+    pub created_at: DateTime<Utc>,
+    #[serde(default = "Utc::now")]
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Discriminated profile stored on disk / returned by profile.get.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Profile {
+    Ssh(SshProfile),
+    Config(ConfigProfile),
+}
+
+impl Profile {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Ssh(p) => &p.name,
+            Self::Config(p) => &p.name,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Ssh(p) => &p.id,
+            Self::Config(p) => &p.id,
+        }
+    }
+
+    pub fn action(&self) -> ProfileAction {
+        match self {
+            Self::Ssh(p) => p.action,
+            Self::Config(p) => p.action,
+        }
+    }
+
+    pub fn as_ssh(&self) -> Option<&SshProfile> {
+        match self {
+            Self::Ssh(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn as_config(&self) -> Option<&ConfigProfile> {
+        match self {
+            Self::Config(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// All secret refs declared by this profile (SSH auth chain or config `$secret` nodes).
+    pub fn all_secret_refs(&self) -> Vec<String> {
+        match self {
+            Self::Ssh(p) => p.all_secret_refs(),
+            Self::Config(p) => collect_secret_refs(&p.data),
+        }
+    }
+}
+
+impl Serialize for Profile {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Ssh(p) => p.serialize(serializer),
+            Self::Config(p) => p.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Profile {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        profile_from_value(value).map_err(serde::de::Error::custom)
+    }
+}
+
+fn profile_from_value(value: Value) -> Result<Profile> {
+    let action = value
+        .get("action")
+        .and_then(|a| a.as_str())
+        .unwrap_or("ssh");
+    match action {
+        "ssh" => {
+            let p: SshProfile = serde_json::from_value(value)
+                .map_err(|e| Error::Internal(format!("ssh profile decode: {e}")))?;
+            Ok(Profile::Ssh(p))
+        }
+        "config" => {
+            let p: ConfigProfile = serde_json::from_value(value)
+                .map_err(|e| Error::Internal(format!("config profile decode: {e}")))?;
+            Ok(Profile::Config(p))
+        }
+        "http" => Err(Error::InvalidInput(
+            "http profiles are not implemented as first-class storage yet; use ad-hoc use.http or config profile"
+                .into(),
+        )),
+        other => Err(Error::InvalidInput(format!(
+            "unknown profile action: {other}"
+        ))),
+    }
+}
+
+/// Metadata-only view safe for list (no secret values).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileListEntry {
     pub name: String,
@@ -136,6 +264,10 @@ pub struct ProfileListEntry {
     pub auth_type: String,
     pub secret_ref: String,
     pub jump_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
 }
 
 impl From<&SshProfile> for ProfileListEntry {
@@ -149,11 +281,41 @@ impl From<&SshProfile> for ProfileListEntry {
             auth_type: p.auth.auth_type().to_string(),
             secret_ref: p.auth.secret_ref().to_string(),
             jump_count: p.jumps.len(),
+            secret_refs: p.all_secret_refs(),
+            labels: vec![],
         }
     }
 }
 
-/// Input for creating/updating a profile (id/timestamps assigned by store).
+impl From<&ConfigProfile> for ProfileListEntry {
+    fn from(p: &ConfigProfile) -> Self {
+        let refs = collect_secret_refs(&p.data);
+        let first = refs.first().cloned().unwrap_or_default();
+        Self {
+            name: p.name.clone(),
+            action: ProfileAction::Config,
+            host: String::new(),
+            port: 0,
+            user: String::new(),
+            auth_type: String::new(),
+            secret_ref: first,
+            jump_count: 0,
+            secret_refs: refs,
+            labels: p.labels.clone(),
+        }
+    }
+}
+
+impl From<&Profile> for ProfileListEntry {
+    fn from(p: &Profile) -> Self {
+        match p {
+            Profile::Ssh(s) => ProfileListEntry::from(s),
+            Profile::Config(c) => ProfileListEntry::from(c),
+        }
+    }
+}
+
+/// Input for creating/updating an SSH profile (id/timestamps assigned by store).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SshProfileInput {
     pub name: String,
@@ -166,6 +328,15 @@ pub struct SshProfileInput {
     pub jumps: Vec<JumpHop>,
     #[serde(default)]
     pub options: SshOptions,
+}
+
+/// Input for creating/updating a config profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigProfileInput {
+    pub name: String,
+    pub data: Value,
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 impl SshProfile {
@@ -204,6 +375,127 @@ impl SshProfile {
         }
         refs
     }
+}
+
+impl ConfigProfile {
+    pub fn validate(&self) -> Result<()> {
+        validate_profile_name(&self.name)?;
+        if self.action != ProfileAction::Config {
+            return Err(Error::InvalidInput(
+                "config profile action must be 'config'".into(),
+            ));
+        }
+        validate_config_data(&self.data)?;
+        Ok(())
+    }
+
+    pub fn all_secret_refs(&self) -> Vec<String> {
+        collect_secret_refs(&self.data)
+    }
+}
+
+/// Collect all `$secret` refs from a config JSON tree (deduped, stable order).
+pub fn collect_secret_refs(value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    walk_secret_refs(value, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn walk_secret_refs(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(name)) = map.get("$secret") {
+                out.push(name.clone());
+                // Pure ref node: do not recurse into other keys (validated separately).
+                return;
+            }
+            for v in map.values() {
+                walk_secret_refs(v, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                walk_secret_refs(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Validate config `data`: `$secret` nodes must be pure ref objects with valid names.
+pub fn validate_config_data(value: &Value) -> Result<()> {
+    validate_config_node(value, "$")
+}
+
+fn validate_config_node(value: &Value, path: &str) -> Result<()> {
+    match value {
+        Value::Object(map) => {
+            if map.contains_key("$secret") {
+                if map.len() != 1 {
+                    return Err(Error::InvalidInput(format!(
+                        "{path}: secret ref object must contain only \"$secret\" (no other keys)"
+                    )));
+                }
+                let name = map
+                    .get("$secret")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        Error::InvalidInput(format!("{path}.$secret must be a string secret name"))
+                    })?;
+                validate_secret_ref_name(name)?;
+                return Ok(());
+            }
+            // Reject common mistaken plaintext key dumps at top-ish level? Soft: only
+            // reject objects that look like they embed `$value` / plaintext password fields
+            // alongside claimed secret — keep simple: no `$value` key allowed.
+            if map.contains_key("$value") {
+                return Err(Error::InvalidInput(format!(
+                    "{path}: \"$value\" is not allowed in config profiles; store secrets via sm set and reference with {{\"$secret\":\"name\"}}"
+                )));
+            }
+            for (k, v) in map {
+                let child = format!("{path}.{k}");
+                validate_config_node(v, &child)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                let child = format!("{path}[{i}]");
+                validate_config_node(item, &child)?;
+            }
+            Ok(())
+        }
+        Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null => Ok(()),
+    }
+}
+
+/// Secret name rules (aligned with vault entry names).
+pub fn validate_secret_ref_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::InvalidInput(
+            "$secret name must not be empty".into(),
+        ));
+    }
+    if name.len() > 256 {
+        return Err(Error::InvalidInput("$secret name too long".into()));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' || c == '/')
+    {
+        return Err(Error::InvalidInput(
+            "$secret name may only contain alphanumerics, '/', '_', '-', '.'".into(),
+        ));
+    }
+    if name.starts_with('/') || name.ends_with('/') || name.contains("//") {
+        return Err(Error::InvalidInput(
+            "$secret name must not start/end with '/' or contain '//'".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn validate_profile_name(name: &str) -> Result<()> {
@@ -255,7 +547,7 @@ impl ProfileStore {
         PathBufSafe(self.paths.profiles_dir().join(format!("{safe}.json")))
     }
 
-    pub fn list(&self, action_filter: Option<ProfileAction>) -> Result<Vec<SshProfile>> {
+    pub fn list(&self, action_filter: Option<ProfileAction>) -> Result<Vec<Profile>> {
         let dir = self.paths.profiles_dir();
         if !dir.is_dir() {
             return Ok(Vec::new());
@@ -267,42 +559,52 @@ impl ProfileStore {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            match read_json::<SshProfile>(&path) {
+            match read_json_value(&path).and_then(profile_from_value) {
                 Ok(p) => {
-                    if action_filter.is_none() || action_filter == Some(p.action) {
+                    if action_filter.is_none() || action_filter == Some(p.action()) {
                         out.push(p);
                     }
                 }
                 Err(_) => continue,
             }
         }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out.sort_by(|a, b| a.name().cmp(b.name()));
         Ok(out)
     }
 
-    pub fn get(&self, name: &str) -> Result<SshProfile> {
+    pub fn get(&self, name: &str) -> Result<Profile> {
         validate_profile_name(name)?;
         let path = self.profile_path(name).0;
         if !path.is_file() {
             return Err(Error::NotFound(format!("profile not found: {name}")));
         }
-        let p: SshProfile = read_json(&path)?;
-        if p.name != name {
-            // Allow filename mismatch recovery by name field.
-        }
+        let value = read_json_value(&path)?;
+        let p = profile_from_value(value)?;
         Ok(p)
     }
 
-    pub fn set(&self, input: SshProfileInput) -> Result<SshProfile> {
+    /// Convenience: load and require SSH action.
+    pub fn get_ssh(&self, name: &str) -> Result<SshProfile> {
+        match self.get(name)? {
+            Profile::Ssh(p) => Ok(p),
+            Profile::Config(_) => Err(Error::InvalidInput(format!(
+                "profile '{name}' is a config profile, not ssh"
+            ))),
+        }
+    }
+
+    pub fn set_ssh(&self, input: SshProfileInput) -> Result<SshProfile> {
         validate_profile_name(&input.name)?;
         self.ensure_dir()?;
         let now = Utc::now();
         let existing = self.get(&input.name).ok();
+        let (id, created_at) = match existing {
+            Some(Profile::Ssh(e)) => (e.id, e.created_at),
+            Some(Profile::Config(e)) => (e.id, e.created_at),
+            None => (Uuid::new_v4().to_string(), now),
+        };
         let profile = SshProfile {
-            id: existing
-                .as_ref()
-                .map(|e| e.id.clone())
-                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            id,
             name: input.name,
             action: ProfileAction::Ssh,
             host: input.host,
@@ -311,11 +613,39 @@ impl ProfileStore {
             auth: input.auth,
             jumps: input.jumps,
             options: input.options,
-            created_at: existing.map(|e| e.created_at).unwrap_or(now),
+            created_at,
             updated_at: now,
         };
         profile.validate()?;
-        // Remove any stale file if name changed encoding (not applicable for same name).
+        write_json_private(&self.profile_path(&profile.name).0, &profile)?;
+        Ok(profile)
+    }
+
+    /// Backward-compatible alias for SSH set.
+    pub fn set(&self, input: SshProfileInput) -> Result<SshProfile> {
+        self.set_ssh(input)
+    }
+
+    pub fn set_config(&self, input: ConfigProfileInput) -> Result<ConfigProfile> {
+        validate_profile_name(&input.name)?;
+        self.ensure_dir()?;
+        let now = Utc::now();
+        let existing = self.get(&input.name).ok();
+        let (id, created_at) = match existing {
+            Some(Profile::Ssh(e)) => (e.id, e.created_at),
+            Some(Profile::Config(e)) => (e.id, e.created_at),
+            None => (Uuid::new_v4().to_string(), now),
+        };
+        let profile = ConfigProfile {
+            id,
+            name: input.name,
+            action: ProfileAction::Config,
+            data: input.data,
+            labels: input.labels,
+            created_at,
+            updated_at: now,
+        };
+        profile.validate()?;
         write_json_private(&self.profile_path(&profile.name).0, &profile)?;
         Ok(profile)
     }
@@ -354,7 +684,7 @@ fn write_json_private<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
-fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
+fn read_json_value(path: &Path) -> Result<Value> {
     let data = fs::read(path)?;
     serde_json::from_slice(&data).map_err(|e| Error::Internal(format!("json decode: {e}")))
 }
@@ -362,6 +692,7 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use tempfile::tempdir;
 
     fn store() -> (tempfile::TempDir, ProfileStore) {
@@ -394,7 +725,7 @@ mod tests {
         assert!(raw.contains("ssh/prod"));
         assert!(!raw.contains("hunter2"));
 
-        let got = s.get("prod").unwrap();
+        let got = s.get_ssh("prod").unwrap();
         assert_eq!(got.host, "10.0.0.5");
         assert_eq!(got.auth.secret_ref(), "ssh/prod");
 
@@ -430,7 +761,7 @@ mod tests {
             .unwrap();
         assert_eq!(p.jumps.len(), 1);
         assert_eq!(p.all_secret_refs(), vec!["ssh/target", "ssh/jump"]);
-        let got = s.get("with-jump").unwrap();
+        let got = s.get_ssh("with-jump").unwrap();
         assert_eq!(got.jumps[0].host, "jumper");
     }
 
@@ -451,5 +782,104 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    #[test]
+    fn config_profile_roundtrip_and_refs() {
+        let (_dir, s) = store();
+        let data = json!({
+            "base_url": "https://api.openai.com/v1",
+            "model": "gpt-4o",
+            "api_key": { "$secret": "llm/openai" },
+            "extra_headers": {
+                "X-Org": "acme",
+                "Authorization": { "$secret": "llm/openai" }
+            }
+        });
+        let p = s
+            .set_config(ConfigProfileInput {
+                name: "llm/openai".into(),
+                data,
+                labels: vec!["llm".into(), "openai".into()],
+            })
+            .unwrap();
+        assert_eq!(p.action, ProfileAction::Config);
+        assert_eq!(p.all_secret_refs(), vec!["llm/openai".to_string()]);
+
+        let got = s.get("llm/openai").unwrap();
+        let cfg = got.as_config().unwrap();
+        assert_eq!(cfg.data["model"], "gpt-4o");
+        assert_eq!(cfg.data["api_key"]["$secret"], "llm/openai");
+        // no plaintext key material
+        let raw = fs::read_to_string(s.profile_path("llm/openai").0).unwrap();
+        assert!(!raw.contains("sk-"));
+        assert!(raw.contains("$secret"));
+
+        let list = s.list(Some(ProfileAction::Config)).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name(), "llm/openai");
+    }
+
+    #[test]
+    fn config_rejects_impure_secret_object_and_value_key() {
+        let (_dir, s) = store();
+        let err = s
+            .set_config(ConfigProfileInput {
+                name: "bad1".into(),
+                data: json!({ "api_key": { "$secret": "a", "extra": 1 } }),
+                labels: vec![],
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+
+        let err = s
+            .set_config(ConfigProfileInput {
+                name: "bad2".into(),
+                data: json!({ "api_key": { "$value": "sk-plain" } }),
+                labels: vec![],
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    #[test]
+    fn list_mixed_ssh_and_config() {
+        let (_dir, s) = store();
+        s.set(SshProfileInput {
+            name: "ssh1".into(),
+            host: "h".into(),
+            port: 22,
+            user: "u".into(),
+            auth: ProfileAuth::Password {
+                secret: "s".into(),
+            },
+            jumps: vec![],
+            options: SshOptions::default(),
+        })
+        .unwrap();
+        s.set_config(ConfigProfileInput {
+            name: "cfg1".into(),
+            data: json!({ "x": 1 }),
+            labels: vec![],
+        })
+        .unwrap();
+        assert_eq!(s.list(None).unwrap().len(), 2);
+        assert_eq!(s.list(Some(ProfileAction::Ssh)).unwrap().len(), 1);
+        assert_eq!(s.list(Some(ProfileAction::Config)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn get_ssh_rejects_config_profile() {
+        let (_dir, s) = store();
+        s.set_config(ConfigProfileInput {
+            name: "only-cfg".into(),
+            data: json!({}),
+            labels: vec![],
+        })
+        .unwrap();
+        assert!(matches!(
+            s.get_ssh("only-cfg"),
+            Err(Error::InvalidInput(_))
+        ));
     }
 }

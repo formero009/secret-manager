@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -45,6 +45,10 @@ pub struct SshSpec {
     pub jumps: Vec<SshHop>,
     /// Remote command argv (required; non-interactive).
     pub command: Vec<String>,
+    /// Optional bytes provided to the remote command on standard input.
+    ///
+    /// This is used for explicit script execution. It is never put in argv.
+    pub stdin: Option<Vec<u8>>,
     pub timeout_ms: u64,
     pub max_output_bytes: usize,
     /// Path to `ssh` binary (default "ssh").
@@ -57,6 +61,56 @@ pub struct SshSpec {
     pub askpass_helper: PathBuf,
     /// StrictHostKeyChecking value (e.g. accept-new, yes, no).
     pub strict_host_key_checking: String,
+}
+
+/// Render an argv vector as a single POSIX-shell command for OpenSSH's remote side.
+///
+/// OpenSSH concatenates every argument following the destination and passes the result
+/// to the remote login shell. Passing raw argv therefore loses argument boundaries and
+/// makes shell metacharacters active. A single-quoted command preserves each argument
+/// without interpreting it as shell syntax.
+pub fn render_remote_command(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| {
+            if arg.is_empty() {
+                "''".to_string()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\"'\"'"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Direction of an SCP transfer. File bytes never leave this executor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScpDirection {
+    Put,
+    Get,
+}
+
+/// Path-level SCP request using the same SSH authentication model as `SshSpec`.
+#[derive(Debug, Clone)]
+pub struct ScpSpec {
+    pub target: SshHop,
+    pub jumps: Vec<SshHop>,
+    pub direction: ScpDirection,
+    pub local_path: PathBuf,
+    pub remote_path: String,
+    pub recursive: bool,
+    pub timeout_ms: u64,
+    pub scp_bin: String,
+    pub known_hosts: PathBuf,
+    pub tmp_dir: PathBuf,
+    pub strict_host_key_checking: String,
+}
+
+/// SCP completion metadata. It intentionally contains no file content.
+#[derive(Debug, Clone)]
+pub struct ScpOutput {
+    pub exit_code: Option<i32>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
 }
 
 /// Built ssh invocation for inspection/tests (no password values).
@@ -80,6 +134,15 @@ pub struct SshArgvPlan {
     pub hop_labels: Vec<String>,
     /// Whether a temp ssh config will be written (multi-hop or multi-key).
     pub uses_ssh_config: bool,
+}
+
+/// Planned `scp` invocation for inspection/tests. It has no secret values.
+#[derive(Debug, Clone)]
+pub struct ScpArgvPlan {
+    pub program: String,
+    pub args: Vec<String>,
+    pub uses_askpass: bool,
+    pub uses_identity_file: bool,
 }
 
 /// Format `user@host:port` for a hop (no secret).
@@ -190,9 +253,9 @@ pub fn plan_ssh_argv(spec: &SshSpec) -> anyhow::Result<SshArgvPlan> {
         args.push(spec.target.host.clone());
     }
 
-    for c in &spec.command {
-        args.push(c.clone());
-    }
+    // ssh does not preserve argv after the destination. Keep this as one argument so
+    // the remote shell receives a safely quoted command rather than reconstructed text.
+    args.push(render_remote_command(&spec.command));
 
     let mut env_keys = vec![];
     if uses_askpass {
@@ -220,6 +283,63 @@ pub fn plan_ssh_argv(spec: &SshSpec) -> anyhow::Result<SshArgvPlan> {
         proxy_jump,
         hop_labels,
         uses_ssh_config,
+    })
+}
+
+fn validate_scp_spec(spec: &ScpSpec) -> anyhow::Result<()> {
+    if spec.target.host.is_empty() || spec.target.user.is_empty() {
+        anyhow::bail!("host and user are required");
+    }
+    if spec.target.port == 0 {
+        anyhow::bail!("target port must be non-zero");
+    }
+    if spec.remote_path.trim().is_empty() {
+        anyhow::bail!("remote_path must not be empty");
+    }
+    if spec.remote_path.contains('\0') {
+        anyhow::bail!("remote_path contains NUL");
+    }
+    for (i, jump) in spec.jumps.iter().enumerate() {
+        if jump.host.is_empty() || jump.user.is_empty() || jump.port == 0 {
+            anyhow::bail!("jumps[{i}] host, user, and port are required");
+        }
+    }
+    Ok(())
+}
+
+/// Plan an SCP call using a generated ssh config. The config placeholder is replaced only
+/// after temporary credentials have been materialized, so neither paths nor secrets leak here.
+pub fn plan_scp_argv(spec: &ScpSpec) -> anyhow::Result<ScpArgvPlan> {
+    validate_scp_spec(spec)?;
+    let uses_askpass = spec
+        .jumps
+        .iter()
+        .chain(std::iter::once(&spec.target))
+        .any(|hop| matches!(hop.auth, SshAuthMaterial::Password(_)));
+    let uses_identity_file = spec
+        .jumps
+        .iter()
+        .chain(std::iter::once(&spec.target))
+        .any(|hop| matches!(hop.auth, SshAuthMaterial::PrivateKey { .. }));
+
+    let remote = format!("sm-target:{}", spec.remote_path);
+    let local = spec.local_path.display().to_string();
+    let (source, destination) = match spec.direction {
+        ScpDirection::Put => (local, remote),
+        ScpDirection::Get => (remote, local),
+    };
+    let mut args = vec!["-F".into(), "__SSH_CONFIG__".into()];
+    if spec.recursive {
+        args.push("-r".into());
+    }
+    args.push("--".into());
+    args.push(source);
+    args.push(destination);
+    Ok(ScpArgvPlan {
+        program: spec.scp_bin.clone(),
+        args,
+        uses_askpass,
+        uses_identity_file,
     })
 }
 
@@ -603,7 +723,11 @@ pub async fn run_ssh(spec: SshSpec) -> anyhow::Result<RunOutput> {
 
     let mut cmd = Command::new(&plan.program);
     cmd.args(&args)
-        .stdin(Stdio::null())
+        .stdin(if spec.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -651,6 +775,15 @@ pub async fn run_ssh(spec: SshSpec) -> anyhow::Result<RunOutput> {
     }
 
     let mut child = cmd.spawn()?;
+    let stdin_task = if let Some(input) = spec.stdin.clone() {
+        let mut stdin = child.stdin.take().expect("stdin piped when script input exists");
+        Some(tokio::spawn(async move {
+            stdin.write_all(&input).await?;
+            stdin.shutdown().await
+        }))
+    } else {
+        None
+    };
     let mut stdout = child.stdout.take().expect("stdout");
     let mut stderr = child.stderr.take().expect("stderr");
     let max = if spec.max_output_bytes == 0 {
@@ -704,6 +837,9 @@ pub async fn run_ssh(spec: SshSpec) -> anyhow::Result<RunOutput> {
         Ok(Ok(status)) => {
             let stdout = out_task.await??;
             let stderr = err_task.await??;
+            if let Some(task) = stdin_task {
+                task.await??;
+            }
             // Annotate non-zero with stage hint in stderr only for caller mapping if empty? Keep raw.
             let _ = (&hop_labels, status);
             Ok(RunOutput {
@@ -714,6 +850,9 @@ pub async fn run_ssh(spec: SshSpec) -> anyhow::Result<RunOutput> {
             })
         }
         Ok(Err(e)) => {
+            if let Some(task) = stdin_task {
+                let _ = task.await;
+            }
             let _ = out_task.await;
             let _ = err_task.await;
             Err(e.into())
@@ -721,6 +860,9 @@ pub async fn run_ssh(spec: SshSpec) -> anyhow::Result<RunOutput> {
         Err(_elapsed) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
+            if let Some(task) = stdin_task {
+                let _ = task.await;
+            }
             let stdout = out_task.await.ok().and_then(|r| r.ok()).unwrap_or_default();
             let stderr = err_task.await.ok().and_then(|r| r.ok()).unwrap_or_default();
             Ok(RunOutput {
@@ -735,6 +877,129 @@ pub async fn run_ssh(spec: SshSpec) -> anyhow::Result<RunOutput> {
     // Explicit cleanup before drop (temps Drop also runs).
     drop(temps);
     result
+}
+
+/// Execute SCP while reusing the SSH executor's temporary identity files, generated ssh config,
+/// and askpass map. The process receives only paths to those temporary materials.
+pub async fn run_scp(spec: ScpSpec) -> anyhow::Result<ScpOutput> {
+    let plan = plan_scp_argv(&spec)?;
+    let mut temps = TempPaths::new();
+
+    let ssh_spec = SshSpec {
+        target: spec.target.clone(),
+        jumps: spec.jumps.clone(),
+        command: vec!["true".into()],
+        stdin: None,
+        timeout_ms: spec.timeout_ms,
+        max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        ssh_bin: "ssh".into(),
+        known_hosts: spec.known_hosts.clone(),
+        tmp_dir: spec.tmp_dir.clone(),
+        askpass_helper: PathBuf::new(),
+        strict_host_key_checking: spec.strict_host_key_checking.clone(),
+    };
+
+    let pems = collect_key_pems(&ssh_spec);
+    let mut identity_paths: HashMap<usize, PathBuf> = HashMap::new();
+    for (i, pem) in pems.iter().enumerate() {
+        let key_path = write_private_file(&spec.tmp_dir, &format!("id{i}"), pem.as_bytes())?;
+        temps.push(key_path.clone());
+        identity_paths.insert(i, key_path);
+    }
+
+    let config = build_ssh_config(
+        &spec.jumps,
+        &spec.target,
+        &identity_paths,
+        &spec.known_hosts,
+        &spec.strict_host_key_checking,
+    );
+    let config_path = write_private_file(&spec.tmp_dir, "sshconf", config.as_bytes())?;
+    temps.push(config_path.clone());
+    let mut args = plan.args;
+    for arg in &mut args {
+        if arg == "__SSH_CONFIG__" {
+            *arg = config_path.display().to_string();
+        }
+    }
+
+    let mut cmd = Command::new(&plan.program);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_remove("SSH_AUTH_SOCK");
+
+    if plan.uses_askpass {
+        let map = collect_password_map(&ssh_spec);
+        let map_json = serde_json::to_vec(&map)
+            .map_err(|e| anyhow::anyhow!("encode askpass map: {e}"))?;
+        let map_file = write_private_file(&spec.tmp_dir, "pwmap", &map_json)?;
+        temps.push(map_file.clone());
+
+        let helper = write_private_file(&spec.tmp_dir, "askpass", askpass_script().as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&helper)?.permissions();
+            perms.set_mode(0o700);
+            std::fs::set_permissions(&helper, perms)?;
+        }
+        temps.push(helper.clone());
+        cmd.env("SSH_ASKPASS", &helper)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("SM_ASKPASS_MAP", &map_file);
+        if std::env::var_os("DISPLAY").is_none() {
+            cmd.env("DISPLAY", ":0");
+        }
+    }
+
+    let mut child = cmd.spawn()?;
+    let mut stderr_pipe = child.stderr.take().expect("stderr");
+    let stderr_task = tokio::spawn(async move {
+        let mut stderr = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = stderr_pipe.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            let remaining = DEFAULT_MAX_OUTPUT_BYTES.saturating_sub(stderr.len());
+            if remaining > 0 {
+                stderr.extend_from_slice(&chunk[..n.min(remaining)]);
+            }
+        }
+        Ok::<Vec<u8>, std::io::Error>(stderr)
+    });
+    let timeout_ms = if spec.timeout_ms == 0 {
+        DEFAULT_TIMEOUT_MS
+    } else {
+        spec.timeout_ms
+    };
+    let timed = timeout(Duration::from_millis(timeout_ms.max(1)), child.wait()).await;
+    let output = match timed {
+        Ok(Ok(status)) => ScpOutput {
+            exit_code: status.code(),
+            stderr: stderr_task.await??,
+            timed_out: false,
+        },
+        Ok(Err(err)) => {
+            let _ = stderr_task.await;
+            return Err(err.into());
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            ScpOutput {
+                exit_code: None,
+                stderr: stderr_task.await.ok().and_then(Result::ok).unwrap_or_default(),
+                timed_out: true,
+            }
+        }
+    };
+    drop(temps);
+    Ok(output)
 }
 
 /// Write a private key temp file (for unit tests of lifecycle).
@@ -762,6 +1027,7 @@ mod tests {
             },
             jumps: vec![],
             command: vec!["uname".into(), "-a".into()],
+            stdin: None,
             timeout_ms: 5_000,
             max_output_bytes: 4096,
             ssh_bin: "ssh".into(),
@@ -770,6 +1036,72 @@ mod tests {
             askpass_helper: PathBuf::from("/bin/false"),
             strict_host_key_checking: "accept-new".into(),
         }
+    }
+
+    fn base_scp_spec(direction: ScpDirection) -> ScpSpec {
+        ScpSpec {
+            target: SshHop {
+                host: "10.0.0.5".into(),
+                port: 2222,
+                user: "deploy".into(),
+                auth: SshAuthMaterial::PrivateKey {
+                    pem: "PRIVATE-KEY-MATERIAL".into(),
+                },
+            },
+            jumps: vec![],
+            direction,
+            local_path: PathBuf::from("/tmp/release.tgz"),
+            remote_path: "/opt/app/release.tgz".into(),
+            recursive: false,
+            timeout_ms: 5_000,
+            scp_bin: "scp".into(),
+            known_hosts: PathBuf::from("/tmp/known_hosts_test"),
+            tmp_dir: PathBuf::from("/tmp"),
+            strict_host_key_checking: "accept-new".into(),
+        }
+    }
+
+    #[test]
+    fn scp_plan_put_uses_alias_and_has_no_key_material() {
+        let plan = plan_scp_argv(&base_scp_spec(ScpDirection::Put)).unwrap();
+        assert_eq!(plan.program, "scp");
+        assert!(plan.uses_identity_file);
+        assert!(!plan.uses_askpass);
+        assert!(plan.args.contains(&"/tmp/release.tgz".into()));
+        assert!(plan.args.contains(&"sm-target:/opt/app/release.tgz".into()));
+        assert!(plan.args.contains(&"__SSH_CONFIG__".into()));
+        assert!(!plan.args.join(" ").contains("PRIVATE-KEY-MATERIAL"));
+    }
+
+    #[test]
+    fn scp_plan_get_reverses_source_and_destination() {
+        let mut spec = base_scp_spec(ScpDirection::Get);
+        spec.recursive = true;
+        let plan = plan_scp_argv(&spec).unwrap();
+        assert_eq!(plan.args[2], "-r");
+        assert_eq!(plan.args[4], "sm-target:/opt/app/release.tgz");
+        assert_eq!(plan.args[5], "/tmp/release.tgz");
+    }
+
+    #[tokio::test]
+    async fn scp_executor_uses_temp_auth_files_and_cleans_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("release.tgz");
+        std::fs::write(&source, b"release").unwrap();
+        let scp = dir.path().join("fake-scp");
+        std::fs::write(&scp, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&scp).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&scp, perms).unwrap();
+
+        let mut spec = base_scp_spec(ScpDirection::Put);
+        spec.local_path = source;
+        spec.scp_bin = scp.display().to_string();
+        spec.tmp_dir = dir.path().join("runtime");
+        let output = run_scp(spec.clone()).await.unwrap();
+        assert_eq!(output.exit_code, Some(0));
+        assert!(!output.timed_out);
+        assert!(std::fs::read_dir(&spec.tmp_dir).unwrap().next().is_none());
     }
 
     #[test]
@@ -783,7 +1115,7 @@ mod tests {
         assert!(!plan.args.iter().any(|a| a.contains(secret)));
         assert!(plan.args.iter().any(|a| a.contains("UserKnownHostsFile=")));
         assert!(plan.args.iter().any(|a| a == "10.0.0.5"));
-        assert!(plan.args.iter().any(|a| a == "uname"));
+        assert!(plan.args.iter().any(|a| a == "'uname' '-a'"));
         assert_eq!(plan.password_count, 1);
         assert!(plan.proxy_jump.is_none());
     }
@@ -949,6 +1281,46 @@ mod tests {
         let mut spec = base_spec(SshAuthMaterial::Password("x".into()));
         spec.command.clear();
         assert!(plan_ssh_argv(&spec).is_err());
+    }
+
+    #[test]
+    fn remote_command_preserves_shell_metacharacters_as_arguments() {
+        let argv = vec![
+            "sed".into(),
+            "-i".into(),
+            "609a\\        location = /portal-admin { return 301 /portal-admin/; }".into(),
+            "/etc/nginx/nginx.conf".into(),
+        ];
+        assert_eq!(
+            render_remote_command(&argv),
+            "'sed' '-i' '609a\\        location = /portal-admin { return 301 /portal-admin/; }' '/etc/nginx/nginx.conf'"
+        );
+    }
+
+    #[test]
+    fn remote_command_quotes_single_quotes_and_empty_arguments() {
+        assert_eq!(
+            render_remote_command(&["printf".into(), "it's".into(), String::new()]),
+            "'printf' 'it'\"'\"'s' ''"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_stdin_is_streamed_without_becoming_an_argv_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_ssh = dir.path().join("fake-ssh");
+        std::fs::write(&fake_ssh, "#!/bin/sh\ncat\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_ssh).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&fake_ssh, perms).unwrap();
+
+        let mut spec = base_spec(SshAuthMaterial::Password("unused".into()));
+        spec.ssh_bin = fake_ssh.display().to_string();
+        spec.tmp_dir = dir.path().join("runtime");
+        spec.stdin = Some(b"line one\nline two\n".to_vec());
+        let output = run_ssh(spec).await.unwrap();
+        assert_eq!(output.exit_code, Some(0));
+        assert_eq!(output.stdout, b"line one\nline two\n");
     }
 
     #[test]

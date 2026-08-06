@@ -130,6 +130,36 @@ Profile **不存明文 secret**，只存引用与连接参数。
 }
 ```
 
+> 注：HTTP 专用 profile 存盘形态仍为草案；当前实现里 HTTP 多用 ad-hoc `use.http`。
+> **整套业务/模型配置**请用下方 **config profile**（一等能力）。
+
+### Config profile（通用配置包，agent 可读）
+
+用于存放 **非敏感** 的整套配置（如 LLM 的 `base_url` / `model`、服务 host 等），敏感字段只写 **引用**：
+
+```json
+{
+  "id": "…",
+  "name": "llm/openai",
+  "action": "config",
+  "labels": ["llm", "openai"],
+  "data": {
+    "base_url": "https://api.openai.com/v1",
+    "model": "gpt-4o",
+    "api_key": { "$secret": "llm/openai" }
+  },
+  "created_at": "…",
+  "updated_at": "…"
+}
+```
+
+规则：
+
+- `data` 为任意 JSON（推荐 object）
+- 敏感叶节点必须是 **纯** 对象 `{"$secret":"<secret-name>"}`（不得夹带其它键，不得用 `$value` 塞明文）
+- `profile.get` **永不展开** `$secret`；agent 用返回的 ref 走 `use.http` / `use.run`
+- 人写入：`sm profile set … --action config --data '…'` 或 `--file` JSON
+
 ## 迁移
 
 ```bash

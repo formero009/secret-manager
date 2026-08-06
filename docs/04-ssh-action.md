@@ -22,6 +22,16 @@ sm ssh prod-jumper -- systemctl status nginx
 
 Profile 中声明 jumps + 最终 host；secret 只出现 ref。
 
+同一密码或私钥引用可安全地出现在多个 profile 及多个跳点中；`sm` 只在本机
+daemon 的单次执行中解析它，不会将明文复制到跳板机。对于同跳板拓扑的相邻主机，
+使用 profile clone 避免手工重建连接参数：
+
+```bash
+sm profile clone smartit_239 smt_231 --host 10.10.91.231
+```
+
+clone 复制的是目标认证引用、跳板拓扑和 host-key 策略，不复制任何 secret 明文。
+
 ## 跳板模型
 
 ```text
@@ -72,10 +82,30 @@ Target host  ──执行 remote command──► 输出回 smd ──脱敏─�
 
 | 场景 | 用 |
 |------|----|
-| `ssh`/`scp` 需要密码或密钥 | **`use.ssh`** |
+| 远端 remote command 需要密码或密钥 | **`use.ssh`** |
+| **上传/下载文件**（路径级） | **`use.transfer`**（与 ssh 共用 profile/jumps/auth） |
 | 已有外置 agent、仅需 `GIT_SSH_COMMAND` 等 | 可 `run`，但默认不鼓励 agent 走这条碰密钥 |
-| 远端只跑一条 command | `use.ssh` + `command` |
-| 完整交互 shell | MVP 可后做（`allocate_tty: true`） |
+| 用 base64/`dd` 塞进 ssh command 当上传 | **禁止作为正式能力**；应 `use.transfer` |
+| 完整交互 shell | **非目标**（不服务 Agent 主路径） |
+
+## Remote command 与脚本
+
+`use.ssh.command` 是**字符串数组**，不是一条 shell 或 ssh 命令。`sm` 已负责建立
+连接，正确格式为 `{"command":["cat","/path/to/file"]}`，而不是
+`{"command":"ssh root@host cat /path/to/file"}`。执行器将每个元素进行 POSIX
+shell 引用后再交给 OpenSSH，因而参数里的空格、`{}`、分号和单引号不会被意外解释。
+
+多行 shell、heredoc 或多行 Python 应使用 `script`：
+
+```json
+{
+  "profile": "smt_231",
+  "script": "python3 - <<'PY'\nfrom pathlib import Path\nprint(Path('/etc/os-release').read_text())\nPY\n"
+}
+```
+
+脚本经 SSH 标准输入传给目标侧 `sh -s`，与 `command` 互斥，最大 1 MiB。大脚本或
+需要长期留存的文件应通过 `use.transfer` 上传后，再以 `command` 执行。
 
 ## Host key
 
@@ -89,9 +119,13 @@ Target host  ──执行 remote command──► 输出回 smd ──脱敏─�
 
 ## Agent 可见性
 
-请求可含：profile 名、host、user、command、timeout。  
+**use.ssh** 请求可含：profile 名、host、user、command、timeout。
 响应可含：exit_code、redacted stdout/stderr、错误码。  
-**不可含**：password、pem、临时路径（避免模型二次 `cat` 指令；临时路径仅 sm 内部）。
+
+**use.transfer** 请求可含：direction、profile、local_path、remote_path、recursive、timeout。
+响应可含：exit_code、bytes、可选 sha256、耗时、脱敏 stderr 摘要。
+
+**不可含**：password、pem、临时路径、**文件正文**（避免模型二次 `cat`；临时路径仅 sm 内部）。
 
 ## 实现分期
 
@@ -99,10 +133,11 @@ Target host  ──执行 remote command──► 输出回 smd ──脱敏─�
 |------|------|
 | S1 | 单跳，private_key + password 之一；非交互 remote command |
 | S2 | **jumps[] 多跳**；混合 auth |
-| S3 | 临时 ssh-agent 优化、scp/rsync 封装 |
-| S4 | 交互 TTY、Windows OpenSSH 对齐测试 |
+| **S3** | **`use.transfer`（scp put/get）** + 复用 S1/S2 认证；可选临时 ssh-agent |
+| S4 | rsync 增强、连接复用打磨 |
+| S5 | 交互 TTY（非 Agent 必备）、Windows OpenSSH 对齐 |
 
-macOS MVP 建议 **S1+S2 同目标**（你明确需要跳板）；若排期紧，可先 S1 打通再一周内上 S2，但 **profile schema 一开始就带 `jumps`**，避免迁移格式。
+**S1+S2** 已服务 remote command。**Agent 主用户闭环依赖 S3**（见 SPEC §5.5a / §8.7）。profile schema 保持 `jumps`。
 
 ## 测试矩阵（macOS 优先）
 
@@ -115,3 +150,6 @@ macOS MVP 建议 **S1+S2 同目标**（你明确需要跳板）；若排期紧�
 - [ ] SSH 输出中回显密码（若有）→ redacted
 - [ ] 进程列表不可见密码明文
 - [ ] 临时 key 文件执行后消失
+- [ ] **transfer put** 直连 + 一跳；响应无正文/无密钥路径
+- [ ] **transfer get** 落到本机路径；仅摘要回传
+- [ ] 超大小 / 非法 local_path → 明确失败

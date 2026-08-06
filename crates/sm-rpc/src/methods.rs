@@ -14,10 +14,12 @@ pub enum Method {
     ProfileList,
     ProfileGet,
     ProfileSet,
+    ProfileClone,
     ProfileDelete,
     UseRun,
     UseSsh,
     UseHttp,
+    UseTransfer,
 }
 
 pub const METHOD_NAMES: &[&str] = &[
@@ -33,10 +35,12 @@ pub const METHOD_NAMES: &[&str] = &[
     "profile.list",
     "profile.get",
     "profile.set",
+    "profile.clone",
     "profile.delete",
     "use.run",
     "use.ssh",
     "use.http",
+    "use.transfer",
 ];
 
 impl Method {
@@ -54,10 +58,12 @@ impl Method {
             Self::ProfileList => "profile.list",
             Self::ProfileGet => "profile.get",
             Self::ProfileSet => "profile.set",
+            Self::ProfileClone => "profile.clone",
             Self::ProfileDelete => "profile.delete",
             Self::UseRun => "use.run",
             Self::UseSsh => "use.ssh",
             Self::UseHttp => "use.http",
+            Self::UseTransfer => "use.transfer",
         }
     }
 
@@ -75,10 +81,12 @@ impl Method {
             "profile.list" => Some(Self::ProfileList),
             "profile.get" => Some(Self::ProfileGet),
             "profile.set" => Some(Self::ProfileSet),
+            "profile.clone" => Some(Self::ProfileClone),
             "profile.delete" => Some(Self::ProfileDelete),
             "use.run" => Some(Self::UseRun),
             "use.ssh" => Some(Self::UseSsh),
             "use.http" => Some(Self::UseHttp),
+            "use.transfer" => Some(Self::UseTransfer),
             _ => None,
         }
     }

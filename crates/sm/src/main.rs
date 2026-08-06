@@ -10,13 +10,15 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use sm_core::{
-    audit_tail, export_vault, import_vault, Error, ProfileAuth, SecretKind, SmPaths, Vault,
+    audit_tail, export_vault, import_vault, Error, JumpHop, Profile, ProfileAuth, SecretKind, SmPaths,
+    Vault,
 };
 use sm_rpc::{
-    NameParams, OkResult, Principal, ProfileGetResult, ProfileListResult, ProfileSetParams,
+    NameParams, OkResult, Principal, ProfileCloneParams, ProfileGetResult, ProfileListResult, ProfileSetParams,
     ProfileSetResult, SecretDescribeResult, SecretEnvBinding, SecretGetResult, SecretListResult,
-    SecretSetParams, SecretSetResult, SessionStatusResult, UnlockParams, UseHttpParams,
-    UseHttpResult, UseRunParams, UseRunResult, UseSshAuth, UseSshParams, UseSshResult,
+    SecretSetParams, SecretSetResult, SessionStatusResult, TransferDirection, UnlockParams,
+    UseHttpParams, UseHttpResult, UseRunParams, UseRunResult, UseSshAuth, UseSshParams,
+    UseSshResult, UseTransferParams, UseTransferResult,
 };
 
 #[derive(Parser, Debug)]
@@ -149,6 +151,45 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Transfer files over SSH using a saved profile or ad-hoc authentication
+    Transfer {
+        /// Direction: put (local to remote) or get (remote to local)
+        #[arg(value_enum)]
+        direction: TransferDirectionArg,
+        /// Saved SSH profile name
+        #[arg(long, short = 'p')]
+        profile: Option<String>,
+        /// Ad-hoc host when no profile is supplied
+        #[arg(long)]
+        host: Option<String>,
+        /// Ad-hoc SSH port (default 22)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Ad-hoc SSH user
+        #[arg(long)]
+        user: Option<String>,
+        /// Ad-hoc auth type: password | private_key
+        #[arg(long, value_enum)]
+        auth_type: Option<AuthTypeArg>,
+        /// Secret name for ad-hoc authentication
+        #[arg(long)]
+        secret: Option<String>,
+        /// Daemon-visible local source (put) or destination (get) path
+        #[arg(long)]
+        local: String,
+        /// Remote source (get) or destination (put) path
+        #[arg(long)]
+        remote: String,
+        /// Copy directories recursively
+        #[arg(long)]
+        recursive: bool,
+        /// Timeout milliseconds (default 120000)
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        /// Emit JSON result
+        #[arg(long)]
+        json: bool,
+    },
     /// Daemon lifecycle
     Daemon {
         #[command(subcommand)]
@@ -214,6 +255,9 @@ enum ProfileCmd {
     Set {
         /// Profile name (required unless present in --file)
         name: Option<String>,
+        /// Profile action: ssh (default) | config
+        #[arg(long)]
+        action: Option<String>,
         #[arg(long)]
         host: Option<String>,
         #[arg(long, default_value_t = 22)]
@@ -226,9 +270,36 @@ enum ProfileCmd {
         /// Secret ref name
         #[arg(long)]
         secret: Option<String>,
-        /// JSON file with full profile input
+        /// JSON file with full profile input (SSH or config)
         #[arg(long)]
         file: Option<String>,
+        /// Inline JSON for config profile `data` (requires --action config)
+        #[arg(long)]
+        data: Option<String>,
+        /// Jump host: "host=H,port=P,user=U,auth-type=T,secret=S" (repeatable)
+        #[arg(long = "jump")]
+        jumps: Vec<String>,
+        /// Comma-separated labels for config profiles
+        #[arg(long)]
+        labels: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Copy an SSH profile, retaining its jump topology and secret references
+    Clone {
+        /// Existing SSH profile name
+        source: String,
+        /// New SSH profile name
+        name: String,
+        /// Override the target host (typically required for a sibling host)
+        #[arg(long)]
+        host: Option<String>,
+        /// Override the target port
+        #[arg(long)]
+        port: Option<u16>,
+        /// Override the target user
+        #[arg(long)]
+        user: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -257,6 +328,21 @@ enum KindArg {
     PrivateKey,
     Token,
     Blob,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum TransferDirectionArg {
+    Put,
+    Get,
+}
+
+impl From<TransferDirectionArg> for TransferDirection {
+    fn from(value: TransferDirectionArg) -> Self {
+        match value {
+            TransferDirectionArg::Put => Self::Put,
+            TransferDirectionArg::Get => Self::Get,
+        }
+    }
 }
 
 impl From<KindArg> for SecretKind {
@@ -291,6 +377,52 @@ impl AuthTypeArg {
             Self::PrivateKey => ProfileAuth::PrivateKey { secret },
         }
     }
+}
+
+/// Parse a --jump value: "host=H,port=P,user=U,auth-type=T,secret=S"
+fn parse_jump(raw: &str) -> Result<JumpHop, anyhow::Error> {
+    let mut host = None;
+    let mut port = 22u16;
+    let mut user = None;
+    let mut auth_type_str = None;
+    let mut secret = None;
+
+    for part in raw.split(',') {
+        let part = part.trim();
+        if let Some((k, v)) = part.split_once('=') {
+            match k.trim() {
+                "host" => host = Some(v.trim().to_string()),
+                "port" => port = v.trim().parse::<u16>().unwrap_or(22),
+                "user" => user = Some(v.trim().to_string()),
+                "auth-type" => auth_type_str = Some(v.trim().to_string()),
+                "secret" => secret = Some(v.trim().to_string()),
+                _ => {}
+            }
+        }
+    }
+
+    let host = host.ok_or_else(|| anyhow::anyhow!("--jump missing host="))?;
+    let user = user.ok_or_else(|| anyhow::anyhow!("--jump missing user="))?;
+    let secret = secret.ok_or_else(|| anyhow::anyhow!("--jump missing secret="))?;
+    let auth_type = auth_type_str.ok_or_else(|| anyhow::anyhow!("--jump missing auth-type="))?;
+
+    let auth = match auth_type.as_str() {
+        "password" => ProfileAuth::Password { secret },
+        "private_key" => ProfileAuth::PrivateKey { secret },
+        other => {
+            return Err(anyhow::anyhow!(
+                "--jump invalid auth-type '{}', expected password or private_key",
+                other
+            ));
+        }
+    };
+
+    Ok(JumpHop {
+        host,
+        port,
+        user,
+        auth,
+    })
 }
 
 fn main() -> ExitCode {
@@ -680,14 +812,26 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         println!("(no profiles)");
                     } else {
                         println!(
-                            "{:<20} {:<8} {:<18} {:<6} {:<12} {:<12} SECRET",
+                            "{:<20} {:<8} {:<18} {:<6} {:<12} {:<12} SECRET/REFS",
                             "NAME", "ACTION", "HOST", "PORT", "USER", "AUTH"
                         );
                         for p in res.profiles {
-                            println!(
-                                "{:<20} {:<8} {:<18} {:<6} {:<12} {:<12} {}",
-                                p.name, p.action, p.host, p.port, p.user, p.auth_type, p.secret_ref
-                            );
+                            if p.action == "config" {
+                                let refs = if p.secret_refs.is_empty() {
+                                    "-".to_string()
+                                } else {
+                                    p.secret_refs.join(",")
+                                };
+                                println!(
+                                    "{:<20} {:<8} {:<18} {:<6} {:<12} {:<12} {}",
+                                    p.name, p.action, "-", "-", "-", "-", refs
+                                );
+                            } else {
+                                println!(
+                                    "{:<20} {:<8} {:<18} {:<6} {:<12} {:<12} {}",
+                                    p.name, p.action, p.host, p.port, p.user, p.auth_type, p.secret_ref
+                                );
+                            }
                         }
                     }
                 }
@@ -701,37 +845,58 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&res.profile)?);
                     } else {
-                        let p = &res.profile;
-                        println!("name:       {}", p.name);
-                        println!("id:         {}", p.id);
-                        println!("action:     {}", p.action.as_str());
-                        println!("host:       {}", p.host);
-                        println!("port:       {}", p.port);
-                        println!("user:       {}", p.user);
-                        println!("auth.type:  {}", p.auth.auth_type());
-                        println!("auth.secret:{}", p.auth.secret_ref());
-                        println!("jumps:      {}", p.jumps.len());
-                        for (i, j) in p.jumps.iter().enumerate() {
-                            println!(
-                                "  jump[{}]: {}@{}:{} auth={} secret={}",
-                                i,
-                                j.user,
-                                j.host,
-                                j.port,
-                                j.auth.auth_type(),
-                                j.auth.secret_ref()
-                            );
+                        match &res.profile {
+                            Profile::Ssh(p) => {
+                                println!("name:       {}", p.name);
+                                println!("id:         {}", p.id);
+                                println!("action:     {}", p.action.as_str());
+                                println!("host:       {}", p.host);
+                                println!("port:       {}", p.port);
+                                println!("user:       {}", p.user);
+                                println!("auth.type:  {}", p.auth.auth_type());
+                                println!("auth.secret:{}", p.auth.secret_ref());
+                                println!("jumps:      {}", p.jumps.len());
+                                for (i, j) in p.jumps.iter().enumerate() {
+                                    println!(
+                                        "  jump[{}]: {}@{}:{} auth={} secret={}",
+                                        i,
+                                        j.user,
+                                        j.host,
+                                        j.port,
+                                        j.auth.auth_type(),
+                                        j.auth.secret_ref()
+                                    );
+                                }
+                            }
+                            Profile::Config(p) => {
+                                println!("name:       {}", p.name);
+                                println!("id:         {}", p.id);
+                                println!("action:     {}", p.action.as_str());
+                                if !p.labels.is_empty() {
+                                    println!("labels:     {}", p.labels.join(", "));
+                                }
+                                let refs = p.all_secret_refs();
+                                if !refs.is_empty() {
+                                    println!("secret_refs:{}", refs.join(", "));
+                                }
+                                println!("data:");
+                                println!("{}", serde_json::to_string_pretty(&p.data)?);
+                            }
                         }
                     }
                 }
                 ProfileCmd::Set {
                     name,
+                    action,
                     host,
                     port,
                     user,
                     auth_type,
                     secret,
                     file,
+                    data,
+                    jumps,
+                    labels,
                     json,
                 } => {
                     let params = if let Some(path) = file {
@@ -741,6 +906,10 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         if let Some(n) = name {
                             v["name"] = serde_json::Value::String(n);
                         }
+                        if let Some(a) = action {
+                            v["action"] = serde_json::Value::String(a);
+                        }
+                        // Legacy SSH files omit action — default stays ssh via Option.
                         let p: ProfileSetParams = serde_json::from_value(v)?;
                         p
                     } else {
@@ -749,26 +918,71 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                 "profile set requires name or --file".into()
                             ))
                         })?;
-                        let host = host.ok_or_else(|| {
-                            anyhow::anyhow!(Error::InvalidInput("--host required".into()))
-                        })?;
-                        let user = user.ok_or_else(|| {
-                            anyhow::anyhow!(Error::InvalidInput("--user required".into()))
-                        })?;
-                        let auth_type = auth_type.ok_or_else(|| {
-                            anyhow::anyhow!(Error::InvalidInput("--auth-type required".into()))
-                        })?;
-                        let secret = secret.ok_or_else(|| {
-                            anyhow::anyhow!(Error::InvalidInput("--secret required".into()))
-                        })?;
-                        ProfileSetParams {
-                            name,
-                            host,
-                            port,
-                            user,
-                            auth: auth_type.to_profile_auth(secret),
-                            jumps: vec![],
-                            options: Default::default(),
+                        let action_s = action.as_deref().unwrap_or("ssh");
+                        let parsed_jumps: Vec<JumpHop> = jumps
+                            .iter()
+                            .map(|s| parse_jump(s))
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| {
+                                anyhow::anyhow!(Error::InvalidInput(format!("--jump parse error: {e}")))
+                            })?;
+                        if action_s == "config" {
+                            let data_raw = data.ok_or_else(|| {
+                                anyhow::anyhow!(Error::InvalidInput(
+                                    "config profile requires --data JSON or --file".into()
+                                ))
+                            })?;
+                            let data_val: serde_json::Value = serde_json::from_str(&data_raw)
+                                .map_err(|e| {
+                                    anyhow::anyhow!(Error::InvalidInput(format!(
+                                        "invalid --data JSON: {e}"
+                                    )))
+                                })?;
+                            let labels_v = labels
+                                .map(|s| {
+                                    s.split(',')
+                                        .map(|x| x.trim().to_string())
+                                        .filter(|x| !x.is_empty())
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            ProfileSetParams {
+                                name,
+                                action: Some("config".into()),
+                                host: None,
+                                port: None,
+                                user: None,
+                                auth: None,
+                                jumps: vec![],
+                                options: Default::default(),
+                                data: Some(data_val),
+                                labels: labels_v,
+                            }
+                        } else {
+                            let host = host.ok_or_else(|| {
+                                anyhow::anyhow!(Error::InvalidInput("--host required".into()))
+                            })?;
+                            let user = user.ok_or_else(|| {
+                                anyhow::anyhow!(Error::InvalidInput("--user required".into()))
+                            })?;
+                            let auth_type = auth_type.ok_or_else(|| {
+                                anyhow::anyhow!(Error::InvalidInput("--auth-type required".into()))
+                            })?;
+                            let secret = secret.ok_or_else(|| {
+                                anyhow::anyhow!(Error::InvalidInput("--secret required".into()))
+                            })?;
+                            ProfileSetParams {
+                                name,
+                                action: Some("ssh".into()),
+                                host: Some(host),
+                                port: Some(port),
+                                user: Some(user),
+                                auth: Some(auth_type.to_profile_auth(secret)),
+                                jumps: parsed_jumps,
+                                options: Default::default(),
+                                data: None,
+                                labels: vec![],
+                            }
                         }
                     };
                     let res: ProfileSetResult = client
@@ -777,7 +991,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&res)?);
                     } else {
-                        println!("profile {} stored id={}", res.name, res.id);
+                        println!("profile {} stored id={} action={}", res.name, res.id, res.action);
                     }
                 }
                 ProfileCmd::Rm { name } => {
@@ -788,6 +1002,32 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         )
                         .await?;
                     println!("removed profile {name}");
+                }
+                ProfileCmd::Clone {
+                    source,
+                    name,
+                    host,
+                    port,
+                    user,
+                    json,
+                } => {
+                    let res: ProfileSetResult = client
+                        .call(
+                            "profile.clone",
+                            serde_json::to_value(ProfileCloneParams {
+                                source,
+                                name,
+                                host,
+                                port,
+                                user,
+                            })?,
+                        )
+                        .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!("profile {} cloned id={} action={}", res.name, res.id, res.action);
+                    }
                 }
             },
             Commands::Ssh {
@@ -802,8 +1042,20 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 json,
                 cmd,
             } => {
-                let profile = profile_flag.or(profile_pos);
                 let mut command = cmd;
+                let profile = if let Some(profile) = profile_flag {
+                    if let Some(first_command) = profile_pos {
+                        command.insert(0, first_command);
+                    }
+                    Some(profile)
+                } else if host.is_some() {
+                    if let Some(first_command) = profile_pos {
+                        command.insert(0, first_command);
+                    }
+                    None
+                } else {
+                    profile_pos
+                };
                 if command.first().map(|s| s.as_str()) == Some("--") {
                     command.remove(0);
                 }
@@ -819,6 +1071,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         auth: None,
                         jumps: vec![],
                         command,
+                        script: None,
                         allocate_tty: Some(false),
                         timeout_ms,
                     }
@@ -849,6 +1102,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         auth: Some(auth_type.to_use_ssh_auth(secret)),
                         jumps: vec![],
                         command,
+                        script: None,
                         allocate_tty: Some(false),
                         timeout_ms,
                     }
@@ -877,6 +1131,73 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     if res.redacted {
                         eprintln!("(output redacted)");
                     }
+                    if let Some(code) = res.exit_code {
+                        if code != 0 {
+                            std::process::exit(code.clamp(0, 255) as u8 as i32);
+                        }
+                    } else if res.timed_out {
+                        std::process::exit(124);
+                    }
+                }
+            }
+            Commands::Transfer {
+                direction,
+                profile,
+                host,
+                port,
+                user,
+                auth_type,
+                secret,
+                local,
+                remote,
+                recursive,
+                timeout_ms,
+                json,
+            } => {
+                let auth = match (auth_type, secret) {
+                    (Some(kind), Some(secret)) => Some(kind.to_use_ssh_auth(secret)),
+                    (None, None) => None,
+                    _ => anyhow::bail!(Error::InvalidInput(
+                        "--auth-type and --secret must be provided together".into()
+                    )),
+                };
+                let params = UseTransferParams {
+                    direction: direction.into(),
+                    profile,
+                    host,
+                    port,
+                    user,
+                    auth,
+                    jumps: vec![],
+                    local_path: local,
+                    remote_path: remote,
+                    recursive,
+                    timeout_ms,
+                };
+                let res: UseTransferResult = client
+                    .call("use.transfer", serde_json::to_value(params)?)
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("bytes: {}", res.bytes);
+                    if let Some(sha256) = res.sha256 {
+                        println!("sha256: {sha256}");
+                    }
+                    if !res.stderr_redacted.is_empty() {
+                        eprint!("{}", res.stderr_redacted);
+                        if !res.stderr_redacted.ends_with('\n') {
+                            eprintln!();
+                        }
+                    }
+                    if res.timed_out {
+                        eprintln!("(timed out)");
+                    }
+                    if res.redacted {
+                        eprintln!("(output redacted)");
+                    }
+                }
+                if !json {
                     if let Some(code) = res.exit_code {
                         if code != 0 {
                             std::process::exit(code.clamp(0, 255) as u8 as i32);
@@ -1012,9 +1333,12 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 "sm run requires the daemon; unset SM_NO_DAEMON or use default RPC path"
             );
         }
-        Commands::Profile { .. } | Commands::Ssh { .. } | Commands::Http { .. } => {
+        Commands::Profile { .. }
+        | Commands::Ssh { .. }
+        | Commands::Transfer { .. }
+        | Commands::Http { .. } => {
             anyhow::bail!(
-                "sm profile/ssh/http require the daemon; unset SM_NO_DAEMON or use default RPC path"
+                "sm profile/ssh/transfer/http require the daemon; unset SM_NO_DAEMON or use default RPC path"
             );
         }
         Commands::Init { .. }

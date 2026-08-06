@@ -17,8 +17,8 @@
 - SSH：密码（ASKPASS，argv 无密码）、私钥（临时 0600 清理）、**jumps 跳板链**、`~/.ssh/known_hosts`
 - HTTP：`{{secret:name}}` 展开 + host 策略
 - 迁移：`migrate export|import`（排除 `runtime/`）
-- Agent：RPC 示例 + `sm mcp` 适配（无 `secret_get`）
-
+- Agent：RPC 示例 + `sm mcp` 适配（无 `secret_get`；含 `profile_list` / `profile_get`）
+- **Config profile**：整套非敏感配置（如 LLM base_url/model）+ `{"$secret":"…"}` 引用；agent 可读、不展开
 ## 已知限制
 
 - **无交互 TTY** / 完整交互式 SSH 登录壳（仅 remote command）
@@ -34,8 +34,15 @@ source "$HOME/.cargo/env"   # 若尚未配置 cargo
 cargo build -p sm
 cargo test
 cargo clippy --workspace --all-targets -- -D warnings
-cargo install --path crates/sm
+./scripts/install-local.sh
 ```
+
+`install-local.sh` 是本地升级的唯一推荐入口：先构建 release，再停止当前
+daemon（包括已有的 `launchctl` 任务），原子替换 `~/.cargo/bin/sm`，最后启动
+并校验 RPC API、构建指纹和实际进程路径。不要在 daemon 运行时直接执行
+`cargo install`，否则磁盘上的 CLI 与内存中的旧 daemon 可能来自不同构建。
+
+可选覆盖：`SM_INSTALL_PATH`、`SM_HOME`、`SM_LAUNCHD=auto|0|1`。
 
 冒烟（临时 `SM_HOME`：init → set → list → run → migrate）：
 
@@ -70,13 +77,17 @@ sm init
 sm set ssh/prod --kind password          # 值走 stdin / 交互，不进 argv
 sm profile set jumper --host bastion.example --user ops \
   --auth-type password --secret ssh/prod
+# 模型/服务整套配置（敏感字段只写引用）
+echo 'sk-...' | sm set llm/openai --kind token
+sm profile set llm/openai --action config --labels llm \
+  --data '{"base_url":"https://api.openai.com/v1","model":"gpt-4o","api_key":{"$secret":"llm/openai"}}'
+sm profile show llm/openai --json        # agent 同权可读；无明文 key
 sm ssh jumper -- uptime
 sm run --with api/github=GITHUB_TOKEN -- gh api user
 sm migrate export ./backup.tgz
 # 另一台机器 / 新 SM_HOME：
 sm migrate import ./backup.tgz && sm unlock
 ```
-
 ## Daemon / Agent / MCP
 
 ```bash
@@ -103,8 +114,34 @@ python3 examples/agent_client.py
 ### MCP 适配（`sm mcp`）
 
 MCP 仅为 agent 适配层：stdio JSON-RPC → 本地 RPC（固定 principal=agent）。  
-工具：`secret_list`、`secret_describe`、`use_run`、`use_ssh`、`use_http`。**无 `secret_get`。**
+工具：`secret_list`、`secret_describe`、`profile_list`、`profile_get`、`use_run`、`use_ssh`、`use_http`。**无 `secret_get`。**
+`profile_get` 对 config 返回完整非敏感 JSON，敏感字段保持 `{"$secret":"name"}`。
 
+### Agent 远程运维的推荐路径
+
+`use_run` 只运行本地 allowlist 内的程序，**不能**用来嵌套执行 `sm` 或 `ssh`。
+需要远程执行时，agent 应直接调用 `use_ssh`；已知 profile 名时无需先列举 profile：
+
+```json
+{"profile":"smartit_239","command":["docker","ps","--format","table {{.Names}}\\t{{.Status}}"]}
+```
+
+不确定 profile 名时，先使用定向元数据查询，避免拉取整个 vault 的 profile 清单：
+
+```json
+{"action":"ssh","query":"239"}
+```
+
+同一轮排障应把相邻检查合并为一次 `use_ssh` 的 `script`，以复用单次跳板和认证开销：
+
+```json
+{
+  "profile":"smartit_239",
+  "script":"set -eu\ndocker ps --format 'table {{.Names}}\\t{{.Status}}'\ndocker logs --since 24h --tail 300 boss-scraper 2>&1 | grep -Ei 'error|exception|traceback|scrape' | tail -n 120 || true\n"
+}
+```
+
+日志排查优先在远端使用 `docker logs --since` 与 `--tail` 缩小输出；不要先读取完整容器日志再在本地按行号筛选。
 Claude Code / Claude Desktop 配置示例：
 
 ```json

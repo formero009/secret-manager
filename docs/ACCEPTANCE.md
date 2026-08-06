@@ -23,7 +23,8 @@
   - 证据：`permission::agent_cannot_get_or_mutate`、`cli_p1::agent_cannot_get_human_can`、`cli_p7::agent_rpc_list_ok_get_denied`、MCP 无 `secret_get`
 - [x] `secret.list` / profile 元数据不含明文  
   - 证据：`cli_p3::profile_cli_crud_and_disk_no_plaintext`、`agent_can_list_profile_but_not_set_or_get_secret`、`cli_p1` list 路径
-
+- [x] **Config profile**：可存整套非敏感配置 + `{"$secret"}` 引用；agent `profile.get` 可读且**永不展开**明文
+  - 证据：`profile::config_profile_roundtrip_and_refs`、`cli_config_profile::config_profile_cli_and_agent_get_refs_only`、MCP `profile_get`
 ## §8.2 迁移
 
 - [x] export/import 后，用原口令或恢复密钥可解锁并列出相同逻辑名条目  

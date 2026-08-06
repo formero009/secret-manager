@@ -16,6 +16,7 @@ use crate::paths::SmPaths;
 /// - `http.agent_allow_localhost`: agent may call loopback without explicit hosts.
 /// - `http.agent_allowed_hosts`: extra hosts for agent (`*.example.com` ok).
 /// - `http.max_redirects` / `http.default_timeout_ms`: client limits for `use.http`.
+/// - `transfer.*`: path-level scp put/get size and local path constraints.
 pub const DEFAULT_POLICY_JSON: &str = r#"{
   "version": 1,
   "run": {
@@ -30,6 +31,12 @@ pub const DEFAULT_POLICY_JSON: &str = r#"{
     "agent_allowed_hosts": [],
     "max_redirects": 3,
     "default_timeout_ms": 30000
+  },
+  "transfer": {
+    "max_bytes_human": 1073741824,
+    "max_bytes_agent": 104857600,
+    "allow_path_parent": false,
+    "local_path_prefixes": []
   }
 }
 "#;
@@ -43,6 +50,8 @@ pub struct Policy {
     pub run: RunPolicy,
     #[serde(default)]
     pub http: HttpPolicy,
+    #[serde(default)]
+    pub transfer: TransferPolicy,
 }
 
 fn default_version() -> u32 {
@@ -99,12 +108,49 @@ fn default_http_timeout_ms() -> u64 {
     30_000
 }
 
+/// Path-level transfer (`use.transfer`) limits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferPolicy {
+    /// Max bytes for human principal (single transfer; put source or get dest).
+    #[serde(default = "default_max_bytes_human")]
+    pub max_bytes_human: u64,
+    /// Max bytes for agent (typically smaller).
+    #[serde(default = "default_max_bytes_agent")]
+    pub max_bytes_agent: u64,
+    /// If false (default), reject local paths containing `..` components.
+    #[serde(default)]
+    pub allow_path_parent: bool,
+    /// Optional absolute path prefixes; empty = any absolute path (still subject to `..` rule).
+    #[serde(default)]
+    pub local_path_prefixes: Vec<String>,
+}
+
+fn default_max_bytes_human() -> u64 {
+    1_073_741_824 // 1 GiB
+}
+
+fn default_max_bytes_agent() -> u64 {
+    104_857_600 // 100 MiB
+}
+
 impl Default for Policy {
     fn default() -> Self {
         Self {
             version: 1,
             run: RunPolicy::default(),
             http: HttpPolicy::default(),
+            transfer: TransferPolicy::default(),
+        }
+    }
+}
+
+impl Default for TransferPolicy {
+    fn default() -> Self {
+        Self {
+            max_bytes_human: default_max_bytes_human(),
+            max_bytes_agent: default_max_bytes_agent(),
+            allow_path_parent: false,
+            local_path_prefixes: Vec::new(),
         }
     }
 }
@@ -179,6 +225,59 @@ impl Policy {
     ///
     /// `profile_hosts` is an optional per-profile allowlist (empty = no extra restriction).
     /// When non-empty, host must match both global policy and the profile list.
+    /// Max transfer size for principal.
+    pub fn transfer_max_bytes(&self, principal: PolicyPrincipal) -> u64 {
+        match principal {
+            PolicyPrincipal::Human => self.transfer.max_bytes_human,
+            PolicyPrincipal::Agent => self.transfer.max_bytes_agent,
+        }
+    }
+
+    /// Validate a local path string for transfer (no body access).
+    ///
+    /// - Reject empty
+    /// - Unless `allow_path_parent`, reject any `..` component
+    /// - If `local_path_prefixes` non-empty, resolved absolute path must start with one
+    pub fn check_transfer_local_path(
+        &self,
+        local_path: &str,
+    ) -> std::result::Result<std::path::PathBuf, String> {
+        let raw = local_path.trim();
+        if raw.is_empty() {
+            return Err("local_path must not be empty".into());
+        }
+        let path = std::path::PathBuf::from(raw);
+        if !self.transfer.allow_path_parent {
+            for c in path.components() {
+                if matches!(c, std::path::Component::ParentDir) {
+                    return Err("local_path must not contain '..'".into());
+                }
+            }
+        }
+        // Prefer absolute for prefix checks; relative is allowed when prefixes empty.
+        let abs = if path.is_absolute() {
+            path.clone()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&path))
+                .unwrap_or_else(|_| path.clone())
+        };
+        if !self.transfer.local_path_prefixes.is_empty() {
+            let abs_s = abs.to_string_lossy();
+            let ok = self.transfer.local_path_prefixes.iter().any(|p| {
+                let pref = p.trim();
+                !pref.is_empty() && (abs_s == pref || abs_s.starts_with(&format!("{pref}/")) || abs_s.starts_with(pref))
+            });
+            if !ok {
+                return Err(
+                    "local_path is not under any configured transfer.local_path_prefixes"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(path)
+    }
+
     pub fn check_http_host(
         &self,
         principal: PolicyPrincipal,
@@ -388,5 +487,22 @@ mod tests {
         assert!(p.http.human_allow_all);
         assert!(p.http.agent_allow_localhost);
         assert_eq!(p.http.max_redirects, 3);
+        assert_eq!(p.transfer.max_bytes_agent, 104_857_600);
+        assert!(!p.transfer.allow_path_parent);
+    }
+
+    #[test]
+    fn transfer_rejects_parent_dir() {
+        let p = Policy::default();
+        assert!(p.check_transfer_local_path("/tmp/../etc/passwd").is_err());
+        assert!(p.check_transfer_local_path("/tmp/ok.bin").is_ok());
+    }
+
+    #[test]
+    fn transfer_prefix_allowlist() {
+        let mut p = Policy::default();
+        p.transfer.local_path_prefixes = vec!["/work".into()];
+        assert!(p.check_transfer_local_path("/work/a.tgz").is_ok());
+        assert!(p.check_transfer_local_path("/other/a.tgz").is_err());
     }
 }

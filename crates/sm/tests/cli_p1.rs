@@ -211,3 +211,76 @@ fn cli_through_daemon_roundtrip() {
         .args(["daemon", "stop"])
         .ok();
 }
+
+#[test]
+fn second_daemon_cannot_replace_live_socket() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let sock = home.join("runtime/smd.sock");
+
+    sm_cmd()
+        .env("SM_HOME", home)
+        .args(["daemon", "start"])
+        .assert()
+        .success();
+    wait_socket(&sock, Duration::from_secs(8));
+
+    let agent_token = std::fs::read_to_string(home.join("runtime/agent.token")).unwrap();
+    let mut stream = UnixStream::connect(&sock).unwrap();
+    writeln!(
+        stream,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "rpc.hello",
+            "params": { "principal": "agent", "token": agent_token.trim() }
+        })
+    )
+    .unwrap();
+    let mut first_hello = String::new();
+    BufReader::new(stream)
+        .read_line(&mut first_hello)
+        .unwrap();
+    let first_hello: serde_json::Value = serde_json::from_str(first_hello.trim()).unwrap();
+    assert_eq!(first_hello["result"]["server"], "sm-daemon-api/2");
+    assert!(first_hello["result"]["build_id"]
+        .as_str()
+        .is_some_and(|value| value.starts_with("fnv1a64:")));
+
+    sm_cmd()
+        .env("SM_HOME", home)
+        .args(["daemon", "run"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("another sm daemon already holds"));
+
+    let mut stream = UnixStream::connect(&sock).expect("original daemon socket remains reachable");
+    writeln!(
+        stream,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "rpc.hello",
+            "params": { "principal": "agent", "token": agent_token.trim() }
+        })
+    )
+    .unwrap();
+    let mut second_hello = String::new();
+    BufReader::new(stream)
+        .read_line(&mut second_hello)
+        .unwrap();
+    let second_hello: serde_json::Value = serde_json::from_str(second_hello.trim()).unwrap();
+    assert_eq!(second_hello["result"]["server"], "sm-daemon-api/2");
+    assert_eq!(
+        first_hello["result"]["build_id"],
+        second_hello["result"]["build_id"]
+    );
+
+    sm_cmd()
+        .env("SM_HOME", home)
+        .args(["daemon", "stop"])
+        .assert()
+        .success();
+}

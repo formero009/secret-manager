@@ -176,6 +176,67 @@ fn profile_with_jumps_set_get_roundtrip() {
 }
 
 #[test]
+fn profile_clone_reuses_jump_topology_and_secret_refs_without_values() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    setup_unlocked(home);
+
+    let source_json = home.join("source.json");
+    std::fs::write(
+        &source_json,
+        r#"{
+  "name": "smartit_239",
+  "host": "10.10.91.239",
+  "port": 22,
+  "user": "root",
+  "auth": { "type": "password", "secret": "ssh/target-pw" },
+  "jumps": [{
+    "host": "127.0.0.1",
+    "port": 6000,
+    "user": "root",
+    "auth": { "type": "password", "secret": "ssh/jump" }
+  }]
+}"#,
+    )
+    .unwrap();
+    sm_cmd()
+        .env("SM_HOME", home)
+        .args(["profile", "set", "--file", source_json.to_str().unwrap()])
+        .assert()
+        .success();
+
+    sm_cmd()
+        .env("SM_HOME", home)
+        .args([
+            "profile",
+            "clone",
+            "smartit_239",
+            "smt_231",
+            "--host",
+            "10.10.91.231",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("smt_231"));
+
+    let shown = sm_cmd()
+        .env("SM_HOME", home)
+        .args(["profile", "show", "smt_231", "--json"])
+        .output()
+        .unwrap();
+    assert!(shown.status.success());
+    let text = String::from_utf8(shown.stdout).unwrap();
+    assert!(text.contains("10.10.91.231"));
+    assert!(text.contains("127.0.0.1"));
+    assert!(text.contains("ssh/target-pw"));
+    assert!(text.contains("ssh/jump"));
+    assert!(!text.contains("p4-target-password-SECRET"));
+    assert!(!text.contains("p4-jump-password-SECRET"));
+
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
+}
+
+#[test]
 fn use_ssh_with_jumps_executes_without_secret_in_response_or_argv_temps() {
     let dir = tempdir().unwrap();
     let home = dir.path();
