@@ -41,7 +41,9 @@ impl std::fmt::Display for SecretKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SecretPayload {
-    Password { value: String },
+    Password {
+        value: String,
+    },
     PrivateKey {
         value: String,
         #[serde(default)]
@@ -49,8 +51,12 @@ pub enum SecretPayload {
         #[serde(default)]
         passphrase: Option<String>,
     },
-    Token { value: String },
-    Blob { value: String },
+    Token {
+        value: String,
+    },
+    Blob {
+        value: String,
+    },
 }
 
 impl SecretPayload {

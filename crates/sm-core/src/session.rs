@@ -1,15 +1,12 @@
 //! P0 session: store master key on disk under runtime/session (mode 0600).
 
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
-
 use fs_err as fs;
-use fs_err::os::unix::fs::OpenOptionsExt;
 use zeroize::Zeroize;
 
 use crate::crypto::{MasterKey, MASTER_KEY_LEN};
 use crate::error::{Error, Result};
 use crate::paths::SmPaths;
+use crate::platform::{private_fs, write_private_temp};
 
 const SESSION_MAGIC: &[u8] = b"SMSESS01";
 
@@ -18,26 +15,19 @@ pub struct Session;
 impl Session {
     pub fn is_unlocked(paths: &SmPaths) -> bool {
         paths.session_file().is_file()
+            && private_fs()
+                .validate_private_regular_file(&paths.session_file())
+                .is_ok()
     }
 
     pub fn save(paths: &SmPaths, master: &MasterKey) -> Result<()> {
-        fs::create_dir_all(paths.runtime_dir())?;
-        let path = paths.session_file();
-        // Write via temp then rename for atomicity.
-        let tmp = path.with_extension("tmp");
-        {
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true).mode(0o600);
-            let mut f = opts.open(&tmp)?;
-            f.write_all(SESSION_MAGIC)?;
-            f.write_all(master.as_bytes())?;
-            f.sync_all()?;
-        }
-        // Ensure permissions even if umask interfered on some platforms
-        let mut perms = fs::metadata(&tmp)?.permissions();
-        perms.set_mode(0o600);
-        fs::set_permissions(&tmp, perms)?;
-        fs::rename(&tmp, &path)?;
+        private_fs().ensure_private_dir(&paths.runtime_dir())?;
+        let mut bytes = Vec::with_capacity(SESSION_MAGIC.len() + MASTER_KEY_LEN);
+        bytes.extend_from_slice(SESSION_MAGIC);
+        bytes.extend_from_slice(master.as_bytes());
+        let temp = write_private_temp(&paths.runtime_dir(), "session", &bytes)?;
+        fs::rename(temp.path(), paths.session_file())?;
+        let _ = temp.into_path();
         Ok(())
     }
 
@@ -46,6 +36,7 @@ impl Session {
         if !path.is_file() {
             return Err(Error::Locked);
         }
+        private_fs().validate_private_regular_file(&path)?;
         let mut data = fs::read(&path)?;
         if data.len() != SESSION_MAGIC.len() + MASTER_KEY_LEN {
             data.zeroize();
@@ -63,15 +54,7 @@ impl Session {
 
     pub fn clear(paths: &SmPaths) -> Result<()> {
         let path = paths.session_file();
-        if path.is_file() {
-            // Best-effort overwrite then remove
-            if let Ok(mut f) = fs::OpenOptions::new().write(true).open(&path) {
-                let zeros = [0u8; 40];
-                let _ = f.write_all(&zeros);
-                let _ = f.sync_all();
-            }
-            fs::remove_file(&path)?;
-        }
+        private_fs().remove_private(&path)?;
         Ok(())
     }
 }
@@ -95,8 +78,12 @@ mod tests {
         assert_eq!(loaded.as_bytes(), mk.as_bytes());
 
         // mode 0600
-        let meta = fs::metadata(paths.session_file()).unwrap();
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = fs::metadata(paths.session_file()).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
 
         Session::clear(&paths).unwrap();
         assert!(!Session::is_unlocked(&paths));

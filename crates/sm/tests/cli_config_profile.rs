@@ -1,5 +1,7 @@
 //! Config profiles: non-sensitive packages + $secret refs; agent may get, never expands secrets.
 
+#![cfg(unix)]
+
 use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::*;
 use std::io::{BufRead, BufReader, Write};
@@ -116,12 +118,7 @@ fn config_profile_cli_and_agent_get_refs_only() {
 
     sm_cmd()
         .env("SM_HOME", home)
-        .args([
-            "profile",
-            "set",
-            "--file",
-            profile_json.to_str().unwrap(),
-        ])
+        .args(["profile", "set", "--file", profile_json.to_str().unwrap()])
         .assert()
         .success()
         .stdout(predicate::str::contains("config"));
@@ -217,10 +214,7 @@ fn config_profile_cli_and_agent_get_refs_only() {
         .assert()
         .failure();
 
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
@@ -256,10 +250,7 @@ fn config_profile_inline_data_flag() {
     assert!(out.contains("db/pass"));
     assert!(out.contains("$secret"));
 
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 // silence unused import warning if PathBuf not used in some rustc versions

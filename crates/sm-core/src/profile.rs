@@ -6,16 +6,14 @@
 
 use chrono::{DateTime, Utc};
 use fs_err as fs;
-use fs_err::os::unix::fs::OpenOptionsExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::paths::SmPaths;
+use crate::platform::private_fs;
 
 /// Profile action kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,7 +208,10 @@ impl Profile {
 }
 
 impl Serialize for Profile {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         match self {
             Self::Ssh(p) => p.serialize(serializer),
             Self::Config(p) => p.serialize(serializer),
@@ -361,7 +362,9 @@ impl SshProfile {
                 )));
             }
             if j.port == 0 {
-                return Err(Error::InvalidInput(format!("jumps[{i}].port must be non-zero")));
+                return Err(Error::InvalidInput(format!(
+                    "jumps[{i}].port must be non-zero"
+                )));
             }
         }
         Ok(())
@@ -438,12 +441,9 @@ fn validate_config_node(value: &Value, path: &str) -> Result<()> {
                         "{path}: secret ref object must contain only \"$secret\" (no other keys)"
                     )));
                 }
-                let name = map
-                    .get("$secret")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        Error::InvalidInput(format!("{path}.$secret must be a string secret name"))
-                    })?;
+                let name = map.get("$secret").and_then(|v| v.as_str()).ok_or_else(|| {
+                    Error::InvalidInput(format!("{path}.$secret must be a string secret name"))
+                })?;
                 validate_secret_ref_name(name)?;
                 return Ok(());
             }
@@ -475,9 +475,7 @@ fn validate_config_node(value: &Value, path: &str) -> Result<()> {
 /// Secret name rules (aligned with vault entry names).
 pub fn validate_secret_ref_name(name: &str) -> Result<()> {
     if name.is_empty() {
-        return Err(Error::InvalidInput(
-            "$secret name must not be empty".into(),
-        ));
+        return Err(Error::InvalidInput("$secret name must not be empty".into()));
     }
     if name.len() > 256 {
         return Err(Error::InvalidInput("$secret name too long".into()));
@@ -531,14 +529,7 @@ impl ProfileStore {
     }
 
     fn ensure_dir(&self) -> Result<()> {
-        fs::create_dir_all(self.paths.profiles_dir())?;
-        #[cfg(unix)]
-        {
-            let mut perms = fs::metadata(self.paths.profiles_dir())?.permissions();
-            perms.set_mode(0o700);
-            fs::set_permissions(self.paths.profiles_dir(), perms)?;
-        }
-        Ok(())
+        private_fs().ensure_private_dir(&self.paths.profiles_dir())
     }
 
     fn profile_path(&self, name: &str) -> PathBufSafe {
@@ -656,7 +647,7 @@ impl ProfileStore {
         if !path.is_file() {
             return Err(Error::NotFound(format!("profile not found: {name}")));
         }
-        fs::remove_file(path)?;
+        private_fs().remove_private(&path)?;
         Ok(())
     }
 }
@@ -664,27 +655,13 @@ impl ProfileStore {
 struct PathBufSafe(std::path::PathBuf);
 
 fn write_json_private<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let data = serde_json::to_vec_pretty(value)
         .map_err(|e| Error::Internal(format!("json encode: {e}")))?;
-    let tmp = path.with_extension("tmp");
-    {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true).mode(0o600);
-        let mut f = opts.open(&tmp)?;
-        f.write_all(&data)?;
-        f.sync_all()?;
-    }
-    let mut perms = fs::metadata(&tmp)?.permissions();
-    perms.set_mode(0o600);
-    fs::set_permissions(&tmp, perms)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    private_fs().atomic_write_private(path, &data)
 }
 
 fn read_json_value(path: &Path) -> Result<Value> {
+    private_fs().validate_private_regular_file(path)?;
     let data = fs::read(path)?;
     serde_json::from_slice(&data).map_err(|e| Error::Internal(format!("json decode: {e}")))
 }
@@ -774,9 +751,7 @@ mod tests {
                 host: "".into(),
                 port: 22,
                 user: "u".into(),
-                auth: ProfileAuth::Password {
-                    secret: "s".into(),
-                },
+                auth: ProfileAuth::Password { secret: "s".into() },
                 jumps: vec![],
                 options: SshOptions::default(),
             })
@@ -850,9 +825,7 @@ mod tests {
             host: "h".into(),
             port: 22,
             user: "u".into(),
-            auth: ProfileAuth::Password {
-                secret: "s".into(),
-            },
+            auth: ProfileAuth::Password { secret: "s".into() },
             jumps: vec![],
             options: SshOptions::default(),
         })
@@ -877,9 +850,6 @@ mod tests {
             labels: vec![],
         })
         .unwrap();
-        assert!(matches!(
-            s.get_ssh("only-cfg"),
-            Err(Error::InvalidInput(_))
-        ));
+        assert!(matches!(s.get_ssh("only-cfg"), Err(Error::InvalidInput(_))));
     }
 }

@@ -1,7 +1,6 @@
 //! Line-delimited JSON-RPC client over Unix domain socket.
 
 use std::io::{BufRead as _, BufReader as StdBufReader, Read as _, Write as _};
-use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -12,22 +11,21 @@ use sm_rpc::{
     DAEMON_API_ID,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+
+use crate::platform::rpc_transport::{BlockingRpcStream, RpcStream};
+use crate::platform::{local_rpc_transport, LocalRpcTransport};
 
 #[allow(dead_code)]
 pub struct RpcClient {
-    stream: BufReader<UnixStream>,
+    stream: BufReader<RpcStream>,
     next_id: u64,
     principal: Principal,
 }
 
 impl RpcClient {
-    pub async fn connect(
-        socket: &Path,
-        principal: Principal,
-        token: &str,
-    ) -> anyhow::Result<Self> {
-        let stream = UnixStream::connect(socket)
+    pub async fn connect(socket: &Path, principal: Principal, token: &str) -> anyhow::Result<Self> {
+        let stream = local_rpc_transport()
+            .connect(socket)
             .await
             .with_context(|| format!("connect to {}", socket.display()))?;
         let mut client = Self {
@@ -114,7 +112,7 @@ impl RpcClient {
 pub async fn wait_socket(socket: &Path, timeout: Duration) -> anyhow::Result<()> {
     let start = std::time::Instant::now();
     loop {
-        if socket.exists() && UnixStream::connect(socket).await.is_ok() {
+        if local_rpc_transport().probe(socket) {
             return Ok(());
         }
         if start.elapsed() > timeout {
@@ -125,11 +123,7 @@ pub async fn wait_socket(socket: &Path, timeout: Duration) -> anyhow::Result<()>
 }
 
 pub fn socket_alive(socket: &Path) -> bool {
-    if !socket.exists() {
-        return false;
-    }
-    // Best-effort sync check via std
-    std::os::unix::net::UnixStream::connect(socket).is_ok()
+    local_rpc_transport().probe(socket)
 }
 
 /// Fingerprint the executable bytes once per process.
@@ -193,7 +187,8 @@ pub fn probe_compatible_daemon(
     principal: Principal,
     token: &str,
 ) -> anyhow::Result<HelloResult> {
-    let mut stream = StdUnixStream::connect(socket)
+    let mut stream: BlockingRpcStream = local_rpc_transport()
+        .connect_blocking(socket)
         .with_context(|| format!("connect to {}", socket.display()))?;
     let timeout = Some(Duration::from_secs(2));
     stream.set_read_timeout(timeout)?;
@@ -231,35 +226,34 @@ pub fn probe_compatible_daemon(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn async_client_rejects_legacy_daemon_contract() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("legacy.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+        let transport = local_rpc_transport();
+        let mut listener = transport.bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let stream = transport.accept(&mut listener).await.unwrap();
+            let mut reader = tokio::io::BufReader::new(stream);
             let mut request = String::new();
-            BufReader::new(stream.try_clone().unwrap())
-                .read_line(&mut request)
-                .unwrap();
+            reader.read_line(&mut request).await.unwrap();
             assert!(request.contains("rpc.hello"));
-            writeln!(
-                stream,
-                "{}",
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": {
-                        "principal": "agent",
-                        "ok": true,
-                        "server": "sm-daemon/0.1.0"
-                    }
-                })
-            )
-            .unwrap();
+            let response = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "principal": "agent",
+                    "ok": true,
+                    "server": "sm-daemon/0.1.0"
+                }
+            });
+            reader
+                .get_mut()
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
         });
 
         let error = match RpcClient::connect(&socket, Principal::Agent, "test-token").await {
@@ -270,35 +264,35 @@ mod tests {
             error.to_string().contains("incompatible sm daemon"),
             "unexpected error: {error:#}"
         );
-        server.join().unwrap();
+        server.await.unwrap();
     }
 
     #[tokio::test]
     async fn async_client_rejects_stale_daemon_build() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("stale.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+        let transport = local_rpc_transport();
+        let mut listener = transport.bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let stream = transport.accept(&mut listener).await.unwrap();
+            let mut reader = tokio::io::BufReader::new(stream);
             let mut request = String::new();
-            BufReader::new(stream.try_clone().unwrap())
-                .read_line(&mut request)
+            reader.read_line(&mut request).await.unwrap();
+            let response = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "principal": "agent",
+                    "ok": true,
+                    "server": DAEMON_API_ID,
+                    "build_id": "fnv1a64:1:0000000000000000"
+                }
+            });
+            reader
+                .get_mut()
+                .write_all(format!("{response}\n").as_bytes())
+                .await
                 .unwrap();
-            writeln!(
-                stream,
-                "{}",
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": {
-                        "principal": "agent",
-                        "ok": true,
-                        "server": DAEMON_API_ID,
-                        "build_id": "fnv1a64:1:0000000000000000"
-                    }
-                })
-            )
-            .unwrap();
         });
 
         let error = match RpcClient::connect(&socket, Principal::Agent, "test-token").await {
@@ -309,6 +303,6 @@ mod tests {
             error.to_string().contains("stale sm daemon build"),
             "unexpected error: {error:#}"
         );
-        server.join().unwrap();
+        server.await.unwrap();
     }
 }

@@ -51,6 +51,8 @@ DoD：
 
 目标：把 Unix 特有逻辑收口到平台 adapter，并让 Linux 达到与 macOS 相同的非迁移业务能力。
 
+状态：已完成。
+
 交付：
 
 - `PrivateFs`、`LocalRpcTransport`、`ProcessControl`、`PlatformPaths` interface；
@@ -61,12 +63,12 @@ DoD：
 
 DoD：
 
-- [ ] macOS/Linux build、test、clippy、fmt 通过；
-- [ ] Linux 通过 SPEC §8.1、§8.3–§8.7；
-- [ ] Linux daemon start/status/stop、RPC、MCP 和 principal 权限矩阵通过；
-- [ ] Linux SSH 直连+jumps、transfer put/get、run、HTTP、profile/config、policy、audit 通过；
-- [ ] 无新增 secret 日志、argv、RPC 或临时路径泄漏；
-- [ ] macOS 行为和现有 vault 格式无回归。
+- [x] macOS/Linux build、test、clippy、fmt 通过；
+- [x] Linux 通过 SPEC §8.1、§8.3–§8.7；
+- [x] Linux daemon start/status/stop、RPC、MCP 和 principal 权限矩阵通过；
+- [x] Linux SSH 直连+jumps、transfer put/get、run、HTTP、profile/config、policy、audit 通过；
+- [x] 无新增 secret 日志、argv、RPC 或临时路径泄漏；
+- [x] macOS 行为和现有 vault 格式无回归。
 
 ## PM2 / P10：Windows 对齐
 

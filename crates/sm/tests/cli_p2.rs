@@ -1,5 +1,7 @@
 //! P2: use.run, redaction, agent allowlist, audit.
 
+#![cfg(unix)]
+
 use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::*;
 use std::io::{BufRead, BufReader, Write};
@@ -121,10 +123,7 @@ fn run_injects_env_and_redacts_output() {
     assert!(!audit.contains(secret), "audit has plaintext: {audit}");
     assert!(audit.contains("printenv"), "{audit}");
 
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
@@ -156,13 +155,13 @@ fn agent_not_on_allowlist_policy_denied() {
 
     // audit should record policy_denied without plaintext
     let audit = std::fs::read_to_string(home.join("vault/audit.log")).unwrap_or_default();
-    assert!(audit.contains("policy_denied") || audit.contains("use.run"), "{audit}");
+    assert!(
+        audit.contains("policy_denied") || audit.contains("use.run"),
+        "{audit}"
+    );
     assert!(!audit.contains(secret));
 
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
@@ -188,10 +187,7 @@ fn agent_allowlisted_binary_runs_redacted() {
     .unwrap();
 
     // restart daemon to be safe (policy is read per call, but restart is fine)
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
     sm_cmd()
         .env("SM_HOME", home)
         .args(["daemon", "start"])
@@ -232,10 +228,7 @@ fn agent_allowlisted_binary_runs_redacted() {
     let audit = std::fs::read_to_string(home.join("vault/audit.log")).unwrap();
     assert!(!audit.contains(secret));
 
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
@@ -261,8 +254,5 @@ fn human_cli_run_success_without_json() {
         .stdout(predicate::str::contains("REDACTED"))
         .stdout(predicate::str::contains(secret).not());
 
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }

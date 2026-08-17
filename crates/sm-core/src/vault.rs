@@ -3,16 +3,12 @@
 use chrono::Utc;
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
-use fs_err::os::unix::fs::OpenOptionsExt;
 use uuid::Uuid;
 
-use crate::crypto::{
-    decrypt_entry, encrypt_entry, MasterKey, MasterWrap, RecoveryKey,
-};
+use crate::crypto::{decrypt_entry, encrypt_entry, MasterKey, MasterWrap, RecoveryKey};
 use crate::error::{Error, Result};
 use crate::paths::SmPaths;
+use crate::platform::private_fs;
 use crate::session::Session;
 use crate::types::{EntryMeta, SecretKind, SecretPayload};
 
@@ -74,11 +70,7 @@ impl Vault {
             return Err(Error::InvalidInput("password must not be empty".into()));
         }
 
-        fs::create_dir_all(self.paths.entries_dir())?;
-        fs::create_dir_all(self.paths.profiles_dir())?;
-        fs::create_dir_all(self.paths.runtime_dir())?;
-
-        // Restrictive permissions on vault root
+        // Restrictive permissions on the complete private layout.
         set_dir_private(self.paths.root())?;
         set_dir_private(&self.paths.vault_dir())?;
         set_dir_private(&self.paths.entries_dir())?;
@@ -164,10 +156,7 @@ impl Vault {
             home: self.paths.root().display().to_string(),
             initialized: self.is_initialized(),
             unlocked: self.is_unlocked(),
-            entry_count: self
-                .load_manifest()
-                .map(|m| m.entries.len())
-                .unwrap_or(0),
+            entry_count: self.load_manifest().map(|m| m.entries.len()).unwrap_or(0),
         }
     }
 
@@ -229,7 +218,9 @@ impl Vault {
         let meta = manifest
             .find_by_name(name)
             .ok_or_else(|| Error::NotFound(name.to_string()))?;
-        let blob = fs::read(self.paths.entry_path(&meta.id))?;
+        let entry_path = self.paths.entry_path(&meta.id);
+        private_fs().validate_private_regular_file(&entry_path)?;
+        let blob = fs::read(entry_path)?;
         let pt = decrypt_entry(&master, &meta.id, &blob)?;
         let payload: SecretPayload = serde_json::from_slice(&pt)
             .map_err(|e| Error::Crypto(format!("corrupt entry payload: {e}")))?;
@@ -255,11 +246,7 @@ impl Vault {
         let meta = manifest.entries.remove(idx);
         let path = self.paths.entry_path(&meta.id);
         if path.is_file() {
-            // overwrite then remove
-            if let Ok(mut f) = fs::OpenOptions::new().write(true).open(&path) {
-                let _ = f.write_all(&[0u8; 64]);
-            }
-            fs::remove_file(&path)?;
+            private_fs().remove_private(&path)?;
         }
         self.save_manifest(&manifest)?;
         Ok(())
@@ -305,31 +292,11 @@ fn labels_from_name(name: &str) -> Vec<String> {
 }
 
 fn set_dir_private(path: &std::path::Path) -> Result<()> {
-    if path.is_dir() {
-        let mut perms = fs::metadata(path)?.permissions();
-        perms.set_mode(0o700);
-        fs::set_permissions(path, perms)?;
-    }
-    Ok(())
+    private_fs().ensure_private_dir(path)
 }
 
 fn write_bytes_private(path: &std::path::Path, data: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true).mode(0o600);
-        let mut f = opts.open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-    }
-    let mut perms = fs::metadata(&tmp)?.permissions();
-    perms.set_mode(0o600);
-    fs::set_permissions(&tmp, perms)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    private_fs().atomic_write_private(path, data)
 }
 
 fn write_json_private<T: Serialize>(path: &std::path::Path, value: &T) -> Result<()> {
@@ -339,6 +306,7 @@ fn write_json_private<T: Serialize>(path: &std::path::Path, value: &T) -> Result
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &std::path::Path) -> Result<T> {
+    private_fs().validate_private_regular_file(path)?;
     let data = fs::read(path)?;
     serde_json::from_slice(&data).map_err(|e| Error::Internal(format!("json decode: {e}")))
 }
@@ -433,17 +401,9 @@ mod tests {
     fn name_validation() {
         let (_dir, v) = temp_vault();
         v.init("pw").unwrap();
-        assert!(v
-            .set("", SecretKind::Blob, "x".into())
-            .is_err());
-        assert!(v
-            .set("/bad", SecretKind::Blob, "x".into())
-            .is_err());
-        assert!(v
-            .set("has space", SecretKind::Blob, "x".into())
-            .is_err());
-        assert!(v
-            .set("ok/name_1.2-3", SecretKind::Blob, "x".into())
-            .is_ok());
+        assert!(v.set("", SecretKind::Blob, "x".into()).is_err());
+        assert!(v.set("/bad", SecretKind::Blob, "x".into()).is_err());
+        assert!(v.set("has space", SecretKind::Blob, "x".into()).is_err());
+        assert!(v.set("ok/name_1.2-3", SecretKind::Blob, "x".into()).is_ok());
     }
 }

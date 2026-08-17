@@ -5,6 +5,7 @@ pub mod crypto;
 pub mod error;
 pub mod migrate;
 pub mod paths;
+pub mod platform;
 pub mod policy;
 pub mod profile;
 pub mod session;
@@ -15,6 +16,9 @@ pub use audit::{append as audit_append, tail as audit_tail, AuditEvent};
 pub use error::{Error, ErrorCode, Result};
 pub use migrate::{export_vault, import_vault, MigrateManifest};
 pub use paths::SmPaths;
+pub use platform::{
+    platform_paths, private_fs, PlatformPaths, PrivateFs, PrivateLock, PrivateTemp,
+};
 pub use policy::{HttpPolicy, Policy, PolicyPrincipal, TransferPolicy, DEFAULT_POLICY_JSON};
 pub use profile::{
     collect_secret_refs, validate_config_data, ConfigProfile, ConfigProfileInput, JumpHop, Profile,

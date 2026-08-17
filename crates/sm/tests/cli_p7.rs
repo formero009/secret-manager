@@ -1,5 +1,7 @@
 //! P7: agent RPC client + MCP adapter (no secret_get tool).
 
+#![cfg(unix)]
+
 use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::*;
 use std::io::{BufRead, BufReader, Write};
@@ -293,7 +295,9 @@ fn mcp_tools_list_has_no_get_and_list_works() {
     assert!(names.contains(&"use_http"));
     // profile_get is allowed (config/meta only); secret_get is not.
     assert!(!names.contains(&"secret_get"));
-    assert!(!names.iter().any(|n| *n == "secret_get" || *n == "secret.get" || *n == "get_secret"));
+    assert!(!names
+        .iter()
+        .any(|n| *n == "secret_get" || *n == "secret.get" || *n == "get_secret"));
     for t in tools {
         let n = t["name"].as_str().unwrap();
         assert_ne!(n, "secret_get");
@@ -338,8 +342,7 @@ fn mcp_tools_list_has_no_get_and_list_works() {
     assert_eq!(dres["isError"], true, "{denied}");
     let dtext = dres["content"][0]["text"].as_str().unwrap_or("");
     assert!(
-        dtext.to_ascii_lowercase().contains("not available")
-            || dtext.contains("secret_get"),
+        dtext.to_ascii_lowercase().contains("not available") || dtext.contains("secret_get"),
         "{dtext}"
     );
     assert!(!dtext.contains("mcp-secret-value"));

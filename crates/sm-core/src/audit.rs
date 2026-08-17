@@ -7,6 +7,7 @@ use std::path::Path;
 
 use crate::error::{Error, Result};
 use crate::paths::SmPaths;
+use crate::platform::private_fs;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
@@ -129,14 +130,15 @@ pub fn append(paths: &SmPaths, event: &AuditEvent) -> Result<()> {
 
 pub fn append_to_path(path: &Path, event: &AuditEvent) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs_err::create_dir_all(parent)?;
+        private_fs().ensure_private_dir(parent)?;
     }
-    let line = serde_json::to_string(event)
-        .map_err(|e| Error::Internal(format!("audit encode: {e}")))?;
+    let line =
+        serde_json::to_string(event).map_err(|e| Error::Internal(format!("audit encode: {e}")))?;
     let mut f = fs_err::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)?;
+    private_fs().ensure_private_file(path)?;
     writeln!(f, "{line}")?;
     f.flush()?;
     Ok(())
@@ -193,8 +195,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("audit.log");
         for i in 0..5 {
-            let ev = AuditEvent::new("human", "secret.list")
-                .with_result(format!("n{i}"));
+            let ev = AuditEvent::new("human", "secret.list").with_result(format!("n{i}"));
             append_to_path(&path, &ev).unwrap();
         }
         let lines = tail_path(&path, 2).unwrap();

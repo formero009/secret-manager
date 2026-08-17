@@ -1,5 +1,7 @@
 //! P6: migrate export/import, passwd, audit.
 
+#![cfg(unix)]
+
 use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::*;
 use std::fs;
@@ -34,22 +36,19 @@ fn export_import_new_home_unlock_list_get() {
     let b = tempdir().unwrap();
     let pack = a.path().join("backup.tgz");
 
-    sm()
-        .env("SM_HOME", a.path())
+    sm().env("SM_HOME", a.path())
         .env("SM_PASSWORD", "p6-pass-xyz")
         .arg("init")
         .assert()
         .success();
 
-    sm()
-        .env("SM_HOME", a.path())
+    sm().env("SM_HOME", a.path())
         .args(["set", "ssh/prod", "--kind", "password"])
         .write_stdin("super-secret-p6\n")
         .assert()
         .success();
 
-    sm()
-        .env("SM_HOME", a.path())
+    sm().env("SM_HOME", a.path())
         .args(["set", "api/tok", "--kind", "token"])
         .write_stdin("tok_p6_value")
         .assert()
@@ -60,10 +59,13 @@ fn export_import_new_home_unlock_list_get() {
     fs::create_dir_all(&runtime).unwrap();
     fs::write(runtime.join("smd.sock"), b"socket-data").unwrap();
     fs::write(runtime.join("human.token"), b"token").unwrap();
-    fs::write(runtime.join("session"), b"SMSESS01xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx").unwrap();
+    fs::write(
+        runtime.join("session"),
+        b"SMSESS01xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    )
+    .unwrap();
 
-    sm()
-        .env("SM_HOME", a.path())
+    sm().env("SM_HOME", a.path())
         .args(["migrate", "export"])
         .arg(&pack)
         .assert()
@@ -78,7 +80,7 @@ fn export_import_new_home_unlock_list_get() {
         .arg(&pack)
         .output()
         .expect("tar list");
-    assert!(out.status.success(), "tar failed: {:?}", out);
+    assert!(out.status.success(), "tar failed: {out:?}");
     let listing = String::from_utf8_lossy(&out.stdout);
     assert!(listing.contains("sm-migrate.json"));
     assert!(listing.contains("vault/manifest.json"));
@@ -89,8 +91,7 @@ fn export_import_new_home_unlock_list_get() {
     assert!(!listing.contains("human.token"));
 
     // Import into empty home.
-    sm()
-        .env("SM_HOME", b.path())
+    sm().env("SM_HOME", b.path())
         .args(["migrate", "import"])
         .arg(&pack)
         .assert()
@@ -102,36 +103,31 @@ fn export_import_new_home_unlock_list_get() {
     assert!(!b.path().join("runtime/smd.sock").is_file());
 
     // Still locked until unlock.
-    sm()
-        .env("SM_HOME", b.path())
+    sm().env("SM_HOME", b.path())
         .args(["get", "ssh/prod"])
         .assert()
         .failure();
 
-    sm()
-        .env("SM_HOME", b.path())
+    sm().env("SM_HOME", b.path())
         .env("SM_PASSWORD", "p6-pass-xyz")
         .arg("unlock")
         .assert()
         .success();
 
-    sm()
-        .env("SM_HOME", b.path())
+    sm().env("SM_HOME", b.path())
         .arg("list")
         .assert()
         .success()
         .stdout(predicate::str::contains("ssh/prod"))
         .stdout(predicate::str::contains("api/tok"));
 
-    sm()
-        .env("SM_HOME", b.path())
+    sm().env("SM_HOME", b.path())
         .args(["get", "ssh/prod"])
         .assert()
         .success()
         .stdout(predicate::eq("super-secret-p6"));
 
-    sm()
-        .env("SM_HOME", b.path())
+    sm().env("SM_HOME", b.path())
         .args(["get", "api/tok"])
         .assert()
         .success()
@@ -148,38 +144,35 @@ fn import_rejects_bad_package_and_existing_vault() {
     let bad = dir.path().join("bad.tgz");
     fs::write(&bad, b"not-gzip").unwrap();
 
-    sm()
-        .env("SM_HOME", &home)
+    sm().env("SM_HOME", &home)
         .args(["migrate", "import"])
         .arg(&bad)
         .assert()
         .failure();
 
     // Real vault cannot re-import.
-    sm()
-        .env("SM_HOME", &home)
+    sm().env("SM_HOME", &home)
         .env("SM_PASSWORD", "pw")
         .arg("init")
         .assert()
         .success();
 
     let pack = dir.path().join("ok.tgz");
-    sm()
-        .env("SM_HOME", &home)
+    sm().env("SM_HOME", &home)
         .args(["migrate", "export"])
         .arg(&pack)
         .assert()
         .success();
 
-    sm()
-        .env("SM_HOME", &home)
+    sm().env("SM_HOME", &home)
         .args(["migrate", "import"])
         .arg(&pack)
         .assert()
         .failure()
-        .stderr(predicate::str::contains("already initialized").or(predicate::str::contains(
-            "already_initialized",
-        )));
+        .stderr(
+            predicate::str::contains("already initialized")
+                .or(predicate::str::contains("already_initialized")),
+        );
 }
 
 #[test]
@@ -195,63 +188,48 @@ fn passwd_keeps_recovery_key() {
         .success();
     let recovery = extract_recovery(&String::from_utf8_lossy(&assert.get_output().stdout));
 
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .args(["set", "n", "--kind", "password"])
         .write_stdin("v1\n")
         .assert()
         .success();
 
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .env("SM_PASSWORD", "old-password")
         .args(["passwd", "--new-password", "new-password"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Recovery key is unchanged"));
 
-    sm()
-        .env("SM_HOME", home)
-        .arg("lock")
-        .assert()
-        .success();
+    sm().env("SM_HOME", home).arg("lock").assert().success();
 
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .env("SM_PASSWORD", "old-password")
         .arg("unlock")
         .assert()
         .failure();
 
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .env("SM_PASSWORD", "new-password")
         .arg("unlock")
         .assert()
         .success();
 
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .args(["get", "n"])
         .assert()
         .success()
         .stdout(predicate::eq("v1"));
 
-    sm()
-        .env("SM_HOME", home)
-        .arg("lock")
-        .assert()
-        .success();
+    sm().env("SM_HOME", home).arg("lock").assert().success();
 
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .env("SM_PASSWORD", &recovery)
         .arg("unlock")
         .assert()
         .success();
 
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .args(["get", "n"])
         .assert()
         .success()
@@ -263,8 +241,7 @@ fn audit_tail_no_plaintext() {
     let dir = tempdir().unwrap();
     let home = dir.path();
 
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .env("SM_PASSWORD", "audit-pass")
         .arg("init")
         .assert()
@@ -281,8 +258,7 @@ fn audit_tail_no_plaintext() {
     )
     .unwrap();
     // Also store a real secret; audit command must not dump it.
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .args(["set", "ssh/prod", "--kind", "password"])
         .write_stdin(format!("{secret}\n"))
         .assert()
@@ -298,8 +274,7 @@ fn audit_tail_no_plaintext() {
     assert!(!out.contains(secret));
     assert!(!out.contains("\"value\""));
 
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .args(["audit", "--json", "-n", "1"])
         .assert()
         .success()

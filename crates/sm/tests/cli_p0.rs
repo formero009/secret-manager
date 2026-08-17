@@ -43,23 +43,20 @@ fn full_flow_password_and_recovery() {
         .to_string();
 
     // set via stdin
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .args(["set", "ssh/prod", "--kind", "password"])
         .write_stdin("super-secret-password\n")
         .assert()
         .success();
 
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .args(["set", "api/tok", "--kind", "token"])
         .write_stdin("tok_12345")
         .assert()
         .success();
 
     // list
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .arg("list")
         .assert()
         .success()
@@ -67,53 +64,43 @@ fn full_flow_password_and_recovery() {
         .stdout(predicate::str::contains("api/tok"));
 
     // get
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .args(["get", "ssh/prod"])
         .assert()
         .success()
         .stdout(predicate::eq("super-secret-password"));
 
     // status unlocked
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .arg("status")
         .assert()
         .success()
         .stdout(predicate::str::contains("unlocked:    true"));
 
     // lock
-    sm()
-        .env("SM_HOME", home)
-        .arg("lock")
-        .assert()
-        .success();
+    sm().env("SM_HOME", home).arg("lock").assert().success();
 
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .args(["get", "ssh/prod"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("locked"));
 
     // wrong password
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .env("SM_PASSWORD", "wrong-password")
         .arg("unlock")
         .assert()
         .failure();
 
     // unlock with recovery
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .env("SM_PASSWORD", &recovery)
         .arg("unlock")
         .assert()
         .success();
 
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .args(["get", "api/tok"])
         .assert()
         .success()
@@ -121,21 +108,18 @@ fn full_flow_password_and_recovery() {
 
     // lock + password unlock
     sm().env("SM_HOME", home).arg("lock").assert().success();
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .env("SM_PASSWORD", "test-pass-xyz")
         .arg("unlock")
         .assert()
         .success();
 
     // rm
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .args(["rm", "ssh/prod"])
         .assert()
         .success();
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .args(["get", "ssh/prod"])
         .assert()
         .failure()
@@ -158,14 +142,12 @@ fn full_flow_password_and_recovery() {
 fn double_init_fails() {
     let dir = tempdir().unwrap();
     let home = dir.path();
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .env("SM_PASSWORD", "pw")
         .arg("init")
         .assert()
         .success();
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .env("SM_PASSWORD", "pw")
         .arg("init")
         .assert()
@@ -179,8 +161,7 @@ fn secret_not_in_argv() {
     // clap should fail unknown args if someone tries `sm set name --kind password THESECRET`
     let dir = tempdir().unwrap();
     let home = dir.path();
-    sm()
-        .env("SM_HOME", home)
+    sm().env("SM_HOME", home)
         .env("SM_PASSWORD", "pw")
         .arg("init")
         .assert()

@@ -1,5 +1,7 @@
 //! P1: daemon RPC + principal (agent cannot get).
 
+#![cfg(unix)]
+
 use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::*;
 use std::io::{BufRead, BufReader, Write};
@@ -91,10 +93,8 @@ fn agent_cannot_get_human_can() {
         .success();
     wait_socket(&sock, Duration::from_secs(8));
 
-    let human_token =
-        std::fs::read_to_string(home.join("runtime/human.token")).unwrap();
-    let agent_token =
-        std::fs::read_to_string(home.join("runtime/agent.token")).unwrap();
+    let human_token = std::fs::read_to_string(home.join("runtime/human.token")).unwrap();
+    let agent_token = std::fs::read_to_string(home.join("runtime/agent.token")).unwrap();
     let human_token = human_token.trim();
     let agent_token = agent_token.trim();
 
@@ -149,11 +149,7 @@ fn agent_cannot_get_human_can() {
     );
 
     // lock via human CLI (daemon path)
-    sm_cmd()
-        .env("SM_HOME", home)
-        .arg("lock")
-        .assert()
-        .success();
+    sm_cmd().env("SM_HOME", home).arg("lock").assert().success();
 
     let get_locked = rpc_call(
         &sock,
@@ -206,10 +202,7 @@ fn cli_through_daemon_roundtrip() {
         .success()
         .stdout(predicate::str::contains("api/x"));
 
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
@@ -239,9 +232,7 @@ fn second_daemon_cannot_replace_live_socket() {
     )
     .unwrap();
     let mut first_hello = String::new();
-    BufReader::new(stream)
-        .read_line(&mut first_hello)
-        .unwrap();
+    BufReader::new(stream).read_line(&mut first_hello).unwrap();
     let first_hello: serde_json::Value = serde_json::from_str(first_hello.trim()).unwrap();
     assert_eq!(first_hello["result"]["server"], "sm-daemon-api/2");
     assert!(first_hello["result"]["build_id"]
@@ -268,9 +259,7 @@ fn second_daemon_cannot_replace_live_socket() {
     )
     .unwrap();
     let mut second_hello = String::new();
-    BufReader::new(stream)
-        .read_line(&mut second_hello)
-        .unwrap();
+    BufReader::new(stream).read_line(&mut second_hello).unwrap();
     let second_hello: serde_json::Value = serde_json::from_str(second_hello.trim()).unwrap();
     assert_eq!(second_hello["result"]["server"], "sm-daemon-api/2");
     assert_eq!(

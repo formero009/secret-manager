@@ -204,18 +204,14 @@ impl Policy {
                 if allowlist_contains(&self.run.human_allowed_binaries, &binary) {
                     Ok(binary)
                 } else {
-                    Err(format!(
-                        "binary '{binary}' is not in human run allowlist"
-                    ))
+                    Err(format!("binary '{binary}' is not in human run allowlist"))
                 }
             }
             PolicyPrincipal::Agent => {
                 if allowlist_contains(&self.run.agent_allowed_binaries, &binary) {
                     Ok(binary)
                 } else {
-                    Err(format!(
-                        "binary '{binary}' is not in agent run allowlist"
-                    ))
+                    Err(format!("binary '{binary}' is not in agent run allowlist"))
                 }
             }
         }
@@ -266,7 +262,10 @@ impl Policy {
             let abs_s = abs.to_string_lossy();
             let ok = self.transfer.local_path_prefixes.iter().any(|p| {
                 let pref = p.trim();
-                !pref.is_empty() && (abs_s == pref || abs_s.starts_with(&format!("{pref}/")) || abs_s.starts_with(pref))
+                !pref.is_empty()
+                    && (abs_s == pref
+                        || abs_s.starts_with(&format!("{pref}/"))
+                        || abs_s.starts_with(pref))
             });
             if !ok {
                 return Err(
@@ -292,9 +291,7 @@ impl Policy {
 
         if let Some(list) = profile_hosts {
             if !list.is_empty() && !host_matches_any(&host_l, list) {
-                return Err(format!(
-                    "host '{host}' is not in http profile allowlist"
-                ));
+                return Err(format!("host '{host}' is not in http profile allowlist"));
             }
         }
 
@@ -358,10 +355,7 @@ fn allowlist_contains(list: &[String], binary: &str) -> bool {
 }
 
 fn is_localhost_host(host_l: &str) -> bool {
-    host_l == "localhost"
-        || host_l == "127.0.0.1"
-        || host_l == "::1"
-        || host_l == "[::1]"
+    host_l == "localhost" || host_l == "127.0.0.1" || host_l == "::1" || host_l == "[::1]"
 }
 
 /// Match host against allowlist entries.
@@ -418,9 +412,7 @@ mod tests {
     #[test]
     fn agent_allowlist() {
         let p = Policy::default();
-        assert!(p
-            .check_run_binary(PolicyPrincipal::Agent, "gh")
-            .is_ok());
+        assert!(p.check_run_binary(PolicyPrincipal::Agent, "gh").is_ok());
         assert!(p
             .check_run_binary(PolicyPrincipal::Agent, "printenv")
             .is_err());

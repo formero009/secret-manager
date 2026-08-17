@@ -145,9 +145,7 @@ impl RpcError {
     pub fn from_core(err: &sm_core::Error) -> Self {
         use sm_core::Error as E;
         match err {
-            E::AlreadyInitialized => {
-                Self::new(RpcErrorCode::AlreadyInitialized, err.to_string())
-            }
+            E::AlreadyInitialized => Self::new(RpcErrorCode::AlreadyInitialized, err.to_string()),
             E::NotInitialized => Self::new(RpcErrorCode::NotInitialized, err.to_string()),
             E::Locked => Self::locked(),
             E::UnlockFailed => Self::new(RpcErrorCode::UnlockFailed, err.to_string()),

@@ -557,7 +557,7 @@ fn read_mcp_message(reader: &mut impl BufRead) -> anyhow::Result<Option<Value>> 
         let mut buf = vec![0u8; len];
         Read::read_exact(reader, &mut buf)?;
         let v: Value = serde_json::from_slice(&buf)
-            .with_context(|| format!("invalid MCP JSON body ({} bytes)", len))?;
+            .with_context(|| format!("invalid MCP JSON body ({len} bytes)"))?;
         return Ok(Some(v));
     }
 

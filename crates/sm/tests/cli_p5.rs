@@ -1,5 +1,7 @@
 //! P5: use.http — template expand, host allowlist, redaction, agent may http / no get.
 
+#![cfg(unix)]
+
 use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::*;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -81,9 +83,7 @@ fn spawn_echo_server(expected_token: &str) -> (String, Arc<Mutex<Vec<String>>>) 
             seen_c.lock().unwrap().push(req.clone());
             let has = req.contains(&token);
             let body = if has {
-                format!(
-                    "{{\"login\":\"octocat\",\"token_echo\":\"{token}\",\"ok\":true}}"
-                )
+                format!("{{\"login\":\"octocat\",\"token_echo\":\"{token}\",\"ok\":true}}")
             } else {
                 "{\"ok\":false,\"error\":\"missing token\"}".into()
             };
@@ -154,11 +154,11 @@ fn use_http_expands_template_and_redacts_response() {
     assert_eq!(result["status"], 200);
     assert_eq!(result["redacted"], true);
     let body = result["body"].as_str().unwrap();
-    assert!(body.contains("***REDACTED***"), "body should redact: {body}");
     assert!(
-        !body.contains(secret),
-        "secret leaked in body: {body}"
+        body.contains("***REDACTED***"),
+        "body should redact: {body}"
     );
+    assert!(!body.contains(secret), "secret leaked in body: {body}");
     // Server must have received expanded token
     let requests = seen.lock().unwrap();
     assert!(!requests.is_empty());
@@ -205,7 +205,10 @@ fn agent_http_localhost_ok_remote_denied_and_no_get() {
             "timeout_ms": 5000
         }),
     );
-    assert!(resp.get("error").is_none(), "agent localhost http failed: {resp}");
+    assert!(
+        resp.get("error").is_none(),
+        "agent localhost http failed: {resp}"
+    );
     let result = resp.get("result").unwrap();
     assert_eq!(result["status"], 200);
     assert!(!result["body"].as_str().unwrap().contains(secret));
@@ -303,7 +306,10 @@ fn human_remote_allowed_by_default_policy() {
     // Should not be policy_denied; may be exec_failed due to DNS/connect.
     if let Some(err) = resp.get("error") {
         let code = err["data"]["sm_code"].as_str().unwrap_or("");
-        assert_ne!(code, "policy_denied", "human should not be host-denied: {resp}");
+        assert_ne!(
+            code, "policy_denied",
+            "human should not be host-denied: {resp}"
+        );
     }
 
     let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();

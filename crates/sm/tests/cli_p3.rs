@@ -1,5 +1,7 @@
 //! P3: profile CRUD, use.ssh planning/permissions, jumps schema, temp key cleanup.
 
+#![cfg(unix)]
+
 use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::*;
 use std::io::{BufRead, BufReader, Write};
@@ -78,7 +80,9 @@ fn setup_unlocked(home: &Path) {
         .env("SM_HOME", home)
         .env("SM_NO_DAEMON", "1")
         .args(["set", "ssh/key", "--kind", "private_key"])
-        .write_stdin("-----BEGIN OPENSSH PRIVATE KEY-----\nFAKE_P3_KEY\n-----END OPENSSH PRIVATE KEY-----\n")
+        .write_stdin(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nFAKE_P3_KEY\n-----END OPENSSH PRIVATE KEY-----\n",
+        )
         .assert()
         .success();
     sm_cmd()
@@ -159,12 +163,11 @@ fn profile_cli_crud_and_disk_no_plaintext() {
         .args(["profile", "list"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("(no profiles)").or(predicate::str::contains("prod").not()));
+        .stdout(
+            predicate::str::contains("(no profiles)").or(predicate::str::contains("prod").not()),
+        );
 
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
@@ -239,10 +242,7 @@ fn agent_can_list_profile_but_not_set_or_get_secret() {
     );
     assert_eq!(get_secret["error"]["data"]["sm_code"], "permission_denied");
 
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
@@ -275,12 +275,7 @@ fn use_ssh_accepts_jumps_schema_and_rejects_empty_command() {
 
     sm_cmd()
         .env("SM_HOME", home)
-        .args([
-            "profile",
-            "set",
-            "--file",
-            profile_json.to_str().unwrap(),
-        ])
+        .args(["profile", "set", "--file", profile_json.to_str().unwrap()])
         .assert()
         .success();
 
@@ -322,10 +317,7 @@ fn use_ssh_accepts_jumps_schema_and_rejects_empty_command() {
     );
     assert_eq!(empty["error"]["data"]["sm_code"], "invalid_params");
 
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
@@ -372,17 +364,17 @@ fn use_ssh_adhoc_invokes_ssh_without_password_in_audit() {
         assert!(
             leftovers.is_empty(),
             "temp auth files not cleaned: {:?}",
-            leftovers
-                .iter()
-                .map(|e| e.path())
-                .collect::<Vec<_>>()
+            leftovers.iter().map(|e| e.path()).collect::<Vec<_>>()
         );
     }
 
     let audit = std::fs::read_to_string(home.join("vault/audit.log")).unwrap_or_default();
     if !audit.is_empty() {
         assert!(!audit.contains(secret), "audit plaintext: {audit}");
-        assert!(audit.contains("use.ssh") || audit.contains("ssh/prod"), "{audit}");
+        assert!(
+            audit.contains("use.ssh") || audit.contains("ssh/prod"),
+            "{audit}"
+        );
     }
 
     // agent can call use.ssh too (may fail connect) without get
@@ -404,10 +396,7 @@ fn use_ssh_adhoc_invokes_ssh_without_password_in_audit() {
     );
     assert!(!agent_resp.to_string().contains(secret));
 
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
@@ -438,10 +427,7 @@ fn use_ssh_private_key_path_no_pem_in_response() {
     assert!(!s.contains("FAKE_P3_KEY"), "{s}");
     assert!(!s.contains("BEGIN OPENSSH"), "{s}");
 
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
@@ -494,8 +480,5 @@ fn cli_ssh_accepts_serialized_null_script() {
         .stdout(predicate::str::contains("exit_code"))
         .stderr(predicate::str::contains("ssh requires a remote command").not());
 
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }

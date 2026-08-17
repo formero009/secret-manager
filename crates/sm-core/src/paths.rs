@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use crate::platform::{platform_paths, private_fs};
+
 /// Resolved `$SM_HOME` or default `~/.sm` layout.
 #[derive(Debug, Clone)]
 pub struct SmPaths {
@@ -16,16 +18,12 @@ impl SmPaths {
                 });
             }
         }
-        let home = dirs_home()?;
-        Ok(Self {
-            root: home.join(".sm"),
-        })
+        let home = platform_paths().default_sm_home()?;
+        Ok(Self { root: home })
     }
 
     pub fn from_root(root: impl Into<PathBuf>) -> Self {
-        Self {
-            root: root.into(),
-        }
+        Self { root: root.into() }
     }
 
     pub fn root(&self) -> &Path {
@@ -77,7 +75,11 @@ impl SmPaths {
     }
 
     pub fn socket_path(&self) -> PathBuf {
-        self.runtime_dir().join("smd.sock")
+        platform_paths().rpc_endpoint_path(&self.runtime_dir())
+    }
+
+    pub fn known_hosts_path(&self) -> PathBuf {
+        platform_paths().default_known_hosts()
     }
 
     pub fn pid_file(&self) -> PathBuf {
@@ -99,25 +101,13 @@ impl SmPaths {
     }
 
     pub fn is_initialized(&self) -> bool {
-        self.manifest().is_file() && self.master_wrap().is_file()
+        private_fs()
+            .validate_private_regular_file(&self.manifest())
+            .is_ok()
+            && private_fs()
+                .validate_private_regular_file(&self.master_wrap())
+                .is_ok()
     }
-}
-
-fn dirs_home() -> crate::Result<PathBuf> {
-    if let Ok(h) = std::env::var("HOME") {
-        if !h.is_empty() {
-            return Ok(PathBuf::from(h));
-        }
-    }
-    // Fallback for non-Unix (future)
-    if let Ok(h) = std::env::var("USERPROFILE") {
-        if !h.is_empty() {
-            return Ok(PathBuf::from(h));
-        }
-    }
-    Err(crate::Error::Internal(
-        "cannot determine home directory".into(),
-    ))
 }
 
 #[cfg(test)]
@@ -142,7 +132,10 @@ mod tests {
     #[test]
     fn layout_paths() {
         let p = SmPaths::from_root("/tmp/sm-test");
-        assert_eq!(p.manifest(), PathBuf::from("/tmp/sm-test/vault/manifest.json"));
+        assert_eq!(
+            p.manifest(),
+            PathBuf::from("/tmp/sm-test/vault/manifest.json")
+        );
         assert_eq!(
             p.entry_path("abc"),
             PathBuf::from("/tmp/sm-test/vault/entries/abc.bin")

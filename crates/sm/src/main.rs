@@ -3,6 +3,7 @@
 mod auth_tokens;
 mod daemon;
 mod mcp;
+mod platform;
 mod rpc_client;
 
 use std::io::{self, IsTerminal, Read, Write};
@@ -10,15 +11,15 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use sm_core::{
-    audit_tail, export_vault, import_vault, Error, JumpHop, Profile, ProfileAuth, SecretKind, SmPaths,
-    Vault,
+    audit_tail, export_vault, import_vault, Error, JumpHop, Profile, ProfileAuth, SecretKind,
+    SmPaths, Vault,
 };
 use sm_rpc::{
-    NameParams, OkResult, Principal, ProfileCloneParams, ProfileGetResult, ProfileListResult, ProfileSetParams,
-    ProfileSetResult, SecretDescribeResult, SecretEnvBinding, SecretGetResult, SecretListResult,
-    SecretSetParams, SecretSetResult, SessionStatusResult, TransferDirection, UnlockParams,
-    UseHttpParams, UseHttpResult, UseRunParams, UseRunResult, UseSshAuth, UseSshParams,
-    UseSshResult, UseTransferParams, UseTransferResult,
+    NameParams, OkResult, Principal, ProfileCloneParams, ProfileGetResult, ProfileListResult,
+    ProfileSetParams, ProfileSetResult, SecretDescribeResult, SecretEnvBinding, SecretGetResult,
+    SecretListResult, SecretSetParams, SecretSetResult, SessionStatusResult, TransferDirection,
+    UnlockParams, UseHttpParams, UseHttpResult, UseRunParams, UseRunResult, UseSshAuth,
+    UseSshParams, UseSshResult, UseTransferParams, UseTransferResult,
 };
 
 #[derive(Parser, Debug)]
@@ -59,18 +60,14 @@ enum Commands {
         kind: KindArg,
     },
     /// Get secret plaintext (human only)
-    Get {
-        name: String,
-    },
+    Get { name: String },
     /// List secret metadata (no values)
     List {
         #[arg(long)]
         json: bool,
     },
     /// Remove a secret
-    Rm {
-        name: String,
-    },
+    Rm { name: String },
     /// Run a command with secrets injected as environment variables
     Run {
         /// Secret bindings: NAME or NAME=ENV_VAR (ENV defaults from last path segment uppercased)
@@ -304,9 +301,7 @@ enum ProfileCmd {
         json: bool,
     },
     /// Delete a profile
-    Rm {
-        name: String,
-    },
+    Rm { name: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -411,8 +406,7 @@ fn parse_jump(raw: &str) -> Result<JumpHop, anyhow::Error> {
         "private_key" => ProfileAuth::PrivateKey { secret },
         other => {
             return Err(anyhow::anyhow!(
-                "--jump invalid auth-type '{}', expected password or private_key",
-                other
+                "--jump invalid auth-type '{other}', expected password or private_key"
             ));
         }
     };
@@ -489,7 +483,9 @@ fn run_migrate(paths: SmPaths, cmd: MigrateCmd) -> anyhow::Result<()> {
             import_vault(&paths, &path)?;
             auth_tokens::ensure_tokens(&paths)?;
             println!("imported into {}", paths.root().display());
-            println!("Vault is locked. Run `sm unlock` with the original password or recovery key.");
+            println!(
+                "Vault is locked. Run `sm unlock` with the original password or recovery key."
+            );
         }
     }
     Ok(())
@@ -584,7 +580,6 @@ fn run_daemon_cmd(paths: SmPaths, cmd: DaemonCmd) -> anyhow::Result<()> {
     }
 }
 
-
 fn run_mcp(paths: SmPaths) -> anyhow::Result<()> {
     // MCP speaks on stdout; keep logs on stderr only.
     tracing_subscriber::fmt()
@@ -633,10 +628,7 @@ fn parse_with_bindings(specs: &[String]) -> anyhow::Result<Vec<SecretEnvBinding>
 }
 
 fn default_env_name(secret_name: &str) -> String {
-    let last = secret_name
-        .rsplit('/')
-        .next()
-        .unwrap_or(secret_name);
+    let last = secret_name.rsplit('/').next().unwrap_or(secret_name);
     last.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
@@ -670,15 +662,12 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 println!("Unlocked.");
             }
             Commands::Lock => {
-                let _: OkResult = client
-                    .call("session.lock", serde_json::json!({}))
-                    .await?;
+                let _: OkResult = client.call("session.lock", serde_json::json!({})).await?;
                 println!("Locked.");
             }
             Commands::Status { json } => {
-                let st: SessionStatusResult = client
-                    .call("session.status", serde_json::json!({}))
-                    .await?;
+                let st: SessionStatusResult =
+                    client.call("session.status", serde_json::json!({})).await?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&st)?);
                 } else {
@@ -705,10 +694,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
             }
             Commands::Get { name } => {
                 let res: SecretGetResult = client
-                    .call(
-                        "secret.get",
-                        serde_json::to_value(NameParams { name })?,
-                    )
+                    .call("secret.get", serde_json::to_value(NameParams { name })?)
                     .await?;
                 print!("{}", res.value);
                 if io::stdout().is_terminal() {
@@ -716,9 +702,8 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 }
             }
             Commands::List { json } => {
-                let res: SecretListResult = client
-                    .call("secret.list", serde_json::json!({}))
-                    .await?;
+                let res: SecretListResult =
+                    client.call("secret.list", serde_json::json!({})).await?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res.entries)?);
                 } else if res.entries.is_empty() {
@@ -801,10 +786,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
             Commands::Profile { cmd } => match cmd {
                 ProfileCmd::List { action, json } => {
                     let res: ProfileListResult = client
-                        .call(
-                            "profile.list",
-                            serde_json::json!({ "action": action }),
-                        )
+                        .call("profile.list", serde_json::json!({ "action": action }))
                         .await?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&res.profiles)?);
@@ -829,7 +811,13 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                             } else {
                                 println!(
                                     "{:<20} {:<8} {:<18} {:<6} {:<12} {:<12} {}",
-                                    p.name, p.action, p.host, p.port, p.user, p.auth_type, p.secret_ref
+                                    p.name,
+                                    p.action,
+                                    p.host,
+                                    p.port,
+                                    p.user,
+                                    p.auth_type,
+                                    p.secret_ref
                                 );
                             }
                         }
@@ -837,10 +825,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 }
                 ProfileCmd::Show { name, json } => {
                     let res: ProfileGetResult = client
-                        .call(
-                            "profile.get",
-                            serde_json::to_value(NameParams { name })?,
-                        )
+                        .call("profile.get", serde_json::to_value(NameParams { name })?)
                         .await?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&res.profile)?);
@@ -924,7 +909,9 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                             .map(|s| parse_jump(s))
                             .collect::<Result<Vec<_>, _>>()
                             .map_err(|e| {
-                                anyhow::anyhow!(Error::InvalidInput(format!("--jump parse error: {e}")))
+                                anyhow::anyhow!(Error::InvalidInput(format!(
+                                    "--jump parse error: {e}"
+                                )))
                             })?;
                         if action_s == "config" {
                             let data_raw = data.ok_or_else(|| {
@@ -991,7 +978,10 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&res)?);
                     } else {
-                        println!("profile {} stored id={} action={}", res.name, res.id, res.action);
+                        println!(
+                            "profile {} stored id={} action={}",
+                            res.name, res.id, res.action
+                        );
                     }
                 }
                 ProfileCmd::Rm { name } => {
@@ -1026,7 +1016,10 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&res)?);
                     } else {
-                        println!("profile {} cloned id={} action={}", res.name, res.id, res.action);
+                        println!(
+                            "profile {} cloned id={} action={}",
+                            res.name, res.id, res.action
+                        );
                     }
                 }
             },
@@ -1082,7 +1075,9 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         ))
                     })?;
                     let user = user.ok_or_else(|| {
-                        anyhow::anyhow!(Error::InvalidInput("--user required for ad-hoc ssh".into()))
+                        anyhow::anyhow!(Error::InvalidInput(
+                            "--user required for ad-hoc ssh".into()
+                        ))
                     })?;
                     let auth_type = auth_type.ok_or_else(|| {
                         anyhow::anyhow!(Error::InvalidInput(
@@ -1240,7 +1235,11 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         let mut keys: Vec<_> = res.headers.keys().collect();
                         keys.sort();
                         for k in keys {
-                            println!("{}: {}", k, res.headers.get(k).map(|s| s.as_str()).unwrap_or(""));
+                            println!(
+                                "{}: {}",
+                                k,
+                                res.headers.get(k).map(|s| s.as_str()).unwrap_or("")
+                            );
                         }
                         println!();
                     }
@@ -1274,7 +1273,6 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
         Ok(())
     })
 }
-
 
 fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
     let vault = Vault::new(paths);
@@ -1329,9 +1327,7 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
             println!("removed {name}");
         }
         Commands::Run { .. } => {
-            anyhow::bail!(
-                "sm run requires the daemon; unset SM_NO_DAEMON or use default RPC path"
-            );
+            anyhow::bail!("sm run requires the daemon; unset SM_NO_DAEMON or use default RPC path");
         }
         Commands::Profile { .. }
         | Commands::Ssh { .. }
@@ -1358,7 +1354,9 @@ fn resolve_password(
 ) -> anyhow::Result<String> {
     if let Some(p) = provided {
         if p.is_empty() {
-            anyhow::bail!(sm_core::Error::InvalidInput("password must not be empty".into()));
+            anyhow::bail!(sm_core::Error::InvalidInput(
+                "password must not be empty".into()
+            ));
         }
         return Ok(p);
     }
@@ -1375,12 +1373,16 @@ fn resolve_password(
     }
     let p1 = rpassword::prompt_password(prompt)?;
     if p1.is_empty() {
-        anyhow::bail!(sm_core::Error::InvalidInput("password must not be empty".into()));
+        anyhow::bail!(sm_core::Error::InvalidInput(
+            "password must not be empty".into()
+        ));
     }
     if confirm {
         let p2 = rpassword::prompt_password("Confirm password: ")?;
         if p1 != p2 {
-            anyhow::bail!(sm_core::Error::InvalidInput("passwords do not match".into()));
+            anyhow::bail!(sm_core::Error::InvalidInput(
+                "passwords do not match".into()
+            ));
         }
     }
     Ok(p1)
@@ -1392,7 +1394,9 @@ fn read_secret_value() -> anyhow::Result<String> {
         let _ = io::stderr().flush();
         let v = rpassword::prompt_password("")?;
         if v.is_empty() {
-            anyhow::bail!(sm_core::Error::InvalidInput("secret value must not be empty".into()));
+            anyhow::bail!(sm_core::Error::InvalidInput(
+                "secret value must not be empty".into()
+            ));
         }
         return Ok(v);
     }

@@ -11,6 +11,7 @@ use tar::{Builder, EntryType, Header};
 
 use crate::error::{Error, Result};
 use crate::paths::SmPaths;
+use crate::platform::private_fs;
 use crate::vault::{Manifest, FORMAT_VERSION};
 
 /// Marker written into the archive root for package identification.
@@ -128,8 +129,8 @@ pub fn import_vault(paths: &SmPaths, src: &Path) -> Result<()> {
             .entries()
             .map_err(|e| Error::InvalidInput(format!("invalid migrate archive: {e}")))?
         {
-            let mut entry = entry
-                .map_err(|e| Error::InvalidInput(format!("invalid migrate entry: {e}")))?;
+            let mut entry =
+                entry.map_err(|e| Error::InvalidInput(format!("invalid migrate entry: {e}")))?;
             let path = entry
                 .path()
                 .map_err(|e| Error::InvalidInput(format!("bad entry path: {e}")))?
@@ -168,15 +169,7 @@ pub fn import_vault(paths: &SmPaths, src: &Path) -> Result<()> {
                     }
                     let mut out = fs::File::create(&dest)?;
                     std::io::copy(&mut entry, &mut out)?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let mode = header.mode().unwrap_or(0o600) & 0o777;
-                        let mode = if mode == 0 { 0o600 } else { mode };
-                        let mut perms = out.metadata()?.permissions();
-                        perms.set_mode(mode);
-                        fs::set_permissions(&dest, perms)?;
-                    }
+                    private_fs().ensure_private_file(&dest)?;
                     if rel.as_os_str() == MIGRATE_MARKER {
                         found_marker = true;
                         let data = fs::read(&dest)?;
@@ -235,14 +228,7 @@ pub fn import_vault(paths: &SmPaths, src: &Path) -> Result<()> {
         }
 
         // Move staged content into SM_HOME.
-        fs::create_dir_all(paths.root())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(paths.root())?.permissions();
-            perms.set_mode(0o700);
-            fs::set_permissions(paths.root(), perms)?;
-        }
+        private_fs().ensure_private_dir(paths.root())?;
 
         // config.toml
         let cfg = stage.join("config.toml");
@@ -332,25 +318,17 @@ fn normalize_archive_path(path: &Path) -> Result<PathBuf> {
             Component::Normal(s) => out.push(s),
             Component::CurDir => {}
             Component::ParentDir => {
-                return Err(Error::InvalidInput(
-                    "archive path contains '..'".into(),
-                ));
+                return Err(Error::InvalidInput("archive path contains '..'".into()));
             }
             Component::RootDir | Component::Prefix(_) => {
-                return Err(Error::InvalidInput(
-                    "archive path must be relative".into(),
-                ));
+                return Err(Error::InvalidInput("archive path must be relative".into()));
             }
         }
     }
     Ok(out)
 }
 
-fn append_bytes<W: Write>(
-    archive: &mut Builder<W>,
-    name: &str,
-    data: &[u8],
-) -> Result<()> {
+fn append_bytes<W: Write>(archive: &mut Builder<W>, name: &str, data: &[u8]) -> Result<()> {
     let mut header = Header::new_gnu();
     header.set_size(data.len() as u64);
     header.set_mode(0o600);
@@ -365,17 +343,7 @@ fn append_file<W: Write>(archive: &mut Builder<W>, src: &Path, rel: &str) -> Res
     let mut f = fs::File::open(src)?;
     let mut data = Vec::new();
     f.read_to_end(&mut data)?;
-    let mode = {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::metadata(src)?.permissions().mode() & 0o777
-        }
-        #[cfg(not(unix))]
-        {
-            0o600
-        }
-    };
+    let mode = 0o600;
     let mut header = Header::new_gnu();
     header.set_size(data.len() as u64);
     header.set_mode(mode);
@@ -428,31 +396,11 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn set_dir_private(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if path.is_dir() {
-            let mut perms = fs::metadata(path)?.permissions();
-            perms.set_mode(0o700);
-            fs::set_permissions(path, perms)?;
-        }
-    }
-    let _ = path;
-    Ok(())
+    private_fs().ensure_private_dir(path)
 }
 
 fn set_file_private(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if path.is_file() {
-            let mut perms = fs::metadata(path)?.permissions();
-            perms.set_mode(0o600);
-            fs::set_permissions(path, perms)?;
-        }
-    }
-    let _ = path;
-    Ok(())
+    private_fs().ensure_private_file(path)
 }
 
 #[cfg(test)]

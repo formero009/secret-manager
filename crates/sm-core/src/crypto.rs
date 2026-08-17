@@ -1,9 +1,6 @@
 //! Key derivation and AEAD for vault master key + entry blobs.
 
-use argon2::{
-    password_hash::SaltString,
-    Algorithm, Argon2, Params, Version,
-};
+use argon2::{password_hash::SaltString, Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     Key, XChaCha20Poly1305, XNonce,
@@ -169,7 +166,9 @@ impl MasterWrap {
             return Ok(mk);
         }
         match RecoveryKey::from_base32(secret) {
-            Ok(rk) => self.unlock_with_recovery(&rk).map_err(|_| Error::UnlockFailed),
+            Ok(rk) => self
+                .unlock_with_recovery(&rk)
+                .map_err(|_| Error::UnlockFailed),
             Err(_) => Err(Error::UnlockFailed),
         }
     }
@@ -200,7 +199,10 @@ impl MasterWrap {
     }
 }
 
-fn derive_wrapping_key(password: &[u8], kdf: &KdfParams) -> Result<Zeroizing<[u8; MASTER_KEY_LEN]>> {
+fn derive_wrapping_key(
+    password: &[u8],
+    kdf: &KdfParams,
+) -> Result<Zeroizing<[u8; MASTER_KEY_LEN]>> {
     let argon2 = kdf.argon2()?;
     let salt = kdf.salt()?;
     // Use hash_password to get PHC string, then extract hash — cleaner: use hash_password_into
@@ -251,13 +253,7 @@ fn unwrap_slot(slot: &WrapSlot, password: &[u8]) -> Result<MasterKey> {
     let nonce = XNonce::from_slice(nonce_bytes);
     let aad = slot.id.as_bytes();
     let pt = cipher
-        .decrypt(
-            nonce,
-            Payload {
-                msg: ct,
-                aad,
-            },
-        )
+        .decrypt(nonce, Payload { msg: ct, aad })
         .map_err(|_| Error::UnlockFailed)?;
     if pt.len() != MASTER_KEY_LEN {
         return Err(Error::Crypto("bad master key length".into()));
@@ -295,7 +291,9 @@ pub fn decrypt_entry(master: &MasterKey, entry_id: &str, blob: &[u8]) -> Result<
     }
     let version = blob[0];
     if version != 1 {
-        return Err(Error::Crypto(format!("unsupported entry version {version}")));
+        return Err(Error::Crypto(format!(
+            "unsupported entry version {version}"
+        )));
     }
     if blob.len() < 1 + NONCE_LEN + 16 {
         return Err(Error::Crypto("entry blob too short".into()));
@@ -392,9 +390,7 @@ mod tests {
             master.as_bytes()
         );
         assert_eq!(
-            wrap.unlock_auto(&recovery.to_base32())
-                .unwrap()
-                .as_bytes(),
+            wrap.unlock_auto(&recovery.to_base32()).unwrap().as_bytes(),
             master.as_bytes()
         );
         assert!(matches!(wrap.unlock_auto("nope"), Err(Error::UnlockFailed)));

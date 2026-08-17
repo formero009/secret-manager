@@ -58,7 +58,9 @@ pub fn allowed(principal: Principal, method: Method) -> bool {
         Method::SecretGet | Method::SecretSet | Method::SecretDelete => {
             principal == Principal::Human
         }
-        Method::ProfileSet | Method::ProfileClone | Method::ProfileDelete => principal == Principal::Human,
+        Method::ProfileSet | Method::ProfileClone | Method::ProfileDelete => {
+            principal == Principal::Human
+        }
     }
 }
 

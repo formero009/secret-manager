@@ -1,5 +1,7 @@
 //! P4: SSH jumps — profile set/get with jumps, use.ssh plan/exec path, no secret leak, temp cleanup, agent deny get.
 
+#![cfg(unix)]
+
 use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::*;
 use std::io::{BufRead, BufReader, Write};
@@ -169,10 +171,7 @@ fn profile_with_jumps_set_get_roundtrip() {
     }
     assert!(found);
 
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
@@ -338,10 +337,7 @@ fn use_ssh_with_jumps_executes_without_secret_in_response_or_argv_temps() {
         assert!(
             leftovers.is_empty(),
             "temp auth files not cleaned: {:?}",
-            leftovers
-                .iter()
-                .map(|e| e.path())
-                .collect::<Vec<_>>()
+            leftovers.iter().map(|e| e.path()).collect::<Vec<_>>()
         );
     }
 
@@ -349,12 +345,12 @@ fn use_ssh_with_jumps_executes_without_secret_in_response_or_argv_temps() {
     for s in secrets {
         assert!(!audit.contains(s), "audit plaintext: {audit}");
     }
-    assert!(audit.contains("use.ssh") || audit.contains("ssh/jump"), "{audit}");
+    assert!(
+        audit.contains("use.ssh") || audit.contains("ssh/jump"),
+        "{audit}"
+    );
 
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
@@ -441,10 +437,7 @@ fn use_ssh_adhoc_jumps_mixed_auth_and_agent_cannot_get() {
     );
     assert_eq!(get_target["error"]["data"]["sm_code"], "permission_denied");
 
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
@@ -491,7 +484,10 @@ fn two_jumps_profile_and_empty_command_still_invalid() {
         .assert()
         .success();
     let out = String::from_utf8_lossy(&show.get_output().stdout);
-    assert!(out.contains("jumps:      2") || out.contains("jump[0]") || out.contains("j1.example"), "{out}");
+    assert!(
+        out.contains("jumps:      2") || out.contains("jump[0]") || out.contains("j1.example"),
+        "{out}"
+    );
 
     let sock = home.join("runtime/smd.sock");
     let human_token = std::fs::read_to_string(home.join("runtime/human.token")).unwrap();
@@ -524,8 +520,5 @@ fn two_jumps_profile_and_empty_command_still_invalid() {
     assert!(!resp.to_string().contains("jump not implemented"), "{resp}");
     assert!(!resp.to_string().contains("p4-jump-password-SECRET"));
 
-    let _ = sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .ok();
+    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
