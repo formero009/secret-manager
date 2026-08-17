@@ -1,10 +1,10 @@
 # sm 实施计划（P0 → Pn）
 
 **依据**：[SPEC.md](./SPEC.md)（冲突以 SPEC 为准）  
-**目标平台（交付顺序）**：macOS 基线 → Linux 对齐 → Windows 对齐
-**完成定义**：macOS 上 SPEC §8 验收项全部通过；项目达到「人 + agent 可日常使用」的完整 MVP。
+**目标平台（交付顺序）**：macOS 基线 → 平台 seam / Linux → Windows + 安全迁移 v2 → 三平台互操作
+**完成定义**：P11 完成 macOS Agent 主路径；P14 完成 macOS/Linux/Windows 的 SPEC §8 全量验收与安全迁移 v2。
 
-平台扩展和安全迁移在实现前先遵循 [FEATURE-PLATFORM-MIGRATION.md](./FEATURE-PLATFORM-MIGRATION.md) 与 [MILESTONES-PLATFORM.md](./MILESTONES-PLATFORM.md)。两份文档完成评审前，不直接进入 P9/P10 代码实现。
+平台扩展和安全迁移已经完成方案评审。P9/P10/P12–P14 必须遵循 [FEATURE-PLATFORM-MIGRATION.md](./FEATURE-PLATFORM-MIGRATION.md)、[IMPLEMENTATION-PLATFORM-MIGRATION.md](./IMPLEMENTATION-PLATFORM-MIGRATION.md) 与 [MILESTONES-PLATFORM.md](./MILESTONES-PLATFORM.md)。
 
 ---
 
@@ -23,8 +23,11 @@ P6  migrate export/import 打磨 + 策略完善
 P7  Agent 客户端（RPC 示例 + MCP 适配）
 P8  硬化、文档、发布（macOS command 路径可用）
 P11 Agent 必备：use.transfer put/get + CLI + MCP + SPEC §8.7（优先）
-P9  Linux 验证（可选同期）
-P10 Windows 移植（后置）
+P9  平台 seam + Linux 对齐
+P10 Windows adapter 与完整能力
+P12 安全迁移 package v2
+P13 三平台互操作验收
+P14 三平台 0.2.0 发布
 ```
 
 > **P11** 编号接在历史 P8 之后，避免改写已完成阶段含义；能力以 SPEC §5.5a / §8.7 为准。
@@ -38,7 +41,10 @@ P0 ──► P1 ──► P2 ──► P3 ──► P4
               ▼
              P6（可与 P4/P5 部分并行，但依赖条目/profile 稳定）
               ▼
-             P7 ──► P8 ──► P11（transfer）──►（P9）──► P10
+             P7 ──► P8 ──► P11（transfer）──► P9
+                                                ├──► P10 ──┐
+                                                └──► P12 ──┼──► P13 ──► P14
+                                                           ┘
 ```
 
 ### 0.3 建议仓库结构（P0 起定型，后续只加模块）
@@ -428,39 +434,99 @@ Daemon、RPC、agent、run/ssh/http、migrate 包（可先手动拷目录验证�
 
 ---
 
-## P9 — Linux 对齐（建议，不挡 macOS 主线）
+## P9 / PM1 — 平台 seam 与 Linux 对齐
 
-**目标**：同语义在 Linux 可用。
+**目标**：集中平台差异，Linux 达到与 macOS 相同的非迁移业务能力。
 
 ### 交付物
 
-- UDS 路径与权限验证  
-- OpenSSH 行为回归  
-- CI 矩阵增加 Linux  
+- `PrivateFs`、`LocalRpcTransport`、`ProcessControl`、`PlatformPaths` interface
+- macOS/Linux Unix adapter
+- Linux CI、临时 `SM_HOME` 全量集成测试
+- SSH/jumps/transfer、run、HTTP、RPC/MCP 和 principal 回归
 
 ### 完成标准
 
-- [ ] P0–P6 核心命令在 Linux 冒烟通过  
-- [ ] agent 权限矩阵一致  
+- [ ] macOS/Linux build/test/clippy/fmt 通过
+- [ ] Linux 通过 SPEC §8.1、§8.3–§8.7
+- [ ] 核心调用方不再直接依赖 Unix socket、mode 或 signal
+- [ ] macOS 现有 vault 与行为无回归
+
+完整任务与测试见平台实施方案 PM1。
 
 ---
 
-## P10 — Windows 后置
+## P10 / PM2 — Windows adapter 与完整能力
 
-**目标**：不破坏协议的前提下可运行。
+**目标**：Windows 使用 Named Pipe、protected DACL 和 OpenSSH for Windows 达到同一业务语义。
 
 ### 交付物
 
-- `SM_HOME` 默认目录（用户 profile 下）  
-- Named Pipe 传输，JSON-RPC 方法不变  
-- OpenSSH for Windows 适配  
-- 路径/权限差异测试  
+- Windows `PrivateFs`、`LocalRpcTransport`、`ProcessControl` adapter
+- 随机 Named Pipe endpoint、server PID/SID/image 校验
+- Windows daemon start/status/stop
+- SSH 直连+jumps、transfer、run、HTTP、profile/config、MCP
+- Windows CI 与 ACL/pipe 安全负向测试
 
 ### 完成标准
 
-- [ ] init/set/get/run 可用  
-- [ ] ssh/http 至少直连可用；跳板视 OpenSSH 能力跟进  
-- [ ] 迁移包与 macOS 互通  
+- [ ] Windows build/test/clippy/fmt 或等价检查通过
+- [ ] Windows 通过 SPEC §8.1、§8.3–§8.7
+- [ ] 远程/其他用户/抢占 pipe 被拒绝，token 在 server 身份校验前不发送
+- [ ] Windows 临时私钥、session、token 和 key file 使用安全 DACL
+
+完整任务与测试见平台实施方案 PM2。
+
+---
+
+## P12 / PM3 — 安全迁移 package v2
+
+**目标**：迁移包使用独立随机迁移密钥，具备认证加密、严格解析、原子 import 和 v1 恢复路径。
+
+### 交付物
+
+- `MigrationPackage` 深模块
+- `smk1_` key、private key file、HKDF-SHA-256、XChaCha20-Poly1305 stream
+- package/vault 双版本、payload allowlist 与解析上限
+- 跨进程一致性快照锁，覆盖 vault/profile/policy/config/passwd 写路径
+- 同父目录 staging + 整目录原子安装
+- `convert-v1`
+
+### 完成标准
+
+- [ ] 同平台 v2 round-trip 通过
+- [ ] 错误 key、篡改、截断、重排、超限和危险归档均拒绝
+- [ ] import 失败无半成品，成功后 locked
+- [ ] 并发 mutation 不产生混合状态迁移包
+- [ ] v1 可显式转换且不修改原包
+
+完整任务与测试见平台实施方案 PM3。
+
+---
+
+## P13 / PM4 — 三平台互操作
+
+**目标**：完成三平台各自 round-trip 和六个跨平台迁移方向。
+
+### 完成标准
+
+- [ ] 九格迁移矩阵全部通过
+- [ ] Linux/Windows 完整通过 SPEC §8.1–§8.7
+- [ ] runtime/token/endpoint/known_hosts 不随包迁移
+- [ ] 导入后 profile、jumps、config、policy 和 action mock 可继续使用
+
+---
+
+## P14 / PM5 — 三平台 0.2.0 发布
+
+**目标**：发布三平台构建、升级文档和安全迁移 v2。
+
+### 完成标准
+
+- [ ] P9/P10/P12/P13 全部完成
+- [ ] 三平台 release 构建与安装验证通过
+- [ ] README、0.1→0.2 迁移手册和已知限制准确
+- [ ] 本阶段前不得宣称三平台完整支持
 
 ---
 
@@ -474,6 +540,9 @@ Daemon、RPC、agent、run/ssh/http、migrate 包（可先手动拷目录验证�
 | P4 后 | 任何 SSH 改动跑跳板回归清单 |
 | P8 前 | §8.1–8.6 验收，不得「已知明文泄漏」带病发布 |
 | P11 前 | §8.7 + transfer 无正文回传 |
+| P12 前 | 先完成 P9 的 PrivateFs/platform seam，不在 migrate 内复制权限逻辑 |
+| P13 前 | P10/P12 各自 DoD 全过，不用跨平台矩阵代替单平台安全测试 |
+| P14 前 | SPEC §8 全过，九格迁移矩阵完成 |
 
 ---
 
@@ -491,8 +560,11 @@ Daemon、RPC、agent、run/ssh/http、migrate 包（可先手动拷目录验证�
 | P7 | 3–5 天 | ~6.5 周 |
 | P8 | 2–4 天 | ~7 周 |
 | P11 | 3–5 天 | Agent 闭环优先 |
-| P9 | 1–2 天 | 可选 |
-| P10 | 1–2 周 | 后置 |
+| P9 | 4–7 天 | 平台 seam + Linux |
+| P10 | 1–2 周 | Windows adapter |
+| P12 | 1–2 周 | 安全迁移 v2 |
+| P13 | 3–5 天 | 三平台互操作 |
+| P14 | 2–4 天 | 发布与升级文档 |
 
 （含测试与真实 SSH 联调缓冲；跳板环境就绪可显著缩短 P3–P4。）
 
@@ -532,9 +604,11 @@ Daemon、RPC、agent、run/ssh/http、migrate 包（可先手动拷目录验证�
 | M3 | SSH 直连可用 | P3 + §8.4 部分 |
 | M4 | **跳板主场景可用** | P4 + §8.4 |
 | M5 | HTTP 可用 | P5 + §8.5 |
-| M6 | 可迁移 | P6 + §8.2 |
+| M6 | 基础 v1 迁移可用 | P6 历史 DoD |
 | M7 | Agent 生态可接 | P7 + §8.6 |
-| **M8 完整 MVP** | **macOS 符合 SPEC 最终效果** | **P8 + §8 全过** |
+| **M8 macOS command MVP** | **历史 macOS command 路径完成** | **P8 历史 §8.1–§8.6** |
+
+平台扩展不复用本表编号，统一使用 `PM0–PM5`，见 `MILESTONES-PLATFORM.md`。
 
 ---
 

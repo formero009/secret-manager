@@ -22,7 +22,7 @@
 ## 已知限制
 
 - **无交互 TTY** / 完整交互式 SSH 登录壳（仅 remote command）
-- **Windows 后置**（见 IMPLEMENTATION-PLAN P10）；Linux 对齐为 P9
+- **当前仅验收 macOS**；Linux/Windows 与安全迁移 v2 按 [平台实施方案](docs/IMPLEMENTATION-PLATFORM-MIGRATION.md) 的 P9/P10/P12–P14 推进
 - **高熵脱敏有限**：优先 redact 本轮注入的 secret 值，非通用熵检测
 - SSH 真实跳板/主机 **login success** 依赖可达环境；自动化覆盖规划、spawn、清理与无泄漏
 - 非目标：多用户 RBAC、云 vault、生物识别唯一解锁、防本机 root 读内存
@@ -190,6 +190,8 @@ Claude Code / Claude Desktop 配置示例：
 | `sm mcp` | MCP stdio 适配（agent，无 get） |
 
 ## 迁移
+
+以下是 0.1.x 当前实现的 v1 tar.gz 流程。0.2.0 将升级为带独立迁移密钥的 `.smpkg` package v2，并提供 v1 显式转换；方案见 [三平台与安全迁移](docs/FEATURE-PLATFORM-MIGRATION.md)。
 
 ```bash
 # 机器 A

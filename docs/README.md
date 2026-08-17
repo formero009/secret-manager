@@ -8,8 +8,9 @@
 |------|------|
 | **[SPEC.md](./SPEC.md)** | **综合规格：目标、最终效果、权限、验收标准（Review 以之为准）** |
 | **[IMPLEMENTATION-PLAN.md](./IMPLEMENTATION-PLAN.md)** | **P0→Pn 完整实施计划、DoD、里程碑、排期** |
-| [FEATURE-PLATFORM-MIGRATION.md](./FEATURE-PLATFORM-MIGRATION.md) | 三平台支持与安全迁移方案（实现前置评审） |
-| [MILESTONES-PLATFORM.md](./MILESTONES-PLATFORM.md) | Linux / Windows / 安全迁移执行里程碑与 DoD |
+| [FEATURE-PLATFORM-MIGRATION.md](./FEATURE-PLATFORM-MIGRATION.md) | 三平台支持、安全边界与迁移 package v2 功能设计 |
+| **[IMPLEMENTATION-PLATFORM-MIGRATION.md](./IMPLEMENTATION-PLATFORM-MIGRATION.md)** | **P9/P10/P12–P14 的 module、interface、实施步骤和测试方案** |
+| [MILESTONES-PLATFORM.md](./MILESTONES-PLATFORM.md) | PM0–PM5 执行看板、依赖与 DoD |
 
 ## 分册草案（细节参考；与 SPEC 冲突时以 SPEC 为准）
 

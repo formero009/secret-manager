@@ -40,7 +40,9 @@ MCP adapter ┘         │
 | `use.transfer` | ✅ | ✅（可更严：大小/路径） |
 | `use.http` | ✅ | ✅ |
 | `audit.query` | ✅ | ❌ 或只读摘要 |
-| `migrate.export` | ✅ | ❌ |
+| 本地维护命令 `migrate export/import/convert-v1` | ✅ | ❌；RPC/MCP 不暴露 |
+
+迁移、init、passwd 等本地维护命令可以直接调用 sm-core，但仍必须执行 human-only guard。Agent 集成只持有 agent token/MCP interface，不得通过 RPC 获得迁移能力。
 
 ## RPC 方法（v1）
 
@@ -231,7 +233,10 @@ sm transfer put|get --profile <name> --local <path> --remote <path> [--recursive
 sm http --url ... --header "Authorization: Bearer {{secret:api/x}}"
 
 sm daemon start|stop|status
-sm migrate export|import <path>
+sm migrate keygen <private-key-file>
+sm migrate export <package.smpkg> [--migration-key-file <path>] [--include-audit]
+sm migrate import <package.smpkg> [--migration-key-file <path>]
+sm migrate convert-v1 <old.tgz> <new.smpkg> [--migration-key-file <path>]
 sm audit
 ```
 
@@ -247,6 +252,13 @@ Agent **不提供** `sm get` 的 RPC 等价物；CLI 若检测为 agent 环境�
 | `policy_denied` | allowlist/确认失败 |
 | `exec_failed` | 子进程/SSH/HTTP 失败（可附 exit/status） |
 | `invalid_params` | 参数错误 |
+| `migration_key_invalid` | 迁移 key 错误或 package 认证失败 |
+| `migration_key_required` | 非交互模式未提供 private key file |
+| `migration_key_file_insecure` | key file 权限、owner、类型或 DACL 不安全 |
+| `unsupported_package` | package/vault version 或算法不支持 |
+| `legacy_package_requires_conversion` | v1 必须先显式转换 |
+| `unsafe_migration_archive` | 归档路径、entry type、碰撞或大小检查失败 |
+| `import_target_not_empty` | import 目标不是空目录 |
 
 ## 审计事件（无明文）
 

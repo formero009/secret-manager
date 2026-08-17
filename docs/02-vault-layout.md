@@ -163,21 +163,28 @@ Profile **不存明文 secret**，只存引用与连接参数。
 ## 迁移
 
 ```bash
-sm migrate export ./sm-backup.tgz   # vault/ 密文 + policy + profiles + manifest
-sm migrate import ./sm-backup.tgz   # 不含 runtime/
+sm migrate export ./sm-backup.smpkg
+sm migrate import ./sm-backup.smpkg
 ```
 
-- 导出 **不包含** 解锁态、socket、本机 keychain 包装
-- 导入后需 `unlock`（口令或恢复密钥）
-- `format_version` 写入 manifest，导入时校验
+- package v2 使用独立 256-bit 随机迁移密钥做包级认证加密；导入后仍需原口令或恢复密钥 `unlock`
+- 默认包含 `config.toml`、manifest、`master.wrap`、密文 entries、profiles、policy；`audit.log` 仅显式选择时包含
+- **不包含** session、socket/pipe、token、PID、lock、RPC endpoint、known_hosts 和本机环境
+- `package_format_version` 与 vault `format_version` 分开校验
+- import 目标必须不存在或为空，先在同父目录 private staging 完成校验，再整目录原子安装
+- v1 tar.gz 不静默导入，使用 `sm migrate convert-v1` 显式转换
+
+完整格式与安全限制见 `FEATURE-PLATFORM-MIGRATION.md` 和 `IMPLEMENTATION-PLATFORM-MIGRATION.md`。
 
 ## 加密算法（建议，实现可微调）
 
 | 用途 | 建议 |
 |------|------|
-| KDF | Argon2id |
+| vault 口令 KDF | Argon2id |
 | 数据 AEAD | XChaCha20-Poly1305 或 AES-256-GCM |
 | 主密钥长度 | 256-bit |
 | 条目 nonce | 每条每次写入刷新 |
+| 迁移 key derivation | HKDF-SHA-256 |
+| 迁移 package AEAD | XChaCha20-Poly1305 authenticated stream |
 
-具体 crate 选型在实现阶段定（如 `age` 风格自研 envelope vs 直接 AEAD）；**需求是可审计、可迁移、无网络默认**。
+vault 条目算法若调整必须升级 vault format；迁移 envelope 算法只升级 package format。**需求是可审计、可迁移、无网络默认**。

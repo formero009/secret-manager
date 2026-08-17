@@ -2,13 +2,13 @@
 
 **规格状态**：有效对照源（实现与 Code Review 以本文为准）
 **命令名**：`sm`（daemon 可为同一二进制子命令，如 `sm daemon`）  
-**日期**：2026-07-13（**Agent 必备能力修订：2026-07-27**）
+**日期**：2026-07-13（**Agent 必备能力修订：2026-07-27；三平台与安全迁移修订：2026-08-17**）
 
 本文描述**目标**与**最终效果**。实现细节以能验证效果为准；若实现与本文冲突，以本文为准，除非先修订本文。
 
 **产品主用户**：**Agent / LLM 自动化**（本机 Secret Broker）；人用 CLI 为管理与排障通道。Agent 必备能力见 **§5.4、§5.5a、§5.9、§8.7**；未实现项不得在文档中宣称「Agent 日常可用已闭环」。
 
-相关拆分草案：`00-decisions.md`、`01-threat-model.md`、`02-vault-layout.md`、`03-rpc-and-cli.md`、`04-ssh-action.md`。**冲突时以本 SPEC 为准。**
+相关设计与实施文档：`00-decisions.md`、`01-threat-model.md`、`02-vault-layout.md`、`03-rpc-and-cli.md`、`04-ssh-action.md`、`FEATURE-PLATFORM-MIGRATION.md`、`IMPLEMENTATION-PLATFORM-MIGRATION.md`。**冲突时以本 SPEC 为准。**
 
 ---
 
@@ -47,6 +47,8 @@
 - **把文件正文经 RPC/MCP 传给模型**（上传/下载必须路径级由 sm 本机读写；禁止「base64 塞进 command/参数」作为推荐或默认能力）
 - 通用 SFTP 会话浏览器、FUSE 挂载、任意端口转发产品化（可后置；**put/get 文件传输除外**，见 §5.5a）
 - 远程 IDE / 交互式 debugger 代理
+- 防止与当前用户拥有相同 OS 权限的任意恶意进程直接读取本地文件、复制密文 vault 或读取已解锁进程内存
+- Windows Service、Linux systemd 等系统服务产品化（本地 `sm daemon start|stop|status` 仍属三平台目标）
 
 **说明**：macOS 上「人 + Agent 可日常运维」以 §8 为准；其中 **§8.7 Agent 运维闭环** 为 Agent 主路径必达，可与历史 P0–P8 分阶段实现，但**未完成前不得宣称 Agent 部署类场景已闭环**。
 
@@ -66,7 +68,7 @@
 | `http` action | ✅ | ✅ |
 | `profile.list` / `profile.get`（含 config，**不展开** `$secret`） | ✅ | ✅ |
 | `secret.list` / `secret.describe`（无明文） | ✅ | ✅ |
-| 导出迁移包 | ✅ | ❌ |
+| 导出 / 导入 / 转换迁移包 | ✅ | ❌ |
 | 审计查询 | ✅ | ❌ 或仅无敏感摘要 |
 
 **判定原则**：权限写在 **协议与 daemon 策略**里，不依赖「请模型不要请求密码」类提示词。  
@@ -81,7 +83,7 @@ Agent 通道包括但不限于：MCP 适配器、显式 agent 连接、非人机
 - 提供 **Rust 编译的单二进制** `sm`（macOS 先可用；Linux/Windows 语义一致，Windows 实现可稍后）。  
 - 数据目录默认 **`~/.sm`**，可用环境变量（如 `SM_HOME`）覆盖，便于迁移与测试。  
 - 可选常驻 **daemon**：持有解锁会话、执行 use/run、对外提供 **本地 RPC**。  
-- **MCP 不是内核**：本地 RPC 为唯一能力内核；MCP 只是一种 agent client。
+- **MCP 不是内核**：Broker action 与 principal 权限以内核 RPC 为唯一来源；MCP 只是一种 agent client。human-only 的 init/passwd/migrate 生命周期命令可直接调用 sm-core，但不得暴露给 Agent RPC/MCP。
 
 ### 5.2 初始化与密钥
 
@@ -107,13 +109,13 @@ sm profile set ...                       # 配置 SSH/HTTP profile（只含引�
 sm run --with api/github=GITHUB_TOKEN -- gh api user
 sm ssh prod-jumper -- uptime
 sm transfer put --profile prod-jumper --local ./app.tgz --remote /opt/app/app.tgz
-sm migrate export ./backup.tgz
+sm migrate export ./backup.smpkg           # 生成或读取独立迁移密钥
 sm lock
 ```
 
 ### 5.4 Agent 用日常（最终效果 · 必备能力总表）
 
-Agent **不能**调用等价于 `secret.get` 的接口，**不能**修改 vault（set/delete/profile.set）、**不能** unlock、**不能** migrate export。
+Agent **不能**调用等价于 `secret.get` 的接口，**不能**修改 vault（set/delete/profile.set）、**不能** unlock、**不能** migrate export/import/convert。
 
 Agent **必须能**完成下列能力（RPC 为内核；MCP 仅为同名语义适配，**不得**另搞一套权限）：
 
@@ -187,6 +189,7 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 - 私钥若落临时文件：权限收紧、用后删除；或注入短生命周期 ssh-agent。  
 - 跳板链路上每一跳的凭据只在 sm 控制的执行上下文中解析。  
 - **临时路径、askpass map 路径不得**出现在对 agent 的响应或可被模型复述的错误串中（可对 human 日志降级，默认仍避免）。
+- Windows 默认使用 `%USERPROFILE%\.ssh\known_hosts`；三平台均可用 `SM_KNOWN_HOSTS` 显式覆盖，该本机路径不进入迁移包。
 
 ### 5.5a 文件传输 `use.transfer`（Agent 必备）
 
@@ -227,12 +230,29 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 ### 5.7 迁移
 
 ```text
-机器 A: sm migrate export backup.tgz
-机器 B: sm migrate import backup.tgz && sm unlock
+机器 A:
+  sm unlock
+  sm migrate export backup.smpkg
+  # 迁移密钥只显示一次，或从 private key file 读取
+
+机器 B:
+  sm migrate import backup.smpkg
+  # 输入同一迁移密钥
+  sm unlock
+  # 输入原 vault 主密码或恢复密钥
 ```
 
-- 迁移包为 **密文 + 元数据 + profile + 策略**，不含解锁态与 runtime socket。  
-- macOS → 日后 Windows：同一逻辑布局与 RPC 语义；路径层允许 `SM_HOME` 与 OS 差异。  
+- 迁移使用独立的 256-bit 随机迁移密钥；它负责 package v2 的包级加密、完整性认证和导入，不复用 vault 主密码或恢复密钥。
+- 导出授权来自 human 身份和 unlocked 状态。迁移密钥不阻止已授权 human 导出，也不阻止有本机文件读权限的进程直接复制密文 vault。
+- package format 与 vault format 分别版本化。v2 外层元数据只含非敏感版本/算法信息，业务 payload 在压缩后做 authenticated encryption。
+- 默认迁移 `config.toml`、manifest、`master.wrap`、密文 entries、profiles 和 policy；不含 session、socket/pipe、token、PID、lock、endpoint descriptor、known_hosts 和系统环境。
+- `audit.log` 默认不迁移；human 显式选择时可纳入加密 payload，并提示其中可能含路径、主机名和操作元数据。
+- import 目标必须不存在或为空；先在同父目录私有 staging 中完成认证、版本、路径、entry type、大小和碰撞检查，再整目录原子安装。
+- export 必须在跨进程一致性锁内形成快照；并发 vault/profile/policy/config/passwd 写操作不得产生混合状态的迁移包，导出目标不得位于 `SM_HOME` 内。
+- import 成功后 vault 保持 locked，在 staging 中生成目标平台的 runtime 和全新 token；RPC endpoint 在目标机第一次启动 daemon 时生成。
+- v1 旧 tar.gz 不做静默导入。提供显式 `convert-v1`：要求原密码或恢复密钥验证旧包，再用新的迁移密钥生成 v2。
+- macOS、Linux、Windows 使用同一 vault 逻辑布局和 package v2；平台绝对路径、known_hosts 和系统 OpenSSH 状态不承诺自动可移植。
+- 具体 envelope、Windows ACL/Named Pipe 和实施顺序以 `FEATURE-PLATFORM-MIGRATION.md`、`IMPLEMENTATION-PLATFORM-MIGRATION.md` 为准。
 
 ### 5.8 审计
 
@@ -283,8 +303,9 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 
 - 语言：**Rust**，单二进制分发。  
 - 存储真相源：**加密 vault 文件**，不绑死 Keychain 作为唯一存储（Keychain 仅可作后置本机加速）。  
-- 平台：**macOS 先交付**；抽象（RPC、vault、路径配置）不得写死「只能 Unix」而阻断 Windows。  
-- Windows 传输层可用 Named Pipe，**方法名与权限矩阵与 Unix 一致**。  
+- 平台：macOS 为现有基线；Linux、Windows 必须达到本 SPEC §8.1–§8.7 的同语义验收。
+- macOS/Linux 使用 Unix Domain Socket；Windows 使用受当前用户 DACL 保护且拒绝远程客户端的 Named Pipe。**方法名与权限矩阵与 Unix 一致**。
+- Windows 客户端在发送 bearer token 前必须验证 pipe server 身份；build fingerprint 只做兼容性检查，不能替代身份验证。
 
 ---
 
@@ -297,7 +318,7 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 5. **短暂持有**：解密材料用完清理；临时密钥文件 defer 删除。  
 6. **默认拒绝**：未知 action、策略未允许的 binary/host/路径/大小、未解锁，均失败。
 7. **人机分权在服务端强制**：CLI 环境变量伪造不能把 agent 变成 human。  
-8. **迁移安全**：导出文件丢失不等于明文泄漏（无口令/恢复密钥不可解密）。  
+8. **迁移安全**：package v2 丢失时，没有独立迁移密钥不能解密 payload；导入后仍需原口令/恢复密钥解锁 vault。错误 key、篡改或不安全归档不得写入目标。
 9. **路径级传输**：secret 只用于建立 SSH 认证；文件字节只在 sm 子进程与本机/远端文件系统之间流动。
 
 ### 明确残差风险（可接受，但需在文档/注释中诚实）
@@ -305,6 +326,7 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 - 用户或策略允许的 `run` 命令若主动外传 env，无法数学消灭。  
 - 本机已解锁 + 高权限恶意软件可读内存。  
 - 用户 `get` 后自行泄露。  
+- 与当前用户相同 OS 权限的进程可复制原始密文 vault；迁移密钥不是本机 DLP 或防拷贝机制。
 
 ---
 
@@ -321,8 +343,15 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 
 ### 8.2 迁移
 
-- [ ] export/import 后，用原口令或恢复密钥可解锁并列出相同逻辑名条目。  
-- [ ] 迁移包不含 daemon 解锁态。  
+- [ ] export 必须是 human + unlocked；Agent RPC/MCP 无 export/import/convert 方法。
+- [ ] package v2 使用独立迁移密钥；错误 key、header/payload 篡改、截断和重排全部失败。
+- [ ] export/import 后，用原口令或恢复密钥可解锁并列出相同逻辑名条目、SSH/profile/config 引用和 policy。
+- [ ] 迁移包不含 daemon 解锁态、runtime、token、PID、lock、RPC endpoint 或 known_hosts。
+- [ ] import 只接受不存在或为空的目标；失败不产生已初始化 vault，也不覆盖非空目录。
+- [ ] export 与并发 set/rm/passwd/profile/policy/config 写入正确串行化，包内数据来自同一一致快照。
+- [ ] 归档路径逃逸、link/device、重复路径、Windows ADS/保留名/大小写碰撞和大小超限均拒绝。
+- [ ] v1 直接 import 返回明确转换提示；convert-v1 经原密码/恢复密钥验证后可生成 v2。
+- [ ] macOS/Linux/Windows 各自 round-trip 和六个跨平台方向全部通过。
 
 ### 8.3 run
 
@@ -374,9 +403,14 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 | P3–P4 | `use.ssh` 直连 + **jumps** | 远端 command |
 | P5–P7 | `use.http`、migrate、MCP 适配、config profile | API + agent 发现配置 |
 | P8 | macOS 验收硬化（历史 §8.1–8.6） | command 路径 MVP |
-| **P-Agent-Transfer（优先下一刀）** | **`use.transfer` put/get** + CLI + MCP + §8.7 | **Agent 部署闭环** |
+| **P11 / P-Agent-Transfer** | **`use.transfer` put/get** + CLI + MCP + §8.7 | **Agent 部署闭环** |
+| P9 / PM1 | 平台 seam + Linux 对齐 | Linux §8.1、§8.3–§8.7 |
+| P10 / PM2 | Windows adapter 与完整能力 | Named Pipe、DACL、OpenSSH |
+| P12 / PM3 | 安全迁移 package v2 | 独立迁移密钥、原子 import、v1 转换 |
+| P13 / PM4 | 三平台互操作 | 九格迁移矩阵 + 完整 §8 |
+| P14 / PM5 | 三平台 0.2.0 发布 | 构建、安装、升级文档 |
 | 增强 | 临时 ssh-agent、连接复用、更严路径策略 | 不挡 transfer 最小可用 |
-| 后置 | Windows、生物识别、**交互 TTY**、通用端口转发 | 不挡 Agent 主路径 |
+| 后置 | 生物识别、**交互 TTY**、通用端口转发、系统服务产品化 | 不挡三平台主路径 |
 
 **最终效果**以第 4、5、7、8 节为准（含 **§5.5a、§5.9、§8.7**）。仅完成 remote command 而未完成 transfer 时，**不得**宣称「Agent 文件类运维已支持」。
 
@@ -384,9 +418,9 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 
 ## 10. 给实现者与 Review Agent 的使用方式
 
-1. **实现前**：以本文第 4、5、7、8 节为范围，不擅自增加「agent 可读明文」或「把文件正文返回给模型」类接口。
-2. **实现中**：SSH/跳板/注入对照 §5.5；传输对照 §5.5a；MCP 对照 §5.9。
-3. **Code Review**：逐项勾第 8 节（含 **§8.7**）；向 RPC 返回 secret 或 transfer 正文视为 **阻断缺陷**。
+1. **实现前**：以本文第 4、5、7、8 节为范围；平台与迁移实现同时对照 `IMPLEMENTATION-PLATFORM-MIGRATION.md`。
+2. **实现中**：SSH/跳板/注入对照 §5.5；传输对照 §5.5a；MCP 对照 §5.9；迁移对照 §5.7/§8.2。
+3. **Code Review**：逐项勾第 8 节（含 **§8.7**）；向 RPC 返回 secret/transfer 正文，或迁移失败后留下已初始化 vault，均视为 **阻断缺陷**。
 4. **改需求**：先改本文修订记录，再改代码；避免文档与行为漂移。
 
 ---
@@ -412,3 +446,4 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 | 2026-07-13 | 初版冻结：目标、权限、SSH/跳板、run/http、迁移、验收标准 |
 | 2026-07-15 | 增加 **config profile**：通用非敏感配置包 + `{"$secret"}` 引用；agent 可读、永不展开 |
 | 2026-07-27 | **Agent 主用户**：必备能力总表（§5.4）；**`use.transfer` put/get**（§5.5a）；MCP 契约（§5.9）；验收 §8.7；明确禁止经模型传文件正文；交互 TTY 仍非目标 |
+| 2026-08-17 | 三平台与安全迁移：Linux/Windows 同语义目标；独立迁移密钥；package/vault 双版本；Windows Named Pipe 身份安全；v1 显式转换；P9/P10/P12–P14 |
