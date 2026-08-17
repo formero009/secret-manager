@@ -92,6 +92,22 @@ impl SmPaths {
         self.runtime_dir().join("smd.lock")
     }
 
+    /// Sibling lock used before the vault root exists during initialization.
+    pub fn init_lock_file(&self) -> PathBuf {
+        let parent = self
+            .root
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = self
+            .root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("sm");
+        parent.join(format!(".{name}.init.lock"))
+    }
+
     /// Token authenticating the human CLI (0600).
     pub fn human_token_file(&self) -> PathBuf {
         self.runtime_dir().join("human.token")

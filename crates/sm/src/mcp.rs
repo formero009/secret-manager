@@ -10,6 +10,7 @@ use anyhow::{anyhow, Context};
 use serde_json::{json, Value};
 use sm_core::SmPaths;
 use sm_rpc::Principal;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::auth_tokens;
 use crate::rpc_client::RpcClient;
@@ -229,6 +230,7 @@ fn resolve_socket(paths: &SmPaths) -> PathBuf {
 
 fn resolve_agent_token(paths: &SmPaths) -> anyhow::Result<sm_actions::SecretText> {
     if let Ok(t) = std::env::var("SM_AGENT_TOKEN") {
+        let t = Zeroizing::new(t);
         if !t.is_empty() {
             return Ok(sm_actions::SecretText::from(t.trim()));
         }
@@ -254,7 +256,7 @@ pub async fn run_mcp_stdio(paths: SmPaths) -> anyhow::Result<()> {
 
     loop {
         let msg = match read_mcp_message(&mut reader)? {
-            Some(v) => v,
+            Some(v) => SensitiveValue::new(v),
             None => break,
         };
 
@@ -321,6 +323,7 @@ pub async fn run_mcp_stdio(paths: SmPaths) -> anyhow::Result<()> {
 }
 
 async fn call_tool(client: &mut RpcClient, name: &str, arguments: Value) -> Value {
+    let arguments = SensitiveValue::new(arguments);
     if name.is_empty() {
         return tool_error("tool name required");
     }
@@ -359,7 +362,7 @@ async fn call_tool(client: &mut RpcClient, name: &str, arguments: Value) -> Valu
             client.call_raw("profile.get", json!({ "name": n })).await
         }
         "use_run" => {
-            let mut params = arguments.clone();
+            let mut params = arguments.0.clone();
             if params.get("with").is_none() {
                 // accept missing with as empty
                 if let Some(obj) = params.as_object_mut() {
@@ -373,11 +376,11 @@ async fn call_tool(client: &mut RpcClient, name: &str, arguments: Value) -> Valu
             if let Err(message) = validate_use_ssh_arguments(&arguments) {
                 return tool_error(message);
             }
-            client.call_raw("use.ssh", arguments).await
+            client.call_raw("use.ssh", arguments.0.clone()).await
         }
-        "use_transfer" => client.call_raw("use.transfer", arguments).await,
+        "use_transfer" => client.call_raw("use.transfer", arguments.0.clone()).await,
         "use_http" => {
-            let mut params = arguments.clone();
+            let mut params = arguments.0.clone();
             if params.get("method").and_then(|m| m.as_str()).is_none() {
                 if let Some(obj) = params.as_object_mut() {
                     obj.insert("method".into(), json!("GET"));
@@ -527,7 +530,7 @@ fn mcp_error(id: Value, code: i32, message: impl Into<String>) -> Value {
 /// **newline-delimited JSON** (`JSON\n`). We also accept legacy Content-Length
 /// framing for manual tools and older clients.
 fn read_mcp_message(reader: &mut impl BufRead) -> anyhow::Result<Option<Value>> {
-    let mut first = String::new();
+    let mut first = Zeroizing::new(String::new());
     let n = reader.read_line(&mut first)?;
     if n == 0 {
         return Ok(None);
@@ -539,22 +542,22 @@ fn read_mcp_message(reader: &mut impl BufRead) -> anyhow::Result<Option<Value>> 
     }
 
     if trimmed.to_ascii_lowercase().starts_with("content-length:") {
-        let mut headers = first.clone();
+        let mut headers = Zeroizing::new(first.to_string());
         // read remaining headers until blank line
         loop {
-            let mut line = String::new();
+            let mut line = Zeroizing::new(String::new());
             let n = reader.read_line(&mut line)?;
             if n == 0 {
                 return Ok(None);
             }
             headers.push_str(&line);
-            if line == "\n" || line == "\r\n" {
+            if line.as_str() == "\n" || line.as_str() == "\r\n" {
                 break;
             }
         }
         let len = parse_content_length(&headers)
             .ok_or_else(|| anyhow!("Content-Length missing or invalid"))?;
-        let mut buf = vec![0u8; len];
+        let mut buf = Zeroizing::new(vec![0u8; len]);
         Read::read_exact(reader, &mut buf)?;
         let v: Value = serde_json::from_slice(&buf)
             .with_context(|| format!("invalid MCP JSON body ({len} bytes)"))?;
@@ -563,7 +566,7 @@ fn read_mcp_message(reader: &mut impl BufRead) -> anyhow::Result<Option<Value>> 
 
     // Newline-delimited JSON (Claude Code / official MCP SDK stdio)
     let v: Value = serde_json::from_str(trimmed)
-        .with_context(|| format!("invalid MCP JSON line: {trimmed}"))?;
+        .with_context(|| format!("invalid MCP JSON line ({n} bytes)"))?;
     Ok(Some(v))
 }
 
@@ -582,11 +585,50 @@ fn parse_content_length(headers: &str) -> Option<usize> {
 fn write_mcp_message(out: &mut impl Write, msg: &Value) -> anyhow::Result<()> {
     // Official MCP SDK stdio transport: one JSON object per line (NDJSON).
     // Claude Code health-checks with this framing; Content-Length replies time out.
-    let mut body = serde_json::to_vec(msg)?;
+    let mut body = Zeroizing::new(serde_json::to_vec(msg)?);
     body.push(b'\n');
     out.write_all(&body)?;
     out.flush()?;
     Ok(())
+}
+
+struct SensitiveValue(Value);
+
+impl SensitiveValue {
+    fn new(value: Value) -> Self {
+        Self(value)
+    }
+}
+
+impl std::ops::Deref for SensitiveValue {
+    type Target = Value;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for SensitiveValue {
+    fn drop(&mut self) {
+        zeroize_json_value(&mut self.0);
+    }
+}
+
+fn zeroize_json_value(value: &mut Value) {
+    match value {
+        Value::String(text) => text.zeroize(),
+        Value::Array(values) => {
+            for value in values {
+                zeroize_json_value(value);
+            }
+        }
+        Value::Object(values) => {
+            for value in values.values_mut() {
+                zeroize_json_value(value);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 // --- helpers used by tests ---
@@ -710,5 +752,13 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Preferred tool"));
+    }
+
+    #[test]
+    fn malformed_input_error_does_not_echo_raw_json() {
+        let sentinel = "input-secret-sentinel";
+        let mut input = std::io::Cursor::new(format!("{{\"secret\":\"{sentinel}\"\n"));
+        let error = read_mcp_message(&mut input).unwrap_err();
+        assert!(!error.to_string().contains(sentinel));
     }
 }

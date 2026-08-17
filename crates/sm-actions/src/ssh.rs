@@ -325,9 +325,9 @@ pub fn plan_scp_argv(spec: &ScpSpec) -> anyhow::Result<ScpArgvPlan> {
         ScpDirection::Put => (local_scp_path(&local), remote),
         ScpDirection::Get => (remote, local_scp_path(&local)),
     };
-    // Keep the historical scp protocol.  OpenSSH 9 defaults to SFTP, which
-    // is not available on every SSH server and changes the transfer seam.
-    let mut args = vec!["-O".into(), "-F".into(), "__SSH_CONFIG__".into()];
+    // Use the OpenSSH default transfer protocol.  Modern OpenSSH uses SFTP;
+    // the Linux acceptance fixture therefore enables its SFTP subsystem.
+    let mut args = vec!["-F".into(), "__SSH_CONFIG__".into()];
     if spec.recursive {
         args.push("-r".into());
     }
@@ -970,6 +970,7 @@ mod tests {
         assert!(plan.args.contains(&"/tmp/release.tgz".into()));
         assert!(plan.args.contains(&"sm-target:/opt/app/release.tgz".into()));
         assert!(plan.args.contains(&"__SSH_CONFIG__".into()));
+        assert!(!plan.args.contains(&"-O".into()));
         assert!(!plan.args.join(" ").contains("PRIVATE-KEY-MATERIAL"));
     }
 
@@ -978,9 +979,9 @@ mod tests {
         let mut spec = base_scp_spec(ScpDirection::Get);
         spec.recursive = true;
         let plan = plan_scp_argv(&spec).unwrap();
-        assert_eq!(plan.args[3], "-r");
-        assert_eq!(plan.args[4], "sm-target:/opt/app/release.tgz");
-        assert_eq!(plan.args[5], "/tmp/release.tgz");
+        assert_eq!(plan.args[2], "-r");
+        assert_eq!(plan.args[3], "sm-target:/opt/app/release.tgz");
+        assert_eq!(plan.args[4], "/tmp/release.tgz");
     }
 
     #[test]

@@ -8,6 +8,7 @@ jump_config="$work_dir/sshd-jump.conf"
 target_config="$work_dir/sshd-target.conf"
 jump_host_key="$work_dir/ssh_host_jump_ed25519_key"
 target_host_key="$work_dir/ssh_host_target_ed25519_key"
+client_key="$work_dir/client_ed25519"
 
 cleanup() {
   local status=$?
@@ -32,6 +33,9 @@ fi
 if ! id -u target >/dev/null 2>&1; then
   useradd --create-home --shell /bin/sh target
 fi
+if ! id -u smaccept >/dev/null 2>&1; then
+  useradd --create-home --shell /bin/bash smaccept
+fi
 
 jump_password="pm1-jump-password"
 target_password="pm1-target-password"
@@ -40,7 +44,12 @@ printf 'target:%s\n' "$target_password" | chpasswd
 
 ssh-keygen -q -t ed25519 -N '' -f "$jump_host_key"
 ssh-keygen -q -t ed25519 -N '' -f "$target_host_key"
+ssh-keygen -q -t ed25519 -N '' -f "$client_key"
 chmod 600 "$jump_host_key" "$target_host_key"
+chmod 600 "$client_key"
+
+install -d -m 700 -o target -g target /home/target/.ssh
+install -m 600 -o target -g target "$client_key.pub" /home/target/.ssh/authorized_keys
 
 cat >"$jump_config" <<EOF
 Port 2222
@@ -55,6 +64,7 @@ PermitEmptyPasswords no
 StrictModes no
 AllowUsers jump
 LogLevel QUIET
+Subsystem sftp /usr/lib/openssh/sftp-server
 EOF
 
 cat >"$target_config" <<EOF
@@ -70,6 +80,7 @@ PermitEmptyPasswords no
 StrictModes no
 AllowUsers target
 LogLevel QUIET
+Subsystem sftp /usr/lib/openssh/sftp-server
 EOF
 
 /usr/sbin/sshd -t -f "$jump_config"
@@ -99,4 +110,30 @@ chmod 700 "$HOME"
 python3 /workspace/scripts/linux-acceptance/accept.py \
   --sm /workspace/target/release/sm \
   --home "$SM_HOME" \
-  --known-hosts "$SM_KNOWN_HOSTS"
+  --known-hosts "$SM_KNOWN_HOSTS" \
+  --client-key "$client_key"
+
+# Repeat the same end-to-end matrix as an unprivileged user.  The client key
+# and the complete temporary acceptance home are owned only by this fixture
+# user; no host credentials or the root fixture home are reused.
+nonroot_work_dir="$(mktemp -d /tmp/sm-pm1-nonroot-XXXXXX)"
+nonroot_home="$nonroot_work_dir/sm-home"
+nonroot_known_hosts="$nonroot_work_dir/ssh/known_hosts"
+nonroot_client_key="$nonroot_work_dir/client_ed25519"
+install -d -m 700 -o smaccept -g smaccept "$nonroot_home" "$(dirname "$nonroot_known_hosts")"
+install -m 600 -o smaccept -g smaccept "$client_key" "$nonroot_client_key"
+touch "$nonroot_known_hosts"
+chown smaccept:smaccept "$nonroot_known_hosts"
+chmod 600 "$nonroot_known_hosts"
+chown -R smaccept:smaccept "$nonroot_work_dir"
+
+runuser -u smaccept -- env \
+  HOME="$nonroot_work_dir/home" \
+  SM_HOME="$nonroot_home" \
+  SM_KNOWN_HOSTS="$nonroot_known_hosts" \
+  python3 /workspace/scripts/linux-acceptance/accept.py \
+    --sm /workspace/target/release/sm \
+    --home "$nonroot_home" \
+    --known-hosts "$nonroot_known_hosts" \
+    --client-key "$nonroot_client_key" \
+    --non-root

@@ -172,6 +172,32 @@ impl JsonRpcRequest {
     }
 }
 
+fn zeroize_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => text.zeroize(),
+        serde_json::Value::Array(values) => {
+            for value in values {
+                zeroize_json_value(value);
+            }
+        }
+        serde_json::Value::Object(values) => {
+            for value in values.values_mut() {
+                zeroize_json_value(value);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+impl Drop for JsonRpcRequest {
+    fn drop(&mut self) {
+        self.jsonrpc.zeroize();
+        self.method.zeroize();
+        zeroize_json_value(&mut self.params);
+        zeroize_json_value(&mut self.id);
+    }
+}
+
 /// Outgoing JSON-RPC response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcResponse {

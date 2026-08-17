@@ -82,6 +82,7 @@ impl PrivateLock {
 /// Filesystem operations whose security and atomicity differ by platform.
 pub trait PrivateFs: Send + Sync {
     fn ensure_private_dir(&self, path: &Path) -> Result<()>;
+    fn validate_private_dir(&self, path: &Path) -> Result<()>;
     fn ensure_private_file(&self, path: &Path) -> Result<()>;
     fn validate_private_regular_file(&self, path: &Path) -> Result<()>;
     fn atomic_write_private(&self, path: &Path, bytes: &[u8]) -> Result<()>;
@@ -98,7 +99,7 @@ pub trait PrivateFs: Send + Sync {
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
 
     const MODE_PRIVATE_DIR: u32 = 0o700;
@@ -126,6 +127,24 @@ mod unix {
             let mut permissions = fs::metadata(path)?.permissions();
             permissions.set_mode(MODE_PRIVATE_DIR);
             fs::set_permissions(path, permissions)?;
+            Ok(())
+        }
+
+        fn validate_private_dir(&self, path: &Path) -> Result<()> {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.file_type().is_dir() {
+                return Err(Error::InvalidInput(format!(
+                    "private path is not a regular directory: {}",
+                    path.display()
+                )));
+            }
+            self.ensure_owner(meta.uid(), path)?;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(Error::InvalidInput(format!(
+                    "private directory permissions are too broad: {}",
+                    path.display()
+                )));
+            }
             Ok(())
         }
 
@@ -210,20 +229,15 @@ mod unix {
         }
 
         fn create_private_dir(&self, parent: &Path, prefix: &str) -> Result<PrivateDir> {
-            let parent_meta = fs::symlink_metadata(parent)?;
-            if !parent_meta.file_type().is_dir() {
-                return Err(Error::InvalidInput(format!(
-                    "temporary directory parent is not a directory: {}",
-                    parent.display()
-                )));
-            }
-            self.ensure_owner(parent_meta.uid(), parent)?;
+            let parent = self.validate_private_child_parent(parent)?;
             for _ in 0..16 {
                 let name = format!("{prefix}-{}", Uuid::new_v4());
                 let path = parent.join(name);
-                match fs::create_dir(&path) {
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(MODE_PRIVATE_DIR);
+                match builder.create(&path) {
                     Ok(()) => {
-                        if let Err(error) = self.ensure_private_dir(&path) {
+                        if let Err(error) = self.validate_private_dir(&path) {
                             let _ = fs::remove_dir(&path);
                             return Err(error);
                         }
@@ -268,7 +282,7 @@ mod unix {
 
         fn acquire_lock(&self, path: &Path) -> Result<PrivateLock> {
             if let Some(parent) = path.parent() {
-                self.ensure_private_dir(parent)?;
+                let _ = self.validate_private_child_parent(parent)?;
             }
             let mut options = OpenOptions::new();
             options
@@ -303,15 +317,9 @@ mod unix {
         }
 
         fn atomic_install_dir(&self, staging: &Path, target: &Path) -> Result<()> {
-            let staging_meta = fs::symlink_metadata(staging)?;
-            if !staging_meta.file_type().is_dir() {
-                return Err(Error::InvalidInput(format!(
-                    "staging path is not a directory: {}",
-                    staging.display()
-                )));
-            }
+            self.validate_private_dir(staging)?;
             if let Some(parent) = target.parent() {
-                self.ensure_private_dir(parent)?;
+                let _ = self.validate_private_child_parent(parent)?;
             }
             if let Ok(target_meta) = fs::symlink_metadata(target) {
                 if !target_meta.file_type().is_dir() {
@@ -320,6 +328,7 @@ mod unix {
                         target.display()
                     )));
                 }
+                self.validate_private_dir(target)?;
                 if fs::read_dir(target)?.next().is_some() {
                     return Err(Error::InvalidInput(format!(
                         "install target is not empty: {}",
@@ -329,7 +338,7 @@ mod unix {
                 fs::remove_dir(target)?;
             }
             fs::rename(staging, target)?;
-            self.ensure_private_dir(target)
+            self.validate_private_dir(target)
         }
 
         fn set_private_executable(&self, path: &Path) -> Result<()> {
@@ -392,6 +401,33 @@ mod unix {
             }
             Ok(())
         }
+
+        /// Return a canonical parent that is safe for a private child.
+        ///
+        /// A current-user private directory is accepted directly.  A
+        /// non-user-owned parent is accepted only when it is a sticky,
+        /// world-writable temporary directory (for example `/tmp`).  The
+        /// canonicalization also supports macOS `/tmp` → `/private/tmp`.
+        fn validate_private_child_parent(&self, path: &Path) -> Result<PathBuf> {
+            let canonical = fs::canonicalize(path)?;
+            let meta = fs::symlink_metadata(&canonical)?;
+            if !meta.file_type().is_dir() {
+                return Err(Error::InvalidInput(format!(
+                    "private child parent is not a directory: {}",
+                    path.display()
+                )));
+            }
+            let mode = meta.permissions().mode();
+            let sticky_temp = mode & 0o1000 != 0 && mode & 0o003 == 0o003;
+            let current_user_private = meta.uid() == unsafe { geteuid() } && mode & 0o022 == 0;
+            if !sticky_temp && !current_user_private {
+                return Err(Error::InvalidInput(format!(
+                    "private child parent is not secure: {}",
+                    path.display()
+                )));
+            }
+            Ok(canonical)
+        }
     }
 
     fn validate_lock_metadata(
@@ -437,6 +473,9 @@ mod unsupported {
 
     impl PrivateFs for UnsupportedPrivateFs {
         fn ensure_private_dir(&self, _: &Path) -> Result<()> {
+            Err(unsupported())
+        }
+        fn validate_private_dir(&self, _: &Path) -> Result<()> {
             Err(unsupported())
         }
         fn ensure_private_file(&self, _: &Path) -> Result<()> {
@@ -545,6 +584,7 @@ mod tests {
     #[test]
     fn private_lock_is_singleton() {
         let dir = tempfile::tempdir().unwrap();
+        private_fs().ensure_private_dir(dir.path()).unwrap();
         let lock_path = dir.path().join("state.lock");
         let first = private_fs().acquire_lock(&lock_path).unwrap();
         assert!(private_fs().acquire_lock(&lock_path).is_err());
@@ -602,6 +642,7 @@ mod tests {
     #[test]
     fn private_directory_cleanup_does_not_delete_replaced_directory() {
         let dir = tempfile::tempdir().unwrap();
+        private_fs().ensure_private_dir(dir.path()).unwrap();
         let handle = private_fs()
             .create_private_dir(dir.path(), "staging")
             .unwrap();
@@ -614,5 +655,26 @@ mod tests {
         drop(handle);
 
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"unrelated");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_directory_creation_uses_random_0700_child_under_tmp() {
+        let parent = Path::new("/tmp");
+        let canonical_parent = std::fs::canonicalize(parent).unwrap();
+        let handle = private_fs().create_private_dir(parent, "sm-pm1").unwrap();
+        assert!(handle.path().starts_with(canonical_parent));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(handle.path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
     }
 }

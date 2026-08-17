@@ -100,9 +100,7 @@ pub fn export_vault(paths: &SmPaths, dest: &Path) -> Result<()> {
 ///
 /// After import the vault is locked (no session). Caller should `unlock`.
 pub fn import_vault(paths: &SmPaths, src: &Path) -> Result<()> {
-    if paths.is_initialized() {
-        return Err(Error::AlreadyInitialized);
-    }
+    validate_import_target(paths)?;
     if !src.is_file() {
         return Err(Error::InvalidInput(format!(
             "import path is not a file: {}",
@@ -230,51 +228,46 @@ pub fn import_vault(paths: &SmPaths, src: &Path) -> Result<()> {
             )));
         }
 
-        // Move staged content into SM_HOME.
-        private_fs().ensure_private_dir(paths.root())?;
-
-        // config.toml
+        // Tighten the complete staged tree before the atomic directory install.
         let cfg = stage.join("config.toml");
         if cfg.is_file() {
-            fs::copy(&cfg, paths.config_toml())?;
-            set_file_private(&paths.config_toml())?;
+            set_file_private(&cfg)?;
         }
-
-        // vault tree
         let vault_src = stage.join("vault");
-        let vault_dst = paths.vault_dir();
-        if vault_dst.exists() {
-            fs::remove_dir_all(&vault_dst)?;
+        if !vault_src.is_dir() {
+            return Err(Error::InvalidInput(
+                "migrate package missing vault directory".into(),
+            ));
         }
-        copy_dir_all(&vault_src, &vault_dst)?;
-        set_dir_private(&vault_dst)?;
-        if paths.entries_dir().is_dir() {
-            set_dir_private(&paths.entries_dir())?;
-        }
-        if paths.profiles_dir().is_dir() {
-            set_dir_private(&paths.profiles_dir())?;
+        set_dir_private(&vault_src)?;
+        for dir in [stage.join("vault/entries"), stage.join("vault/profiles")] {
+            if dir.is_dir() {
+                set_dir_private(&dir)?;
+            }
         }
         for f in [
-            paths.manifest(),
-            paths.master_wrap(),
-            paths.policy_json(),
-            paths.audit_log(),
+            stage.join("vault/manifest.json"),
+            stage.join("vault/master.wrap"),
+            stage.join("vault/policy.json"),
+            stage.join("vault/audit.log"),
         ] {
             if f.is_file() {
                 set_file_private(&f)?;
             }
         }
         // Tighten entry blobs.
-        if paths.entries_dir().is_dir() {
-            for ent in fs::read_dir(paths.entries_dir())? {
+        let entries = stage.join("vault/entries");
+        if entries.is_dir() {
+            for ent in fs::read_dir(&entries)? {
                 let ent = ent?;
                 if ent.path().is_file() {
                     set_file_private(&ent.path())?;
                 }
             }
         }
-        if paths.profiles_dir().is_dir() {
-            for ent in fs::read_dir(paths.profiles_dir())? {
+        let profiles = stage.join("vault/profiles");
+        if profiles.is_dir() {
+            for ent in fs::read_dir(&profiles)? {
                 let ent = ent?;
                 if ent.path().is_file() {
                     set_file_private(&ent.path())?;
@@ -283,14 +276,21 @@ pub fn import_vault(paths: &SmPaths, src: &Path) -> Result<()> {
         }
 
         // Ensure runtime exists empty (no imported session/socket).
-        fs::create_dir_all(paths.runtime_dir())?;
-        set_dir_private(&paths.runtime_dir())?;
+        set_dir_private(&stage.join("runtime"))?;
 
-        // Drop migrate marker from live home if it was placed under root.
-        let marker_live = paths.root().join(MIGRATE_MARKER);
-        if marker_live.is_file() {
-            let _ = fs::remove_file(&marker_live);
+        // The marker identifies the package, not the live vault.
+        let marker_staged = stage.join(MIGRATE_MARKER);
+        if marker_staged.exists() {
+            private_fs().remove_private(&marker_staged)?;
         }
+
+        // Re-check core/non-empty state at the point of publication.  The
+        // atomic install also rejects a target that changed since the first
+        // check, so no import can overwrite a newly populated directory.
+        if paths.has_core_files() {
+            return Err(Error::AlreadyInitialized);
+        }
+        private_fs().atomic_install_dir(&stage, paths.root())?;
 
         Ok(())
     })();
@@ -310,6 +310,31 @@ fn read_format_version(paths: &SmPaths) -> Result<u32> {
     let m: Manifest = serde_json::from_slice(&data)
         .map_err(|e| Error::Internal(format!("manifest decode: {e}")))?;
     Ok(m.format_version)
+}
+
+fn validate_import_target(paths: &SmPaths) -> Result<()> {
+    // Existence is intentionally independent from the security check: an
+    // incomplete or insecure vault is still a target that must not be
+    // replaced.
+    if paths.has_core_files() {
+        return Err(Error::AlreadyInitialized);
+    }
+    match fs::symlink_metadata(paths.root()) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return Err(Error::InvalidInput(
+                    "import target is not a directory".into(),
+                ));
+            }
+            private_fs().validate_private_dir(paths.root())?;
+            if fs::read_dir(paths.root())?.next().is_some() {
+                return Err(Error::InvalidInput("import target is not empty".into()));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
 }
 
 fn normalize_archive_path(path: &Path) -> Result<PathBuf> {
@@ -381,21 +406,6 @@ fn append_dir<W: Write>(archive: &mut Builder<W>, dir: &Path, rel: &str) -> Resu
     Ok(())
 }
 
-fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for ent in fs::read_dir(src)? {
-        let ent = ent?;
-        let from = ent.path();
-        let to = dst.join(ent.file_name());
-        if from.is_dir() {
-            copy_dir_all(&from, &to)?;
-        } else if from.is_file() {
-            fs::copy(&from, &to)?;
-        }
-    }
-    Ok(())
-}
-
 fn set_dir_private(path: &Path) -> Result<()> {
     private_fs().ensure_private_dir(path)
 }
@@ -415,6 +425,7 @@ mod tests {
     fn export_import_roundtrip_excludes_runtime() {
         let a = tempdir().unwrap();
         let b = tempdir().unwrap();
+        private_fs().ensure_private_dir(b.path()).unwrap();
         let va = Vault::new(SmPaths::from_root(a.path()));
         va.init("migrate-pass").unwrap();
         va.set("ssh/prod", SecretKind::Password, "hunter2".into())
@@ -499,9 +510,115 @@ mod tests {
     }
 
     #[test]
+    fn import_rejects_permission_abnormal_core_without_rewriting_it() {
+        let source = tempdir().unwrap();
+        let destination = tempdir().unwrap();
+        private_fs().ensure_private_dir(destination.path()).unwrap();
+        let source_vault = Vault::new(SmPaths::from_root(source.path()));
+        source_vault.init("migrate-pass").unwrap();
+        let package = source.path().join("backup.tgz");
+        export_vault(source_vault.paths(), &package).unwrap();
+
+        let target = SmPaths::from_root(destination.path());
+        private_fs()
+            .ensure_private_dir(&target.vault_dir())
+            .unwrap();
+        let original = b"pre-existing insecure manifest";
+        fs::write(target.manifest(), original).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(target.manifest(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        assert!(matches!(
+            import_vault(&target, &package),
+            Err(Error::AlreadyInitialized)
+        ));
+        assert_eq!(fs::read(target.manifest()).unwrap(), original);
+        assert!(!target.master_wrap().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_rejects_permission_abnormal_vault_without_rewriting_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let source = tempdir().unwrap();
+        let destination = tempdir().unwrap();
+        private_fs().ensure_private_dir(destination.path()).unwrap();
+        let source_vault = Vault::new(SmPaths::from_root(source.path()));
+        source_vault.init("migrate-pass").unwrap();
+        let package = source.path().join("backup.tgz");
+        export_vault(source_vault.paths(), &package).unwrap();
+
+        let target = SmPaths::from_root(destination.path());
+        fs::set_permissions(target.root(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(matches!(
+            import_vault(&target, &package),
+            Err(Error::InvalidInput(message))
+                if message.contains("private directory permissions are too broad")
+        ));
+        assert_eq!(
+            fs::metadata(target.root()).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(!target.manifest().exists());
+    }
+
+    #[test]
+    fn import_rejects_incomplete_core_without_rewriting_it() {
+        let source = tempdir().unwrap();
+        let destination = tempdir().unwrap();
+        private_fs().ensure_private_dir(destination.path()).unwrap();
+        let source_vault = Vault::new(SmPaths::from_root(source.path()));
+        source_vault.init("migrate-pass").unwrap();
+        let package = source.path().join("backup.tgz");
+        export_vault(source_vault.paths(), &package).unwrap();
+
+        let target = SmPaths::from_root(destination.path());
+        private_fs()
+            .ensure_private_dir(&target.vault_dir())
+            .unwrap();
+        let original = b"pre-existing incomplete master wrap";
+        fs::write(target.master_wrap(), original).unwrap();
+
+        assert!(matches!(
+            import_vault(&target, &package),
+            Err(Error::AlreadyInitialized)
+        ));
+        assert_eq!(fs::read(target.master_wrap()).unwrap(), original);
+        assert!(!target.manifest().exists());
+    }
+
+    #[test]
+    fn import_rejects_non_empty_target_without_rewriting_it() {
+        let source = tempdir().unwrap();
+        let destination = tempdir().unwrap();
+        private_fs().ensure_private_dir(destination.path()).unwrap();
+        let source_vault = Vault::new(SmPaths::from_root(source.path()));
+        source_vault.init("migrate-pass").unwrap();
+        let package = source.path().join("backup.tgz");
+        export_vault(source_vault.paths(), &package).unwrap();
+
+        let target = SmPaths::from_root(destination.path());
+        let sentinel = target.root().join("keep.me");
+        fs::write(&sentinel, b"unrelated target data").unwrap();
+
+        assert!(matches!(
+            import_vault(&target, &package),
+            Err(Error::InvalidInput(message)) if message == "import target is not empty"
+        ));
+        assert_eq!(fs::read(&sentinel).unwrap(), b"unrelated target data");
+        assert!(!target.manifest().exists());
+    }
+
+    #[test]
     fn import_does_not_delete_unowned_fixed_stage_directory() {
         let source = tempdir().unwrap();
         let destination = tempdir().unwrap();
+        private_fs().ensure_private_dir(destination.path()).unwrap();
         let source_vault = Vault::new(SmPaths::from_root(source.path()));
         source_vault.init("migrate-pass").unwrap();
         let package = source.path().join("backup.tgz");

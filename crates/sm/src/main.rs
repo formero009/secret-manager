@@ -21,6 +21,7 @@ use sm_rpc::{
     UnlockParams, UseHttpParams, UseHttpResult, UseRunParams, UseRunResult, UseSshAuth,
     UseSshParams, UseSshResult, UseTransferParams, UseTransferResult,
 };
+use zeroize::Zeroizing;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -680,14 +681,14 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 }
             }
             Commands::Set { name, kind } => {
-                let value = read_secret_value()?;
+                let mut value = read_secret_value(kind.into())?;
                 let res: SecretSetResult = client
                     .call(
                         "secret.set",
                         serde_json::to_value(SecretSetParams {
                             name: name.clone(),
                             kind: kind.into(),
-                            value,
+                            value: std::mem::take(&mut *value),
                         })?,
                     )
                     .await?;
@@ -1299,8 +1300,8 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
             }
         }
         Commands::Set { name, kind } => {
-            let value = read_secret_value()?;
-            let meta = vault.set(&name, kind.into(), value)?;
+            let mut value = read_secret_value(kind.into())?;
+            let meta = vault.set(&name, kind.into(), std::mem::take(&mut *value))?;
             println!("stored {} ({}) id={}", meta.name, meta.kind, meta.id);
         }
         Commands::Get { name } => {
@@ -1389,24 +1390,33 @@ fn resolve_password(
     Ok(p1)
 }
 
-fn read_secret_value() -> anyhow::Result<String> {
+fn read_secret_value(kind: SecretKind) -> anyhow::Result<Zeroizing<String>> {
     if io::stdin().is_terminal() {
         eprint!("Enter secret value (input hidden): ");
         let _ = io::stderr().flush();
-        let v = rpassword::prompt_password("")?;
-        if v.is_empty() {
-            anyhow::bail!(sm_core::Error::InvalidInput(
-                "secret value must not be empty".into()
-            ));
-        }
-        return Ok(v);
+        let v = Zeroizing::new(rpassword::prompt_password("")?);
+        return normalize_secret_value(kind, v);
     }
-    let mut buf = String::new();
+    let mut buf = Zeroizing::new(String::new());
     io::stdin().read_to_string(&mut buf)?;
-    if buf.ends_with("\r\n") {
-        buf.truncate(buf.len() - 2);
-    } else if buf.ends_with('\n') {
-        buf.pop();
+    normalize_secret_value(kind, buf)
+}
+
+fn normalize_secret_value(
+    kind: SecretKind,
+    mut buf: Zeroizing<String>,
+) -> anyhow::Result<Zeroizing<String>> {
+    // A private key is a file-shaped secret: its final newline is part of the
+    // OpenSSH encoding and removing it makes some OpenSSH versions reject the
+    // key with "error in libcrypto".  Line-oriented scalar secrets retain the
+    // historical single trailing-line-ending convenience.
+    if kind != SecretKind::PrivateKey {
+        if buf.ends_with("\r\n") {
+            let len = buf.len();
+            buf.truncate(len - 2);
+        } else if buf.ends_with('\n') {
+            buf.pop();
+        }
     }
     if buf.is_empty() {
         anyhow::bail!(sm_core::Error::InvalidInput(
@@ -1419,3 +1429,25 @@ fn read_secret_value() -> anyhow::Result<String> {
 // silence unused import in some cfgs
 #[allow(dead_code)]
 fn _touch_describe(_: SecretDescribeResult) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_key_input_preserves_terminal_newline() {
+        let input = Zeroizing::new(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n-----END OPENSSH PRIVATE KEY-----\n"
+                .to_owned(),
+        );
+        let output = normalize_secret_value(SecretKind::PrivateKey, input).unwrap();
+        assert!(output.ends_with("-----END OPENSSH PRIVATE KEY-----\n"));
+    }
+
+    #[test]
+    fn line_secret_input_removes_one_terminal_newline() {
+        let input = Zeroizing::new("fixture-secret\r\n".to_owned());
+        let output = normalize_secret_value(SecretKind::Token, input).unwrap();
+        assert_eq!(&*output, "fixture-secret");
+    }
+}

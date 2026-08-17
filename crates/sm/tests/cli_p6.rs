@@ -33,7 +33,8 @@ fn extract_recovery(stdout: &str) -> String {
 #[test]
 fn export_import_new_home_unlock_list_get() {
     let a = tempdir().unwrap();
-    let b = tempdir().unwrap();
+    let b_parent = tempdir().unwrap();
+    let b = b_parent.path().join("home");
     let pack = a.path().join("backup.tgz");
 
     sm().env("SM_HOME", a.path())
@@ -91,7 +92,7 @@ fn export_import_new_home_unlock_list_get() {
     assert!(!listing.contains("human.token"));
 
     // Import into empty home.
-    sm().env("SM_HOME", b.path())
+    sm().env("SM_HOME", &b)
         .args(["migrate", "import"])
         .arg(&pack)
         .assert()
@@ -99,42 +100,42 @@ fn export_import_new_home_unlock_list_get() {
         .stdout(predicate::str::contains("locked"));
 
     // Import must not carry over source session/socket.
-    assert!(!b.path().join("runtime/session").is_file());
-    assert!(!b.path().join("runtime/smd.sock").is_file());
+    assert!(!b.join("runtime/session").is_file());
+    assert!(!b.join("runtime/smd.sock").is_file());
 
     // Still locked until unlock.
-    sm().env("SM_HOME", b.path())
+    sm().env("SM_HOME", &b)
         .args(["get", "ssh/prod"])
         .assert()
         .failure();
 
-    sm().env("SM_HOME", b.path())
+    sm().env("SM_HOME", &b)
         .env("SM_PASSWORD", "p6-pass-xyz")
         .arg("unlock")
         .assert()
         .success();
 
-    sm().env("SM_HOME", b.path())
+    sm().env("SM_HOME", &b)
         .arg("list")
         .assert()
         .success()
         .stdout(predicate::str::contains("ssh/prod"))
         .stdout(predicate::str::contains("api/tok"));
 
-    sm().env("SM_HOME", b.path())
+    sm().env("SM_HOME", &b)
         .args(["get", "ssh/prod"])
         .assert()
         .success()
         .stdout(predicate::eq("super-secret-p6"));
 
-    sm().env("SM_HOME", b.path())
+    sm().env("SM_HOME", &b)
         .args(["get", "api/tok"])
         .assert()
         .success()
         .stdout(predicate::eq("tok_p6_value"));
 
     // Socket still absent (only session created by unlock).
-    assert!(!b.path().join("runtime/smd.sock").is_file());
+    assert!(!b.join("runtime/smd.sock").is_file());
 }
 
 #[test]

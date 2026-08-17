@@ -51,7 +51,7 @@ DoD：
 
 目标：把 Unix 特有逻辑收口到平台 adapter，并让 Linux 达到与 macOS 相同的非迁移业务能力。
 
-状态：已完成（修复后复验通过）。
+状态：已完成（二轮修复后复验通过，2026-08-17）。
 
 交付：
 
@@ -69,6 +69,10 @@ DoD：
 - [x] Linux SSH 直连+jumps、transfer put/get、run、HTTP、profile/config、policy、audit 通过；
 - [x] 无新增 secret 日志、argv、RPC 或临时路径泄漏；
 - [x] macOS 行为和现有 vault 格式无回归。
+
+二轮复验：Linux Docker 验收同时通过 root 与非 root 用户场景；验收环境固定包含
+OpenSSH client/server 和 SFTP subsystem，覆盖真实私钥、混合认证、Agent RPC/MCP
+transfer、超大小限制及响应无文件正文。
 
 ## PM2 / P10：Windows 对齐
 

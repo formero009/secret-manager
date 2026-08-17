@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +58,24 @@ pub enum SecretPayload {
     Blob {
         value: String,
     },
+}
+
+impl Drop for SecretPayload {
+    fn drop(&mut self) {
+        match self {
+            Self::Password { value } | Self::Token { value } | Self::Blob { value } => {
+                value.zeroize();
+            }
+            Self::PrivateKey {
+                value, passphrase, ..
+            } => {
+                value.zeroize();
+                if let Some(passphrase) = passphrase {
+                    passphrase.zeroize();
+                }
+            }
+        }
+    }
 }
 
 impl SecretPayload {

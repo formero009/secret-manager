@@ -29,10 +29,10 @@ use sm_rpc::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::auth_tokens::{ensure_tokens, verify_token};
-use crate::platform::rpc_transport::{RpcListener, RpcStream};
+use crate::platform::rpc_transport::{RpcListener, RpcStream, ServerIdentity};
 use crate::platform::{
     local_rpc_transport, process_control, validate_server_identity, LocalRpcTransport,
 };
@@ -110,7 +110,7 @@ async fn handle_connection(
     let mut principal: Option<Principal> = None;
 
     loop {
-        let mut line = String::new();
+        let mut line = Zeroizing::new(String::new());
         let n = reader.read_line(&mut line).await?;
         if n == 0 {
             break;
@@ -134,7 +134,7 @@ async fn handle_connection(
 }
 
 async fn write_resp(stream: &mut RpcStream, resp: &JsonRpcResponse) -> anyhow::Result<()> {
-    let mut s = serde_json::to_string(resp)?;
+    let mut s = Zeroizing::new(serde_json::to_string(resp)?);
     s.push('\n');
     stream.write_all(s.as_bytes()).await?;
     stream.flush().await?;
@@ -144,13 +144,14 @@ async fn write_resp(stream: &mut RpcStream, resp: &JsonRpcResponse) -> anyhow::R
 async fn dispatch(
     state: &Arc<Mutex<DaemonState>>,
     principal: &mut Option<Principal>,
-    req: JsonRpcRequest,
+    mut req: JsonRpcRequest,
 ) -> JsonRpcResponse {
     let id = req.id.clone();
 
     // hello establishes principal
     if req.method == "rpc.hello" {
-        return match handle_hello(state, principal, req.params).await {
+        let params = std::mem::take(&mut req.params);
+        return match handle_hello(state, principal, params).await {
             Ok(v) => JsonRpcResponse::success(id, v),
             Err(e) => JsonRpcResponse::failure(id, &e),
         };
@@ -176,7 +177,8 @@ async fn dispatch(
         );
     }
 
-    match handle_method(state, p, method, req.params).await {
+    let params = std::mem::take(&mut req.params);
+    match handle_method(state, p, method, params).await {
         Ok(v) => JsonRpcResponse::success(id, v),
         Err(e) => JsonRpcResponse::failure(id, &e),
     }
@@ -1415,16 +1417,83 @@ pub fn daemon_status(paths: &SmPaths) -> String {
 }
 
 pub fn stop_daemon(paths: &SmPaths) -> anyhow::Result<()> {
-    let pid_path = paths.pid_file();
-    if let Ok(s) = fs::read_to_string(&pid_path) {
-        let pid = s.trim().parse::<i32>().context("invalid daemon pid file")?;
-        let expected = process_control().current_executable_identity()?;
-        process_control().terminate(pid, &expected, std::time::Duration::from_secs(3))?;
-    }
     let sock = paths.socket_path();
-    let _ = local_rpc_transport().remove(&sock);
-    let _ = private_fs().remove_private(&pid_path);
+    let pid_path = paths.pid_file();
+    let peer = inspect_active_daemon_peer(paths)?;
+
+    let Some(peer) = peer else {
+        // With no live RPC peer there is no daemon identity to authorize a
+        // signal against.  Clean only stale bookkeeping; never kill a PID
+        // merely because it appears in smd.pid.
+        let _ = local_rpc_transport().remove(&sock);
+        let _ = private_fs().remove_private(&pid_path);
+        return Ok(());
+    };
+
+    let pid_text = fs::read_to_string(&pid_path)
+        .map_err(|_| anyhow!("active daemon socket has no PID file; refusing cleanup"))?;
+    let pid = pid_text
+        .trim()
+        .parse::<i32>()
+        .context("invalid daemon pid file")?;
+    if pid != peer.pid {
+        anyhow::bail!(
+            "daemon PID file does not match RPC socket peer (file {pid}, peer {})",
+            peer.pid
+        );
+    }
+
+    // The peer identity was validated by the RPC handshake and is the only
+    // identity allowed to receive the termination signal.  ProcessControl
+    // performs a final identity check immediately before each signal.
+    process_control().terminate(
+        peer.pid,
+        &peer.executable,
+        std::time::Duration::from_secs(3),
+    )?;
+    local_rpc_transport().remove(&sock)?;
+    private_fs().remove_private(&pid_path)?;
     Ok(())
+}
+
+fn inspect_active_daemon_peer(paths: &SmPaths) -> anyhow::Result<Option<ServerIdentity>> {
+    let sock = paths.socket_path();
+    if !sock.exists() {
+        return Ok(None);
+    }
+
+    let transport = local_rpc_transport();
+    let identity = match transport.probe(&sock) {
+        Ok(identity) => identity,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => {
+            return Err(anyhow!(
+                "unable to inspect RPC socket peer {}: {error}",
+                sock.display()
+            ));
+        }
+    };
+    let expected = process_control().current_executable_identity()?;
+    validate_server_identity(&identity, &expected)
+        .map_err(|error| anyhow!("RPC socket peer identity rejected: {error}"))?;
+
+    // A same-binary process can own a Unix socket without being an sm daemon.
+    // Require the daemon RPC contract before allowing stop to signal it.
+    let token = crate::auth_tokens::read_token(&paths.agent_token_file())
+        .context("active RPC socket has no readable agent token")?;
+    crate::rpc_client::probe_compatible_daemon(&sock, Principal::Agent, token.as_str())
+        .context("active RPC socket is not a compatible sm daemon")?;
+    Ok(Some(identity))
 }
 
 #[allow(dead_code)]
@@ -1441,7 +1510,10 @@ fn _kind_touch(k: SecretKind) -> SecretKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
     use std::process::Command;
+    use std::thread;
+    use std::time::Duration;
 
     #[cfg(unix)]
     #[test]
@@ -1464,7 +1536,7 @@ mod tests {
         }
         let _ = child.wait();
 
-        assert!(result.is_err());
+        assert!(result.is_ok());
         assert!(alive, "stop_daemon terminated an unrelated process");
     }
 
@@ -1483,5 +1555,159 @@ mod tests {
 
         stop_daemon(&paths).unwrap();
         assert!(!paths.pid_file().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_refuses_active_socket_when_pid_file_is_missing() {
+        let _test_guard = crate::platform::process::PROCESS_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SmPaths::from_root(dir.path().join("home"));
+        private_fs()
+            .ensure_private_dir(&paths.runtime_dir())
+            .unwrap();
+        let (mut child, stop_file) = start_same_binary_socket_worker(dir.path(), &paths);
+
+        let result = stop_daemon(&paths);
+        assert!(result.is_err());
+        assert!(paths.socket_path().exists());
+        assert!(child.try_wait().unwrap().is_none());
+
+        finish_same_binary_socket_worker(&mut child, &stop_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_refuses_active_socket_when_pid_file_does_not_match_peer() {
+        let _test_guard = crate::platform::process::PROCESS_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SmPaths::from_root(dir.path().join("home"));
+        private_fs()
+            .ensure_private_dir(&paths.runtime_dir())
+            .unwrap();
+        let (mut child, stop_file) = start_same_binary_socket_worker(dir.path(), &paths);
+        private_fs()
+            .atomic_write_private(
+                &paths.pid_file(),
+                format!("{}\n", child.id().saturating_add(1)).as_bytes(),
+            )
+            .unwrap();
+
+        let result = stop_daemon(&paths);
+        assert!(result.is_err());
+        assert!(paths.socket_path().exists());
+        assert!(child.try_wait().unwrap().is_none());
+
+        finish_same_binary_socket_worker(&mut child, &stop_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_does_not_kill_same_binary_non_daemon_socket_peer() {
+        let _test_guard = crate::platform::process::PROCESS_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SmPaths::from_root(dir.path().join("home"));
+        private_fs()
+            .ensure_private_dir(&paths.runtime_dir())
+            .unwrap();
+        crate::auth_tokens::ensure_tokens(&paths).unwrap();
+        let (mut child, stop_file) = start_same_binary_socket_worker(dir.path(), &paths);
+        private_fs()
+            .atomic_write_private(&paths.pid_file(), format!("{}\n", child.id()).as_bytes())
+            .unwrap();
+
+        let result = stop_daemon(&paths);
+        assert!(result.is_err());
+        assert!(paths.socket_path().exists());
+        assert!(child.try_wait().unwrap().is_none());
+
+        finish_same_binary_socket_worker(&mut child, &stop_file);
+    }
+
+    #[cfg(unix)]
+    fn start_same_binary_socket_worker(
+        parent: &std::path::Path,
+        paths: &SmPaths,
+    ) -> (std::process::Child, std::path::PathBuf) {
+        let ready = parent.join(format!("ready-{}", std::process::id()));
+        let stop = parent.join(format!("stop-{}", std::process::id()));
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "daemon::tests::same_binary_socket_worker",
+                "--nocapture",
+            ])
+            .env("SM_TEST_SOCKET", paths.socket_path())
+            .env("SM_TEST_SOCKET_READY", &ready)
+            .env("SM_TEST_SOCKET_STOP", &stop)
+            .spawn()
+            .unwrap();
+
+        for _ in 0..300 {
+            if ready.exists() {
+                return (child, stop);
+            }
+            if child.try_wait().unwrap().is_some() {
+                panic!("same-binary socket worker exited before becoming ready");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("same-binary socket worker did not become ready");
+    }
+
+    #[cfg(unix)]
+    fn finish_same_binary_socket_worker(child: &mut std::process::Child, stop: &std::path::Path) {
+        let _ = std::fs::write(stop, b"stop");
+        for _ in 0..100 {
+            if child.try_wait().unwrap().is_some() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_binary_socket_worker() {
+        let (Ok(socket), Ok(ready), Ok(stop)) = (
+            std::env::var("SM_TEST_SOCKET"),
+            std::env::var("SM_TEST_SOCKET_READY"),
+            std::env::var("SM_TEST_SOCKET_STOP"),
+        ) else {
+            return;
+        };
+
+        let socket = std::path::PathBuf::from(socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        private_fs().set_private_endpoint(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::fs::write(ready, b"ready").unwrap();
+
+        loop {
+            if std::path::Path::new(&stop).exists() {
+                break;
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut first_byte = [0u8; 1];
+                    let read = stream.read(&mut first_byte).unwrap_or(0);
+                    if read > 0 {
+                        let _ = stream.write_all(
+                            br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"not a daemon"}}
+"#,
+                        );
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = std::fs::remove_file(socket);
     }
 }

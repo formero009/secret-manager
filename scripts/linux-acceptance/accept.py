@@ -51,13 +51,21 @@ def fail(message: str) -> None:
 
 
 class Acceptance:
-    def __init__(self, sm: Path, home: Path, known_hosts: Path) -> None:
+    def __init__(self, sm: Path, home: Path, known_hosts: Path, client_key: Path) -> None:
         self.sm = sm
         self.home = home
         self.known_hosts = known_hosts
+        self.client_key = client_key
+        self.private_key = client_key.read_text(encoding="utf-8")
         self.work = home.parent / "acceptance-work"
         self.work.mkdir(parents=True, exist_ok=True)
-        self.secrets = (VAULT_PASSWORD, TARGET_PASSWORD, JUMP_PASSWORD, TOKEN_VALUE)
+        self.secrets = (
+            VAULT_PASSWORD,
+            TARGET_PASSWORD,
+            JUMP_PASSWORD,
+            TOKEN_VALUE,
+            self.private_key,
+        )
         self.base_env = os.environ.copy()
         self.base_env.pop("SM_AGENT_TOKEN", None)
         self.base_env.pop("SM_PASSWORD", None)
@@ -104,6 +112,11 @@ class Acceptance:
         encoded = value if isinstance(value, str) else json.dumps(value, sort_keys=True)
         if any(secret in encoded for secret in self.secrets):
             fail("secret appeared in an agent-visible result")
+
+    def assert_response_excludes(self, value: Any, file_body: str) -> None:
+        encoded = value if isinstance(value, str) else json.dumps(value, sort_keys=True)
+        if file_body in encoded:
+            fail("file body appeared in an RPC or MCP response")
 
     def safe_diagnostic(self, value: str) -> str:
         for secret in self.secrets:
@@ -267,12 +280,25 @@ class Acceptance:
             input_text=TOKEN_VALUE + "\n",
             extra_env={"SM_NO_DAEMON": "1"},
         )
+        self.run_sm(
+            ["set", "ssh/target-key", "--kind", "private_key"],
+            input_text=self.private_key,
+            extra_env={"SM_NO_DAEMON": "1"},
+        )
 
         # Human get is permitted, but its plaintext is only held in this
         # process and is never printed by the harness.
         human_get = self.run_sm(["get", "api/token"], extra_env={"SM_NO_DAEMON": "1"})
         if TOKEN_VALUE not in human_get.stdout:
             fail("human secret.get did not return the secret")
+
+        # Keep the acceptance transfer small while exercising both put and get
+        # policy rejection paths without allocating a 100 MiB fixture.
+        policy_path = self.home / "vault" / "policy.json"
+        policy = json.loads(policy_path.read_text(encoding="utf-8"))
+        policy["transfer"]["max_bytes_human"] = 64
+        policy["transfer"]["max_bytes_agent"] = 64
+        policy_path.write_text(json.dumps(policy), encoding="utf-8")
 
         profile_dir = self.work / "profiles"
         profile_dir.mkdir(parents=True, exist_ok=True)
@@ -291,7 +317,7 @@ class Acceptance:
             "host": "127.0.0.1",
             "port": 2223,
             "user": "target",
-            "auth": {"type": "password", "secret": "ssh/target"},
+            "auth": {"type": "private_key", "secret": "ssh/target-key"},
             "jumps": [
                 {
                     "host": "127.0.0.1",
@@ -300,6 +326,15 @@ class Acceptance:
                     "auth": {"type": "password", "secret": "ssh/jump"},
                 }
             ],
+            "options": {"strict_host_key_checking": "accept-new"},
+        }
+        direct_key_profile = {
+            "name": "direct-key",
+            "action": "ssh",
+            "host": "127.0.0.1",
+            "port": 2223,
+            "user": "target",
+            "auth": {"type": "private_key", "secret": "ssh/target-key"},
             "options": {"strict_host_key_checking": "accept-new"},
         }
         config_profile = {
@@ -318,6 +353,7 @@ class Acceptance:
         for name, document in (
             ("direct", direct_profile),
             ("jumped", jumped_profile),
+            ("direct-key", direct_key_profile),
             ("config.json", config_profile),
         ):
             path = profile_dir / f"{name}.json"
@@ -332,6 +368,11 @@ class Acceptance:
         human_ssh = self.run_sm(["ssh", "--profile", "direct", "--", "printf", "human-ok"])
         if "human-ok" not in human_ssh.stdout:
             fail("human SSH action failed")
+        human_key_ssh = self.run_sm(
+            ["ssh", "--profile", "direct-key", "--", "printf", "human-key-ok"]
+        )
+        if "human-key-ok" not in human_key_ssh.stdout:
+            fail("human private-key SSH action failed")
         human_run = self.run_sm(["run", "--", "printf", "human-run"])
         if "human-run" not in human_run.stdout:
             fail("human run action failed")
@@ -406,6 +447,14 @@ class Acceptance:
             if jumped["result"]["exit_code"] != 0 or "jump-ok" not in jumped["result"]["stdout"]:
                 fail("ProxyJump SSH action failed")
 
+            direct_key = self.rpc_ok(
+                "agent",
+                "use.ssh",
+                {"profile": "direct-key", "command": ["printf", "direct-key-ok"]},
+            )
+            if direct_key["result"]["exit_code"] != 0 or "direct-key-ok" not in direct_key["result"]["stdout"]:
+                fail("agent private-key SSH action failed")
+
             human_local = self.work / "human-put.txt"
             human_local.write_text("human-transfer", encoding="utf-8")
             self.run_sm(
@@ -421,8 +470,59 @@ class Acceptance:
                 ]
             )
 
+            # Agent transfer direct (real private key) and through one jump
+            # both return metadata only; neither RPC response may contain the
+            # transferred file body.
+            direct_body = "direct-agent-transfer-content"
+            direct_local = self.work / "direct-agent-put.txt"
+            direct_local.write_text(direct_body, encoding="utf-8")
+            direct_put = self.rpc_ok(
+                "agent",
+                "use.transfer",
+                {
+                    "direction": "put",
+                    "profile": "direct-key",
+                    "local_path": str(direct_local),
+                    "remote_path": "/tmp/pm1-direct-agent-put.txt",
+                },
+            )
+            if direct_put["result"]["bytes"] != direct_local.stat().st_size:
+                fail("direct agent transfer put returned the wrong size")
+            self.assert_response_excludes(direct_put, direct_body)
+
+            direct_get_body = "direct-agent-get-content"
+            direct_seed = self.rpc_ok(
+                "agent",
+                "use.ssh",
+                {
+                    "profile": "direct-key",
+                    "command": [
+                        "sh",
+                        "-c",
+                        f"printf '%s' {direct_get_body} > /tmp/pm1-direct-agent-source.txt",
+                    ],
+                },
+            )
+            if direct_seed["result"]["exit_code"] != 0:
+                fail("direct private-key transfer fixture could not be created")
+            direct_get_local = self.work / "direct-agent-get.txt"
+            direct_get = self.rpc_ok(
+                "agent",
+                "use.transfer",
+                {
+                    "direction": "get",
+                    "profile": "direct-key",
+                    "local_path": str(direct_get_local),
+                    "remote_path": "/tmp/pm1-direct-agent-source.txt",
+                },
+            )
+            if direct_get_local.read_text(encoding="utf-8") != direct_get_body:
+                fail("direct agent transfer get did not preserve the file")
+            self.assert_response_excludes(direct_get, direct_get_body)
+
+            rpc_body = "jumped-agent-transfer-content"
             rpc_local = self.work / "rpc-put.txt"
-            rpc_local.write_text("rpc-transfer", encoding="utf-8")
+            rpc_local.write_text(rpc_body, encoding="utf-8")
             rpc_put = self.rpc_ok(
                 "agent",
                 "use.transfer",
@@ -435,8 +535,9 @@ class Acceptance:
             )
             if rpc_put["result"]["bytes"] != rpc_local.stat().st_size:
                 fail("agent RPC transfer put returned the wrong size")
-            self.assert_clean(rpc_put)
+            self.assert_response_excludes(rpc_put, rpc_body)
 
+            jumped_get_body = "jumped-agent-get-content"
             remote_seed = self.rpc_ok(
                 "agent",
                 "use.ssh",
@@ -445,13 +546,43 @@ class Acceptance:
                     "command": [
                         "sh",
                         "-c",
-                        "printf '%s' mcp-transfer > /tmp/pm1-mcp-source.txt",
+                        f"printf '%s' {jumped_get_body} > /tmp/pm1-jumped-source.txt",
                     ],
                 },
             )
             if remote_seed["result"]["exit_code"] != 0:
                 fail("remote transfer fixture could not be created")
 
+            jumped_get_local = self.work / "jumped-get.txt"
+            jumped_get = self.rpc_ok(
+                "agent",
+                "use.transfer",
+                {
+                    "direction": "get",
+                    "profile": "jumped",
+                    "local_path": str(jumped_get_local),
+                    "remote_path": "/tmp/pm1-jumped-source.txt",
+                },
+            )
+            if jumped_get_local.read_text(encoding="utf-8") != jumped_get_body:
+                fail("one-hop agent transfer get did not preserve the file")
+            self.assert_response_excludes(jumped_get, jumped_get_body)
+
+            mcp_body = "mcp-transfer-content"
+            mcp_seed = self.rpc_ok(
+                "agent",
+                "use.ssh",
+                {
+                    "profile": "jumped",
+                    "command": [
+                        "sh",
+                        "-c",
+                        f"printf '%s' {mcp_body} > /tmp/pm1-mcp-source.txt",
+                    ],
+                },
+            )
+            if mcp_seed["result"]["exit_code"] != 0:
+                fail("MCP transfer fixture could not be created")
             mcp_local = self.work / "mcp-get.txt"
             mcp_result = self.mcp_transfer(
                 {
@@ -461,9 +592,50 @@ class Acceptance:
                     "remote_path": "/tmp/pm1-mcp-source.txt",
                 }
             )
-            if not mcp_local.is_file() or mcp_local.read_text(encoding="utf-8") != "mcp-transfer":
+            if not mcp_local.is_file() or mcp_local.read_text(encoding="utf-8") != mcp_body:
                 fail("MCP transfer get did not create the local file")
-            self.assert_clean(mcp_result)
+            self.assert_response_excludes(mcp_result, mcp_body)
+
+            oversized_body = "x" * 65
+            oversized_put_local = self.work / "oversized-put.txt"
+            oversized_put_local.write_text(oversized_body, encoding="utf-8")
+            oversized_put = self.rpc_raw(
+                "agent",
+                "use.transfer",
+                {
+                    "direction": "put",
+                    "profile": "direct-key",
+                    "local_path": str(oversized_put_local),
+                    "remote_path": "/tmp/pm1-oversized-put.txt",
+                },
+            )
+            if oversized_put.get("error", {}).get("data", {}).get("sm_code") != "policy_denied":
+                fail("agent transfer put over the size limit was accepted")
+            self.assert_response_excludes(oversized_put, oversized_body)
+
+            oversized_seed = self.rpc_ok(
+                "agent",
+                "use.ssh",
+                {
+                    "profile": "direct-key",
+                    "command": ["truncate", "-s", "65", "/tmp/pm1-oversized-get.txt"],
+                },
+            )
+            if oversized_seed["result"]["exit_code"] != 0:
+                fail("oversized get fixture could not be created")
+            oversized_get = self.rpc_raw(
+                "agent",
+                "use.transfer",
+                {
+                    "direction": "get",
+                    "profile": "direct-key",
+                    "local_path": str(self.work / "oversized-get.txt"),
+                    "remote_path": "/tmp/pm1-oversized-get.txt",
+                },
+            )
+            if oversized_get.get("error", {}).get("data", {}).get("sm_code") != "policy_denied":
+                fail("agent transfer get over the size limit was accepted")
+            self.assert_response_excludes(oversized_get, oversized_body)
 
             invalid_path = self.rpc_raw(
                 "agent",
@@ -498,14 +670,20 @@ def main() -> int:
     parser.add_argument("--sm", type=Path, required=True)
     parser.add_argument("--home", type=Path, required=True)
     parser.add_argument("--known-hosts", type=Path, required=True)
+    parser.add_argument("--client-key", type=Path, required=True)
+    parser.add_argument(
+        "--non-root",
+        action="store_true",
+        help="run the same acceptance as an unprivileged fixture user",
+    )
     args = parser.parse_args()
-    acceptance = Acceptance(args.sm, args.home, args.known_hosts)
+    acceptance = Acceptance(args.sm, args.home, args.known_hosts, args.client_key)
     try:
         acceptance.run()
     except Exception as exc:  # noqa: BLE001 - keep failure output secret-free
         print(f"Linux PM1 acceptance failed: {exc}", file=sys.stderr)
         return 1
-    print("Linux PM1 acceptance passed")
+    print("Linux PM1 acceptance passed" + (" (non-root)" if args.non_root else ""))
     return 0
 
 

@@ -452,6 +452,12 @@ Daemon、RPC、agent、run/ssh/http、migrate 包（可先手动拷目录验证�
 - [x] 核心调用方不再直接依赖 Unix socket、mode 或 signal
 - [x] macOS 现有 vault 与行为无回归
 
+PM1 二轮复验记录（2026-08-17）：`cargo fmt --all -- --check`、
+`cargo clippy --all-targets -- -D warnings`、临时 `SM_HOME` 下的 `cargo test`、
+`cargo build` 及包含 OpenSSH client/server/SFTP 的 Docker Linux 验收均通过；Linux
+验收覆盖 root 与非 root 用户、真实私钥直连、密码跳板加私钥目标、Agent RPC/MCP
+transfer 直连与一跳、超大小限制和无正文回传断言。
+
 完整任务与测试见平台实施方案 PM1。
 
 ---

@@ -4,6 +4,7 @@ use chrono::Utc;
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::crypto::{decrypt_entry, encrypt_entry, MasterKey, MasterWrap, RecoveryKey};
 use crate::error::{Error, Result};
@@ -63,11 +64,16 @@ impl Vault {
 
     /// Initialize vault. Returns recovery key base32 (show once).
     pub fn init(&self, password: &str) -> Result<String> {
-        if self.paths.has_core_files() {
-            return Err(Error::AlreadyInitialized);
-        }
         if password.is_empty() {
             return Err(Error::InvalidInput("password must not be empty".into()));
+        }
+
+        // The root may not exist yet, so the initialization lock lives beside
+        // it.  Re-check core files only after acquiring the cross-process lock
+        // so concurrent initializers cannot both pass the precondition.
+        let _init_lock = private_fs().acquire_lock(&self.paths.init_lock_file())?;
+        if self.paths.has_core_files() {
+            return Err(Error::AlreadyInitialized);
         }
 
         // Restrictive permissions on the complete private layout.
@@ -181,8 +187,10 @@ impl Vault {
 
         let now = Utc::now();
         let payload = SecretPayload::from_kind_and_value(kind, value);
-        let payload_bytes = serde_json::to_vec(&payload)
-            .map_err(|e| Error::Internal(format!("serialize payload: {e}")))?;
+        let payload_bytes = Zeroizing::new(
+            serde_json::to_vec(&payload)
+                .map_err(|e| Error::Internal(format!("serialize payload: {e}")))?,
+        );
 
         let meta = if let Some(existing) = manifest.find_by_name_mut(name) {
             // Update in place
@@ -221,7 +229,7 @@ impl Vault {
         let entry_path = self.paths.entry_path(&meta.id);
         private_fs().validate_private_regular_file(&entry_path)?;
         let blob = fs::read(entry_path)?;
-        let pt = decrypt_entry(&master, &meta.id, &blob)?;
+        let pt = Zeroizing::new(decrypt_entry(&master, &meta.id, &blob)?);
         let payload: SecretPayload = serde_json::from_slice(&pt)
             .map_err(|e| Error::Crypto(format!("corrupt entry payload: {e}")))?;
         Ok(payload)
@@ -314,6 +322,9 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &std::path::Path) -> Result<T> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+    use std::thread;
+    use std::time::Duration;
 
     fn temp_vault() -> (tempfile::TempDir, Vault) {
         let dir = tempfile::tempdir().unwrap();
@@ -447,6 +458,71 @@ mod tests {
             0o644
         );
         assert!(!v.paths().master_wrap().exists());
+    }
+
+    #[test]
+    fn concurrent_init_has_one_winner_across_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home");
+        let gate = dir.path().join("start");
+        let result_a = dir.path().join("result-a");
+        let result_b = dir.path().join("result-b");
+        let exe = std::env::current_exe().unwrap();
+
+        let spawn_worker = |result: &std::path::Path| {
+            Command::new(&exe)
+                .args(["--exact", "vault::tests::init_worker", "--nocapture"])
+                .env("SM_TEST_INIT_ROOT", &root)
+                .env("SM_TEST_INIT_GATE", &gate)
+                .env("SM_TEST_INIT_RESULT", result)
+                .spawn()
+                .unwrap()
+        };
+
+        let mut worker_a = spawn_worker(&result_a);
+        let mut worker_b = spawn_worker(&result_b);
+        thread::sleep(Duration::from_millis(50));
+        fs::write(&gate, b"start").unwrap();
+
+        assert!(worker_a.wait().unwrap().success());
+        assert!(worker_b.wait().unwrap().success());
+        let outcomes = [
+            fs::read_to_string(&result_a).unwrap(),
+            fs::read_to_string(&result_b).unwrap(),
+        ];
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| outcome.trim() == "ok")
+                .count(),
+            1
+        );
+        assert!(outcomes
+            .iter()
+            .all(|outcome| matches!(outcome.trim(), "ok" | "already" | "locked")));
+        assert!(SmPaths::from_root(&root).is_initialized());
+    }
+
+    #[test]
+    fn init_worker() {
+        let (Ok(root), Ok(gate), Ok(result)) = (
+            std::env::var("SM_TEST_INIT_ROOT"),
+            std::env::var("SM_TEST_INIT_GATE"),
+            std::env::var("SM_TEST_INIT_RESULT"),
+        ) else {
+            return;
+        };
+
+        while !std::path::Path::new(&gate).exists() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let outcome = match Vault::new(SmPaths::from_root(root)).init("parallel-init") {
+            Ok(_) => "ok",
+            Err(Error::AlreadyInitialized) => "already",
+            Err(Error::Io(_)) => "locked",
+            Err(_) => "other",
+        };
+        fs::write(result, outcome).unwrap();
     }
 
     #[test]
