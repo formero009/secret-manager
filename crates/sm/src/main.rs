@@ -646,7 +646,8 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let mut client =
-            rpc_client::RpcClient::connect(&paths.socket_path(), Principal::Human, &token).await?;
+            rpc_client::RpcClient::connect(&paths.socket_path(), Principal::Human, token.as_str())
+                .await?;
         match command {
             Commands::Unlock { password } => {
                 let secret = resolve_password(password, "Password or recovery key: ", false)?;

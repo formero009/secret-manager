@@ -63,7 +63,7 @@ impl Vault {
 
     /// Initialize vault. Returns recovery key base32 (show once).
     pub fn init(&self, password: &str) -> Result<String> {
-        if self.is_initialized() {
+        if self.paths.has_core_files() {
             return Err(Error::AlreadyInitialized);
         }
         if password.is_empty() {
@@ -378,8 +378,75 @@ mod tests {
         assert!(matches!(v.get("ssh/prod"), Err(Error::NotFound(_))));
         assert_eq!(v.list().unwrap().len(), 1);
 
-        // double init fails
+        // double init fails without rewriting either core file
+        let manifest_before = fs::read(v.paths().manifest()).unwrap();
+        let wrap_before = fs::read(v.paths().master_wrap()).unwrap();
         assert!(matches!(v.init("x"), Err(Error::AlreadyInitialized)));
+        assert_eq!(fs::read(v.paths().manifest()).unwrap(), manifest_before);
+        assert_eq!(fs::read(v.paths().master_wrap()).unwrap(), wrap_before);
+    }
+
+    #[test]
+    fn init_rejects_incomplete_core_without_rewriting_existing_file() {
+        let (_dir, v) = temp_vault();
+        private_fs()
+            .ensure_private_dir(&v.paths().vault_dir())
+            .unwrap();
+        let original = br#"{"existing":"manifest"}"#;
+        fs::write(v.paths().manifest(), original).unwrap();
+
+        assert!(matches!(
+            v.init("new-password"),
+            Err(Error::AlreadyInitialized)
+        ));
+        assert_eq!(fs::read(v.paths().manifest()).unwrap(), original);
+        assert!(!v.paths().master_wrap().exists());
+    }
+
+    #[test]
+    fn init_rejects_master_wrap_without_manifest() {
+        let (_dir, v) = temp_vault();
+        private_fs()
+            .ensure_private_dir(&v.paths().vault_dir())
+            .unwrap();
+        let original = b"existing master wrap";
+        fs::write(v.paths().master_wrap(), original).unwrap();
+
+        assert!(matches!(
+            v.init("new-password"),
+            Err(Error::AlreadyInitialized)
+        ));
+        assert_eq!(fs::read(v.paths().master_wrap()).unwrap(), original);
+        assert!(!v.paths().manifest().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_rejects_insecure_core_without_rewriting_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, v) = temp_vault();
+        private_fs()
+            .ensure_private_dir(&v.paths().vault_dir())
+            .unwrap();
+        let original = br#"{"existing":"insecure"}"#;
+        fs::write(v.paths().manifest(), original).unwrap();
+        fs::set_permissions(v.paths().manifest(), std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(matches!(
+            v.init("new-password"),
+            Err(Error::AlreadyInitialized)
+        ));
+        assert_eq!(fs::read(v.paths().manifest()).unwrap(), original);
+        assert_eq!(
+            fs::metadata(v.paths().manifest())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert!(!v.paths().master_wrap().exists());
     }
 
     #[test]

@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use fs_err as fs;
+
 use crate::platform::{platform_paths, private_fs};
 
 /// Resolved `$SM_HOME` or default `~/.sm` layout.
@@ -107,6 +109,15 @@ impl SmPaths {
             && private_fs()
                 .validate_private_regular_file(&self.master_wrap())
                 .is_ok()
+    }
+
+    /// Check core-file existence independently from security validation.
+    ///
+    /// Initialization must refuse to overwrite an incomplete or insecure
+    /// vault instead of treating it as absent.
+    pub fn has_core_files(&self) -> bool {
+        fs::symlink_metadata(self.manifest()).is_ok()
+            || fs::symlink_metadata(self.master_wrap()).is_ok()
     }
 }
 

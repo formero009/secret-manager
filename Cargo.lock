@@ -1432,6 +1432,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "fs-err",
+ "libc",
  "predicates",
  "rand 0.8.7",
  "rpassword",
@@ -1462,6 +1463,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -1475,6 +1477,7 @@ dependencies = [
  "data-encoding",
  "flate2",
  "fs-err",
+ "libc",
  "rand 0.8.7",
  "serde",
  "serde_json",
@@ -1494,6 +1497,7 @@ dependencies = [
  "sm-core",
  "tempfile",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]

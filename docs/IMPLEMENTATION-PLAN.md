@@ -447,10 +447,10 @@ Daemon、RPC、agent、run/ssh/http、migrate 包（可先手动拷目录验证�
 
 ### 完成标准
 
-- [ ] macOS/Linux build/test/clippy/fmt 通过
-- [ ] Linux 通过 SPEC §8.1、§8.3–§8.7
-- [ ] 核心调用方不再直接依赖 Unix socket、mode 或 signal
-- [ ] macOS 现有 vault 与行为无回归
+- [x] macOS/Linux build/test/clippy/fmt 通过
+- [x] Linux 通过 SPEC §8.1、§8.3–§8.7
+- [x] 核心调用方不再直接依赖 Unix socket、mode 或 signal
+- [x] macOS 现有 vault 与行为无回归
 
 完整任务与测试见平台实施方案 PM1。
 

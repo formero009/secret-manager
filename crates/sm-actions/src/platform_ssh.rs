@@ -1,0 +1,201 @@
+//! Platform seam for the system OpenSSH environment.
+
+use std::path::{Path, PathBuf};
+
+use sm_core::platform::{platform_paths, private_fs, write_private_temp, PrivateTemp};
+
+/// OpenSSH runtime environment used by both SSH commands and SCP transfers.
+pub trait OpenSshEnvironment: Clone + Send + Sync + 'static {
+    fn ssh_program(&self) -> &Path;
+    fn scp_program(&self) -> &Path;
+    fn known_hosts(&self) -> &Path;
+    fn temp_dir(&self) -> &Path;
+    fn write_private_temp(&self, prefix: &str, bytes: &[u8]) -> anyhow::Result<PrivateTemp>;
+    fn write_askpass_helper(&self) -> anyhow::Result<PrivateTemp>;
+}
+
+const POSIX_ASKPASS_SCRIPT: &[u8] = br#"#!/bin/sh
+# sm multi-host askpass - secrets only via SM_ASKPASS_MAP / SM_ASKPASS_FILE (0600).
+PROMPT="${1-}"
+if [ -n "$SM_ASKPASS_MAP" ] && [ -f "$SM_ASKPASS_MAP" ]; then
+  # Prefer python3 for JSON + prompt match; fall back to single-file.
+  if command -v python3 >/dev/null 2>&1; then
+    exec python3 - "$PROMPT" <<'PY'
+import json, os, sys
+prompt = sys.argv[1] if len(sys.argv) > 1 else ""
+path = os.environ.get("SM_ASKPASS_MAP", "")
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        m = json.load(f)
+except Exception:
+    sys.exit(1)
+if not isinstance(m, dict) or not m:
+    sys.exit(1)
+# exact
+if prompt in m:
+    sys.stdout.write(str(m[prompt]))
+    sys.exit(0)
+# substring, longest key first
+keys = sorted(m.keys(), key=len, reverse=True)
+for k in keys:
+    if k and k in prompt:
+        sys.stdout.write(str(m[k]))
+        sys.exit(0)
+if len(m) == 1:
+    sys.stdout.write(str(next(iter(m.values()))))
+    sys.exit(0)
+sys.exit(1)
+PY
+  fi
+fi
+if [ -n "$SM_ASKPASS_FILE" ] && [ -f "$SM_ASKPASS_FILE" ]; then
+  cat "$SM_ASKPASS_FILE"
+  exit 0
+fi
+exit 1
+"#;
+
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub struct UnixOpenSshEnvironment {
+    ssh_program: PathBuf,
+    scp_program: PathBuf,
+    known_hosts: PathBuf,
+    temp_dir: PathBuf,
+}
+
+#[cfg(unix)]
+impl UnixOpenSshEnvironment {
+    fn new(
+        temp_dir: PathBuf,
+        known_hosts: PathBuf,
+        ssh_program: PathBuf,
+        scp_program: PathBuf,
+    ) -> Self {
+        Self {
+            ssh_program,
+            scp_program,
+            known_hosts,
+            temp_dir,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl OpenSshEnvironment for UnixOpenSshEnvironment {
+    fn ssh_program(&self) -> &Path {
+        &self.ssh_program
+    }
+
+    fn scp_program(&self) -> &Path {
+        &self.scp_program
+    }
+
+    fn known_hosts(&self) -> &Path {
+        &self.known_hosts
+    }
+
+    fn temp_dir(&self) -> &Path {
+        &self.temp_dir
+    }
+
+    fn write_private_temp(&self, prefix: &str, bytes: &[u8]) -> anyhow::Result<PrivateTemp> {
+        Ok(write_private_temp(&self.temp_dir, prefix, bytes)?)
+    }
+
+    fn write_askpass_helper(&self) -> anyhow::Result<PrivateTemp> {
+        let temp = self.write_private_temp("askpass", POSIX_ASKPASS_SCRIPT)?;
+        private_fs().set_private_executable(temp.path())?;
+        Ok(temp)
+    }
+}
+
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy)]
+pub struct UnsupportedOpenSshEnvironment;
+
+#[cfg(not(unix))]
+impl OpenSshEnvironment for UnsupportedOpenSshEnvironment {
+    fn ssh_program(&self) -> &Path {
+        Path::new("")
+    }
+    fn scp_program(&self) -> &Path {
+        Path::new("")
+    }
+    fn known_hosts(&self) -> &Path {
+        Path::new("")
+    }
+    fn temp_dir(&self) -> &Path {
+        Path::new("")
+    }
+    fn write_private_temp(&self, _: &str, _: &[u8]) -> anyhow::Result<PrivateTemp> {
+        Err(anyhow::anyhow!(
+            "OpenSSH environment is not implemented on this platform"
+        ))
+    }
+    fn write_askpass_helper(&self) -> anyhow::Result<PrivateTemp> {
+        Err(anyhow::anyhow!(
+            "OpenSSH environment is not implemented on this platform"
+        ))
+    }
+}
+
+#[cfg(unix)]
+pub type PlatformOpenSshEnvironment = UnixOpenSshEnvironment;
+#[cfg(not(unix))]
+pub type PlatformOpenSshEnvironment = UnsupportedOpenSshEnvironment;
+
+pub fn open_ssh_environment(temp_dir: PathBuf, known_hosts: PathBuf) -> PlatformOpenSshEnvironment {
+    open_ssh_environment_with_tools(
+        temp_dir,
+        known_hosts,
+        PathBuf::from("ssh"),
+        PathBuf::from("scp"),
+    )
+}
+
+pub fn open_ssh_environment_with_tools(
+    temp_dir: PathBuf,
+    known_hosts: PathBuf,
+    ssh_program: PathBuf,
+    scp_program: PathBuf,
+) -> PlatformOpenSshEnvironment {
+    #[cfg(unix)]
+    {
+        UnixOpenSshEnvironment::new(temp_dir, known_hosts, ssh_program, scp_program)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (temp_dir, known_hosts, ssh_program, scp_program);
+        UnsupportedOpenSshEnvironment
+    }
+}
+
+pub fn default_known_hosts() -> PathBuf {
+    platform_paths().default_known_hosts()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_environment_centralizes_tools_and_private_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = open_ssh_environment_with_tools(
+            dir.path().join("tmp"),
+            dir.path().join("known_hosts"),
+            PathBuf::from("fake-ssh"),
+            PathBuf::from("fake-scp"),
+        );
+        assert_eq!(env.ssh_program(), Path::new("fake-ssh"));
+        assert_eq!(env.scp_program(), Path::new("fake-scp"));
+        assert_eq!(env.known_hosts(), dir.path().join("known_hosts"));
+        let helper = env.write_askpass_helper().unwrap();
+        assert!(helper.path().is_file());
+        assert!(private_fs()
+            .validate_private_regular_file(helper.path())
+            .is_ok());
+    }
+}

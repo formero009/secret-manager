@@ -21,6 +21,7 @@ serde_json = { workspace = true }
 rpassword = { workspace = true }
 tokio = { workspace = true }
 fs-err = { workspace = true }
+libc = { workspace = true }
 rand = { workspace = true }
 zeroize = { workspace = true }
 tracing = { workspace = true }

@@ -114,12 +114,15 @@ pub fn import_vault(paths: &SmPaths, src: &Path) -> Result<()> {
     let dec = GzDecoder::new(file);
     let mut archive = tar::Archive::new(dec);
 
-    // Stage into a temp dir under the destination parent, then move into place.
-    let stage = paths.root().with_extension("sm-import-stage");
-    if stage.exists() {
-        fs::remove_dir_all(&stage)?;
-    }
-    fs::create_dir_all(&stage)?;
+    // Stage into a random private sibling directory. The RAII handle owns
+    // cleanup, so an unrelated pre-existing directory is never removed.
+    let parent = paths
+        .root()
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stage_handle = private_fs().create_private_dir(parent, "sm-import-stage")?;
+    let stage = stage_handle.path().to_path_buf();
 
     let result = (|| -> Result<()> {
         let mut found_marker = false;
@@ -292,8 +295,6 @@ pub fn import_vault(paths: &SmPaths, src: &Path) -> Result<()> {
         Ok(())
     })();
 
-    // Always clean stage.
-    let _ = fs::remove_dir_all(&stage);
     result?;
 
     if !paths.is_initialized() {
@@ -495,5 +496,23 @@ mod tests {
             import_vault(va.paths(), &pack),
             Err(Error::AlreadyInitialized)
         ));
+    }
+
+    #[test]
+    fn import_does_not_delete_unowned_fixed_stage_directory() {
+        let source = tempdir().unwrap();
+        let destination = tempdir().unwrap();
+        let source_vault = Vault::new(SmPaths::from_root(source.path()));
+        source_vault.init("migrate-pass").unwrap();
+        let package = source.path().join("backup.tgz");
+        export_vault(source_vault.paths(), &package).unwrap();
+
+        let fixed_stage = destination.path().with_extension("sm-import-stage");
+        fs::create_dir_all(&fixed_stage).unwrap();
+        let sentinel = fixed_stage.join("do-not-delete");
+        fs::write(&sentinel, b"unowned").unwrap();
+
+        import_vault(&SmPaths::from_root(destination.path()), &package).unwrap();
+        assert_eq!(fs::read(&sentinel).unwrap(), b"unowned");
     }
 }

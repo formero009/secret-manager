@@ -1,12 +1,12 @@
 //! P0 session: store master key on disk under runtime/session (mode 0600).
 
 use fs_err as fs;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{MasterKey, MASTER_KEY_LEN};
 use crate::error::{Error, Result};
 use crate::paths::SmPaths;
-use crate::platform::{private_fs, write_private_temp};
+use crate::platform::private_fs;
 
 const SESSION_MAGIC: &[u8] = b"SMSESS01";
 
@@ -22,12 +22,10 @@ impl Session {
 
     pub fn save(paths: &SmPaths, master: &MasterKey) -> Result<()> {
         private_fs().ensure_private_dir(&paths.runtime_dir())?;
-        let mut bytes = Vec::with_capacity(SESSION_MAGIC.len() + MASTER_KEY_LEN);
+        let mut bytes = Zeroizing::new(Vec::with_capacity(SESSION_MAGIC.len() + MASTER_KEY_LEN));
         bytes.extend_from_slice(SESSION_MAGIC);
         bytes.extend_from_slice(master.as_bytes());
-        let temp = write_private_temp(&paths.runtime_dir(), "session", &bytes)?;
-        fs::rename(temp.path(), paths.session_file())?;
-        let _ = temp.into_path();
+        private_fs().atomic_write_private(&paths.session_file(), &bytes)?;
         Ok(())
     }
 
@@ -37,7 +35,7 @@ impl Session {
             return Err(Error::Locked);
         }
         private_fs().validate_private_regular_file(&path)?;
-        let mut data = fs::read(&path)?;
+        let mut data = Zeroizing::new(fs::read(&path)?);
         if data.len() != SESSION_MAGIC.len() + MASTER_KEY_LEN {
             data.zeroize();
             return Err(Error::Internal("corrupt session file".into()));
@@ -46,10 +44,9 @@ impl Session {
             data.zeroize();
             return Err(Error::Internal("invalid session magic".into()));
         }
-        let mut key = [0u8; MASTER_KEY_LEN];
+        let mut key = Zeroizing::new([0u8; MASTER_KEY_LEN]);
         key.copy_from_slice(&data[SESSION_MAGIC.len()..]);
-        data.zeroize();
-        Ok(MasterKey::from_bytes(key))
+        Ok(MasterKey::from_bytes(*key))
     }
 
     pub fn clear(paths: &SmPaths) -> Result<()> {

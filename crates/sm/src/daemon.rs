@@ -10,7 +10,7 @@ use fs_err as fs;
 use sm_actions::{
     classify_ssh_failure, collect_all_refs, expand_request, hop_label, host_from_url, redact_bytes,
     redact_str, run_command, run_http, run_scp, run_ssh, HttpSpec, RunSpec, ScpDirection, ScpSpec,
-    SshAuthMaterial, SshHop, SshSpec, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_OUTPUT_BYTES,
+    SecretText, SshAuthMaterial, SshHop, SshSpec, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_TIMEOUT_MS,
 };
 use sm_core::platform::private_fs;
@@ -29,10 +29,13 @@ use sm_rpc::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
+use zeroize::Zeroize;
 
 use crate::auth_tokens::{ensure_tokens, verify_token};
 use crate::platform::rpc_transport::{RpcListener, RpcStream};
-use crate::platform::{local_rpc_transport, process_control, LocalRpcTransport};
+use crate::platform::{
+    local_rpc_transport, process_control, validate_server_identity, LocalRpcTransport,
+};
 
 pub struct DaemonState {
     pub paths: SmPaths,
@@ -55,16 +58,23 @@ pub async fn run_foreground(paths: SmPaths) -> anyhow::Result<()> {
     ensure_tokens(&paths)?;
     private_fs().ensure_private_dir(&paths.runtime_dir())?;
     let _daemon_lock = process_control().acquire_singleton(&paths.daemon_lock_file())?;
-    let build_id = crate::rpc_client::current_executable_fingerprint()?;
+    let executable = process_control().current_executable_identity()?;
+    let build_id = executable.fingerprint.clone();
 
     let transport = local_rpc_transport();
     let sock = paths.socket_path();
     if sock.exists() {
-        // Stale socket?
-        if transport.probe(&sock) {
-            anyhow::bail!("daemon already running (socket {})", sock.display());
+        // Only treat a socket as an existing sm daemon after validating the
+        // peer identity.  A same-user socket owned by another executable is
+        // stale for this daemon and must not be trusted.
+        match transport.probe(&sock) {
+            Ok(identity) if validate_server_identity(&identity, &executable).is_ok() => {
+                anyhow::bail!("daemon already running (socket {})", sock.display());
+            }
+            Ok(_) | Err(_) => {
+                let _ = transport.remove(&sock);
+            }
         }
-        let _ = transport.remove(&sock);
     }
 
     let mut listener: RpcListener = transport
@@ -137,15 +147,16 @@ async fn dispatch(
     req: JsonRpcRequest,
 ) -> JsonRpcResponse {
     let id = req.id.clone();
-    let method_str = req.method.as_str();
 
     // hello establishes principal
-    if method_str == "rpc.hello" {
-        return match handle_hello(state, principal, &req.params).await {
+    if req.method == "rpc.hello" {
+        return match handle_hello(state, principal, req.params).await {
             Ok(v) => JsonRpcResponse::success(id, v),
             Err(e) => JsonRpcResponse::failure(id, &e),
         };
     }
+
+    let method_str = req.method.as_str();
 
     let Some(p) = *principal else {
         return JsonRpcResponse::failure(id, &RpcError::unauthorized("call rpc.hello first"));
@@ -174,12 +185,14 @@ async fn dispatch(
 async fn handle_hello(
     state: &Arc<Mutex<DaemonState>>,
     principal: &mut Option<Principal>,
-    params: &serde_json::Value,
+    params: serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
-    let auth: AuthParams = serde_json::from_value(params.clone())
+    let mut auth: AuthParams = serde_json::from_value(params)
         .map_err(|e| RpcError::invalid_params(format!("auth params: {e}")))?;
     let st = state.lock().await;
-    if !verify_token(&st.paths, auth.principal, &auth.token) {
+    let valid = verify_token(&st.paths, auth.principal, &auth.token);
+    auth.token.zeroize();
+    if !valid {
         return Err(RpcError::unauthorized("invalid token for principal"));
     }
     *principal = Some(auth.principal);
@@ -262,11 +275,12 @@ async fn handle_method(
         }
         Method::SecretSet => {
             let st = state.lock().await;
-            let p: SecretSetParams = serde_json::from_value(params)
+            let mut p: SecretSetParams = serde_json::from_value(params)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            let value = std::mem::take(&mut p.value);
             let meta = st
                 .vault
-                .set(&p.name, p.kind, p.value)
+                .set(&p.name, p.kind, value)
                 .map_err(|e| RpcError::from_core(&e))?;
             let result = SecretSetResult {
                 name: meta.name,
@@ -477,7 +491,7 @@ async fn handle_use_run(
                 .vault
                 .get(&b.secret)
                 .map_err(|e| RpcError::from_core(&e))?;
-            let val = payload.value().to_string();
+            let val = SecretText::from(payload.value());
             secret_values.push(val.clone());
             secret_refs.push(b.secret.clone());
             env_map.insert(b.as_env.clone(), val);
@@ -556,7 +570,7 @@ fn profile_auth_to_use(auth: &ProfileAuth) -> UseSshAuth {
 fn resolve_auth_material(
     vault: &Vault,
     auth: &UseSshAuth,
-) -> Result<(SshAuthMaterial, String, String), RpcError> {
+) -> Result<(SshAuthMaterial, String, SecretText), RpcError> {
     let (secret_name, want_key) = match auth {
         UseSshAuth::Password { secret } => (secret.as_str(), false),
         UseSshAuth::PrivateKey { secret } => (secret.as_str(), true),
@@ -564,7 +578,7 @@ fn resolve_auth_material(
     let payload = vault
         .get(secret_name)
         .map_err(|e| RpcError::from_core(&e))?;
-    let value = payload.value().to_string();
+    let value = SecretText::from(payload.value());
     let material = if want_key {
         SshAuthMaterial::PrivateKey { pem: value.clone() }
     } else {
@@ -623,8 +637,7 @@ async fn handle_use_ssh(
         timeout_ms,
         paths,
         strict,
-        tmp_dir,
-        askpass_helper,
+        environment,
         host_for_audit,
         jump_hosts_meta,
     ) = {
@@ -693,7 +706,7 @@ async fn handle_use_ssh(
                 )
             };
 
-        let mut secret_values = Vec::new();
+        let mut secret_values: Vec<SecretText> = Vec::new();
         let mut secret_refs = Vec::new();
         let mut jump_hops = Vec::with_capacity(jump_auths.len());
         let mut jump_hosts_meta = Vec::with_capacity(jump_auths.len());
@@ -746,9 +759,7 @@ async fn handle_use_ssh(
         private_fs()
             .ensure_private_dir(&tmp_dir)
             .map_err(|e| RpcError::exec_failed(e.to_string()))?;
-        let askpass_helper = std::env::current_exe().map_err(|e| {
-            RpcError::new(sm_rpc::RpcErrorCode::Internal, format!("current_exe: {e}"))
-        })?;
+        let environment = sm_actions::open_ssh_environment(tmp_dir, st.paths.known_hosts_path());
 
         (
             target_hop,
@@ -759,8 +770,7 @@ async fn handle_use_ssh(
             timeout_ms,
             st.paths.clone(),
             strict,
-            tmp_dir,
-            askpass_helper,
+            environment,
             host,
             jump_hosts_meta,
         )
@@ -779,10 +789,7 @@ async fn handle_use_ssh(
         stdin,
         timeout_ms,
         max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
-        ssh_bin: "ssh".into(),
-        known_hosts: paths.known_hosts_path(),
-        tmp_dir,
-        askpass_helper,
+        environment,
         strict_host_key_checking: strict,
     };
 
@@ -918,6 +925,7 @@ async fn handle_use_transfer(
         timeout_ms,
         paths,
         strict,
+        environment,
         tmp_dir,
         host_for_audit,
         jump_hosts_meta,
@@ -1003,7 +1011,7 @@ async fn handle_use_transfer(
                     )
                 };
 
-            let mut secret_values = Vec::new();
+            let mut secret_values: Vec<SecretText> = Vec::new();
             let mut secret_refs = Vec::new();
             let mut jump_hops = Vec::with_capacity(jump_auths.len());
             let mut jump_hosts_meta = Vec::with_capacity(jump_auths.len());
@@ -1037,6 +1045,8 @@ async fn handle_use_transfer(
             private_fs()
                 .ensure_private_dir(&tmp_dir)
                 .map_err(|e| RpcError::exec_failed(e.to_string()))?;
+            let environment =
+                sm_actions::open_ssh_environment(tmp_dir.clone(), st.paths.known_hosts_path());
             (
                 target_hop,
                 jump_hops,
@@ -1046,6 +1056,7 @@ async fn handle_use_transfer(
                 p.timeout_ms.unwrap_or(120_000),
                 st.paths.clone(),
                 strict,
+                environment,
                 tmp_dir,
                 host,
                 jump_hosts_meta,
@@ -1087,9 +1098,7 @@ async fn handle_use_transfer(
         remote_path: p.remote_path.clone(),
         recursive: p.recursive,
         timeout_ms,
-        scp_bin: "scp".into(),
-        known_hosts: paths.known_hosts_path(),
-        tmp_dir: tmp_dir.clone(),
+        environment,
         strict_host_key_checking: strict,
     })
     .await
@@ -1219,12 +1228,12 @@ async fn handle_use_http(
         // Collect secret refs from templates BEFORE expansion (url may still contain placeholders;
         // host policy uses host after expansion, but scheme/host should not embed secrets typically).
         let refs = collect_all_refs(&p.url, &p.headers, p.body.as_deref());
-        let mut secret_map = HashMap::new();
-        let mut secret_values = Vec::new();
+        let mut secret_map: HashMap<String, SecretText> = HashMap::new();
+        let mut secret_values: Vec<SecretText> = Vec::new();
         let mut secret_refs = Vec::new();
         for name in &refs {
             let payload = st.vault.get(name).map_err(|e| RpcError::from_core(&e))?;
-            let val = payload.value().to_string();
+            let val = SecretText::from(payload.value());
             secret_values.push(val.clone());
             secret_refs.push(name.clone());
             secret_map.insert(name.clone(), val);
@@ -1337,7 +1346,11 @@ pub fn ensure_daemon_running(paths: &SmPaths) -> anyhow::Result<()> {
     private_fs().ensure_private_dir(&paths.runtime_dir())?;
     let agent_token = crate::auth_tokens::read_agent_token(paths)?;
     if sock.exists() {
-        match crate::rpc_client::probe_compatible_daemon(&sock, Principal::Agent, &agent_token) {
+        match crate::rpc_client::probe_compatible_daemon(
+            &sock,
+            Principal::Agent,
+            agent_token.as_str(),
+        ) {
             Ok(_) => return Ok(()),
             Err(error) if crate::rpc_client::socket_alive(&sock) => {
                 anyhow::bail!(
@@ -1349,15 +1362,16 @@ pub fn ensure_daemon_running(paths: &SmPaths) -> anyhow::Result<()> {
         }
     }
 
-    let exe = std::env::current_exe().context("current_exe")?;
+    let executable = process_control().current_executable_identity()?;
     let log = paths.runtime_dir().join("daemon.log");
     process_control()
-        .spawn_detached(&exe, paths.root(), &log)
+        .spawn_detached(&executable, paths.root(), &log)
         .context("spawn sm daemon run")?;
 
     let start = std::time::Instant::now();
     while start.elapsed() < std::time::Duration::from_secs(8) {
-        if crate::rpc_client::probe_compatible_daemon(&sock, Principal::Agent, &agent_token).is_ok()
+        if crate::rpc_client::probe_compatible_daemon(&sock, Principal::Agent, agent_token.as_str())
+            .is_ok()
         {
             return Ok(());
         }
@@ -1376,7 +1390,7 @@ pub fn daemon_status(paths: &SmPaths) -> String {
     let hello = crate::auth_tokens::read_agent_token(paths)
         .ok()
         .and_then(|token| {
-            crate::rpc_client::probe_compatible_daemon(&sock, Principal::Agent, &token).ok()
+            crate::rpc_client::probe_compatible_daemon(&sock, Principal::Agent, token.as_str()).ok()
         });
     let server = hello
         .as_ref()
@@ -1403,9 +1417,9 @@ pub fn daemon_status(paths: &SmPaths) -> String {
 pub fn stop_daemon(paths: &SmPaths) -> anyhow::Result<()> {
     let pid_path = paths.pid_file();
     if let Ok(s) = fs::read_to_string(&pid_path) {
-        if let Ok(pid) = s.trim().parse::<i32>() {
-            process_control().terminate(pid, std::time::Duration::from_secs(3))?;
-        }
+        let pid = s.trim().parse::<i32>().context("invalid daemon pid file")?;
+        let expected = process_control().current_executable_identity()?;
+        process_control().terminate(pid, &expected, std::time::Duration::from_secs(3))?;
     }
     let sock = paths.socket_path();
     let _ = local_rpc_transport().remove(&sock);
@@ -1422,4 +1436,52 @@ pub fn socket_path(paths: &SmPaths) -> PathBuf {
 #[allow(dead_code)]
 fn _kind_touch(k: SecretKind) -> SecretKind {
     k
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_refuses_a_pid_reused_by_an_unrelated_process() {
+        let _test_guard = crate::platform::process::PROCESS_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SmPaths::from_root(dir.path());
+        private_fs()
+            .ensure_private_dir(&paths.runtime_dir())
+            .unwrap();
+        let mut child = Command::new("sleep").arg("10").spawn().unwrap();
+        private_fs()
+            .atomic_write_private(&paths.pid_file(), format!("{}\n", child.id()).as_bytes())
+            .unwrap();
+
+        let result = stop_daemon(&paths);
+        let alive = child.try_wait().unwrap().is_none();
+        if alive {
+            child.kill().unwrap();
+        }
+        let _ = child.wait();
+
+        assert!(result.is_err());
+        assert!(alive, "stop_daemon terminated an unrelated process");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_ignores_a_stale_pid_without_signalling() {
+        let _test_guard = crate::platform::process::PROCESS_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SmPaths::from_root(dir.path());
+        private_fs()
+            .ensure_private_dir(&paths.runtime_dir())
+            .unwrap();
+        private_fs()
+            .atomic_write_private(&paths.pid_file(), b"2147483647\n")
+            .unwrap();
+
+        stop_daemon(&paths).unwrap();
+        assert!(!paths.pid_file().exists());
+    }
 }

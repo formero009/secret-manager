@@ -9,6 +9,8 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 
+use crate::SecretText;
+
 /// Default max captured bytes per stream (stdout / stderr).
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
@@ -19,7 +21,7 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 pub struct RunSpec {
     pub argv: Vec<String>,
     /// Extra env bindings (secret values already resolved).
-    pub env: HashMap<String, String>,
+    pub env: HashMap<String, SecretText>,
     pub cwd: Option<PathBuf>,
     pub timeout_ms: u64,
     pub max_output_bytes: usize,

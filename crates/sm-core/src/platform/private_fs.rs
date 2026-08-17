@@ -16,6 +16,35 @@ pub struct PrivateTemp {
     cleanup: bool,
 }
 
+/// RAII handle for a private directory created by the current operation.
+pub struct PrivateDir {
+    path: PathBuf,
+    identity: PrivateDirIdentity,
+    cleanup: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct PrivateDirIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl PrivateDir {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        if self.cleanup {
+            let _ = private_fs().remove_private_dir(&self.path, &self.identity);
+        }
+    }
+}
+
 impl PrivateTemp {
     pub fn path(&self) -> &Path {
         &self.path
@@ -57,6 +86,8 @@ pub trait PrivateFs: Send + Sync {
     fn validate_private_regular_file(&self, path: &Path) -> Result<()>;
     fn atomic_write_private(&self, path: &Path, bytes: &[u8]) -> Result<()>;
     fn create_private_temp(&self, parent: &Path, prefix: &str) -> Result<PrivateTemp>;
+    fn create_private_dir(&self, parent: &Path, prefix: &str) -> Result<PrivateDir>;
+    fn remove_private_dir(&self, path: &Path, identity: &PrivateDirIdentity) -> Result<()>;
     fn acquire_lock(&self, path: &Path) -> Result<PrivateLock>;
     fn atomic_install_dir(&self, staging: &Path, target: &Path) -> Result<()>;
     fn set_private_executable(&self, path: &Path) -> Result<()>;
@@ -178,20 +209,92 @@ mod unix {
             ))
         }
 
+        fn create_private_dir(&self, parent: &Path, prefix: &str) -> Result<PrivateDir> {
+            let parent_meta = fs::symlink_metadata(parent)?;
+            if !parent_meta.file_type().is_dir() {
+                return Err(Error::InvalidInput(format!(
+                    "temporary directory parent is not a directory: {}",
+                    parent.display()
+                )));
+            }
+            self.ensure_owner(parent_meta.uid(), parent)?;
+            for _ in 0..16 {
+                let name = format!("{prefix}-{}", Uuid::new_v4());
+                let path = parent.join(name);
+                match fs::create_dir(&path) {
+                    Ok(()) => {
+                        if let Err(error) = self.ensure_private_dir(&path) {
+                            let _ = fs::remove_dir(&path);
+                            return Err(error);
+                        }
+                        let meta = fs::symlink_metadata(&path)?;
+                        return Ok(PrivateDir {
+                            path,
+                            identity: PrivateDirIdentity {
+                                device: meta.dev(),
+                                inode: meta.ino(),
+                            },
+                            cleanup: true,
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(Error::Internal(
+                "could not allocate a private temporary directory".into(),
+            ))
+        }
+
+        fn remove_private_dir(&self, path: &Path, identity: &PrivateDirIdentity) -> Result<()> {
+            let meta = match fs::symlink_metadata(path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+            if !meta.file_type().is_dir()
+                || meta.dev() != identity.device
+                || meta.ino() != identity.inode
+            {
+                return Err(Error::InvalidInput(format!(
+                    "private temporary directory identity changed: {}",
+                    path.display()
+                )));
+            }
+            self.ensure_owner(meta.uid(), path)?;
+            fs::remove_dir_all(path)?;
+            Ok(())
+        }
+
         fn acquire_lock(&self, path: &Path) -> Result<PrivateLock> {
             if let Some(parent) = path.parent() {
                 self.ensure_private_dir(parent)?;
             }
-            let file = OpenOptions::new()
+            let mut options = OpenOptions::new();
+            options
                 .read(true)
                 .write(true)
-                .create(true)
                 .truncate(false)
                 .mode(MODE_PRIVATE_FILE)
-                .open(path)?;
-            let mut permissions = file.metadata()?.permissions();
-            permissions.set_mode(MODE_PRIVATE_FILE);
-            file.set_permissions(permissions)?;
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+
+            let file = match fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    validate_lock_metadata(self, &meta, path)?;
+                    options.open(path)?
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    match options.create_new(true).open(path) {
+                        Ok(file) => file,
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            options.create(false).open(path)?
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            };
+            validate_lock_metadata(self, &file.metadata()?, path)?;
             let result = unsafe { flock_fn(file.as_raw_fd(), LOCK_EXCLUSIVE | LOCK_NONBLOCKING) };
             if result != 0 {
                 return Err(Error::Io(std::io::Error::last_os_error()));
@@ -291,6 +394,27 @@ mod unix {
         }
     }
 
+    fn validate_lock_metadata(
+        fs: &UnixPrivateFs,
+        meta: &std::fs::Metadata,
+        path: &Path,
+    ) -> Result<()> {
+        if !meta.file_type().is_file() {
+            return Err(Error::InvalidInput(format!(
+                "lock path is not a regular file: {}",
+                path.display()
+            )));
+        }
+        fs.ensure_owner(meta.uid(), path)?;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(Error::InvalidInput(format!(
+                "lock file permissions are too broad: {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
     #[link(name = "c")]
     unsafe extern "C" {
         #[link_name = "flock"]
@@ -325,6 +449,12 @@ mod unsupported {
             Err(unsupported())
         }
         fn create_private_temp(&self, _: &Path, _: &str) -> Result<PrivateTemp> {
+            Err(unsupported())
+        }
+        fn create_private_dir(&self, _: &Path, _: &str) -> Result<PrivateDir> {
+            Err(unsupported())
+        }
+        fn remove_private_dir(&self, _: &Path, _: &PrivateDirIdentity) -> Result<()> {
             Err(unsupported())
         }
         fn acquire_lock(&self, _: &Path) -> Result<PrivateLock> {
@@ -434,5 +564,55 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
         assert!(private_fs().validate_private_regular_file(&link).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_lock_rejects_symlink_without_touching_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.lock");
+        let link = dir.path().join("link.lock");
+        private_fs()
+            .atomic_write_private(&target, b"untouched")
+            .unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(private_fs().acquire_lock(&link).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_lock_rejects_broad_permissions_and_non_regular_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let broad = dir.path().join("broad.lock");
+        std::fs::write(&broad, b"untouched").unwrap();
+        std::fs::set_permissions(&broad, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(private_fs().acquire_lock(&broad).is_err());
+        assert_eq!(std::fs::read(&broad).unwrap(), b"untouched");
+
+        let directory = dir.path().join("directory.lock");
+        std::fs::create_dir(&directory).unwrap();
+        assert!(private_fs().acquire_lock(&directory).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_directory_cleanup_does_not_delete_replaced_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = private_fs()
+            .create_private_dir(dir.path(), "staging")
+            .unwrap();
+        let path = handle.path().to_path_buf();
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let sentinel = path.join("sentinel");
+        std::fs::write(&sentinel, b"unrelated").unwrap();
+
+        drop(handle);
+
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"unrelated");
     }
 }

@@ -15,18 +15,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use sm_core::platform::{platform_paths, private_fs, write_private_temp, PrivateTemp};
+use sm_core::platform::{private_fs, write_private_temp, PrivateTemp};
 
+use crate::platform_ssh::{OpenSshEnvironment, PlatformOpenSshEnvironment};
+use crate::redact::SecretText;
 use crate::run::{DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS};
 use crate::RunOutput;
 
 /// Auth material resolved by daemon (plaintext kept only in this process).
 #[derive(Debug, Clone)]
 pub enum SshAuthMaterial {
-    Password(String),
+    Password(SecretText),
     PrivateKey {
         /// PEM / OpenSSH private key body.
-        pem: String,
+        pem: SecretText,
     },
 }
 
@@ -53,14 +55,8 @@ pub struct SshSpec {
     pub stdin: Option<Vec<u8>>,
     pub timeout_ms: u64,
     pub max_output_bytes: usize,
-    /// Path to `ssh` binary (default "ssh").
-    pub ssh_bin: String,
-    /// User known_hosts path.
-    pub known_hosts: PathBuf,
-    /// Directory for temporary key / askpass files (0600).
-    pub tmp_dir: PathBuf,
-    /// Path to askpass helper executable (e.g. sm binary with `__askpass`).
-    pub askpass_helper: PathBuf,
+    /// Platform-owned OpenSSH binaries, trust file, temporary directory and helper shape.
+    pub environment: PlatformOpenSshEnvironment,
     /// StrictHostKeyChecking value (e.g. accept-new, yes, no).
     pub strict_host_key_checking: String,
 }
@@ -101,9 +97,8 @@ pub struct ScpSpec {
     pub remote_path: String,
     pub recursive: bool,
     pub timeout_ms: u64,
-    pub scp_bin: String,
-    pub known_hosts: PathBuf,
-    pub tmp_dir: PathBuf,
+    /// Platform-owned OpenSSH binaries, trust file, temporary directory and helper shape.
+    pub environment: PlatformOpenSshEnvironment,
     pub strict_host_key_checking: String,
 }
 
@@ -200,7 +195,7 @@ pub fn plan_ssh_argv(spec: &SshSpec) -> anyhow::Result<SshArgvPlan> {
     let uses_ssh_config = has_jumps;
 
     let mut args = Vec::new();
-    let kh = spec.known_hosts.display().to_string();
+    let kh = spec.environment.known_hosts().display().to_string();
     args.push("-o".into());
     args.push(format!("UserKnownHostsFile={kh}"));
     args.push("-o".into());
@@ -275,7 +270,7 @@ pub fn plan_ssh_argv(spec: &SshSpec) -> anyhow::Result<SshArgvPlan> {
     }
 
     Ok(SshArgvPlan {
-        program: spec.ssh_bin.clone(),
+        program: spec.environment.ssh_program().display().to_string(),
         args,
         env_keys,
         uses_identity_file: uses_identity,
@@ -327,22 +322,31 @@ pub fn plan_scp_argv(spec: &ScpSpec) -> anyhow::Result<ScpArgvPlan> {
     let remote = format!("sm-target:{}", spec.remote_path);
     let local = spec.local_path.display().to_string();
     let (source, destination) = match spec.direction {
-        ScpDirection::Put => (local, remote),
-        ScpDirection::Get => (remote, local),
+        ScpDirection::Put => (local_scp_path(&local), remote),
+        ScpDirection::Get => (remote, local_scp_path(&local)),
     };
-    let mut args = vec!["-F".into(), "__SSH_CONFIG__".into()];
+    // Keep the historical scp protocol.  OpenSSH 9 defaults to SFTP, which
+    // is not available on every SSH server and changes the transfer seam.
+    let mut args = vec!["-O".into(), "-F".into(), "__SSH_CONFIG__".into()];
     if spec.recursive {
         args.push("-r".into());
     }
-    args.push("--".into());
     args.push(source);
     args.push(destination);
     Ok(ScpArgvPlan {
-        program: spec.scp_bin.clone(),
+        program: spec.environment.scp_program().display().to_string(),
         args,
         uses_askpass,
         uses_identity_file,
     })
+}
+
+fn local_scp_path(path: &str) -> String {
+    if path.starts_with('-') {
+        format!("./{path}")
+    } else {
+        path.to_string()
+    }
 }
 
 /// Assert planned args never contain the given secret substrings.
@@ -363,22 +367,25 @@ pub fn password_map_keys(hop: &SshHop) -> Vec<String> {
 
 /// Resolve which password an askpass prompt is asking for.
 /// OpenSSH prompts look like: `user@host's password:` or `(user@host) Password:`.
-pub fn lookup_password_for_prompt(prompt: &str, map: &HashMap<String, String>) -> Option<String> {
+pub fn lookup_password_for_prompt<S>(prompt: &str, map: &HashMap<String, S>) -> Option<String>
+where
+    S: AsRef<str> + Clone,
+{
     // Direct key hit (tests / custom).
     if let Some(v) = map.get(prompt) {
-        return Some(v.clone());
+        return Some(v.as_ref().to_owned());
     }
     // Try longest keys first so user@host:port wins over host.
     let mut keys: Vec<&String> = map.keys().collect();
     keys.sort_by_key(|k| std::cmp::Reverse(k.len()));
     for k in keys {
         if prompt.contains(k.as_str()) {
-            return map.get(k).cloned();
+            return map.get(k).map(|value| value.as_ref().to_owned());
         }
     }
     // Fallback: single entry map.
     if map.len() == 1 {
-        return map.values().next().cloned();
+        return map.values().next().map(|value| value.as_ref().to_owned());
     }
     None
 }
@@ -404,11 +411,6 @@ fn secure_remove(path: &Path) {
 
 fn write_private_file(dir: &Path, prefix: &str, data: &[u8]) -> anyhow::Result<PrivateTemp> {
     Ok(write_private_temp(dir, prefix, data)?)
-}
-
-/// Default known_hosts path: `~/.ssh/known_hosts`.
-pub fn default_known_hosts() -> PathBuf {
-    platform_paths().default_known_hosts()
 }
 
 /// Classify OpenSSH failure stage from stderr (no secrets).
@@ -547,7 +549,7 @@ pub fn build_ssh_config(
 }
 
 /// Collect private key PEMs in hop order (jumps then target).
-fn collect_key_pems(spec: &SshSpec) -> Vec<String> {
+fn collect_key_pems(spec: &SshSpec) -> Vec<SecretText> {
     let mut out = Vec::new();
     for hop in spec.jumps.iter().chain(std::iter::once(&spec.target)) {
         if let SshAuthMaterial::PrivateKey { pem } = &hop.auth {
@@ -558,9 +560,16 @@ fn collect_key_pems(spec: &SshSpec) -> Vec<String> {
 }
 
 /// Collect password map for all password hops.
-fn collect_password_map(spec: &SshSpec) -> HashMap<String, String> {
+fn collect_password_map(spec: &SshSpec) -> HashMap<String, SecretText> {
+    collect_password_map_from_hops(&spec.jumps, &spec.target)
+}
+
+fn collect_password_map_from_hops(
+    jumps: &[SshHop],
+    target: &SshHop,
+) -> HashMap<String, SecretText> {
     let mut map = HashMap::new();
-    for hop in spec.jumps.iter().chain(std::iter::once(&spec.target)) {
+    for hop in jumps.iter().chain(std::iter::once(target)) {
         if let SshAuthMaterial::Password(pw) = &hop.auth {
             for k in password_map_keys(hop) {
                 map.insert(k, pw.clone());
@@ -568,50 +577,6 @@ fn collect_password_map(spec: &SshSpec) -> HashMap<String, String> {
         }
     }
     map
-}
-
-/// Shell askpass helper: reads SM_ASKPASS_MAP (JSON object) or SM_ASKPASS_FILE; matches prompt.
-fn askpass_script() -> &'static str {
-    r#"#!/bin/sh
-# sm multi-host askpass — secrets only via SM_ASKPASS_MAP / SM_ASKPASS_FILE (0600).
-PROMPT="${1-}"
-if [ -n "$SM_ASKPASS_MAP" ] && [ -f "$SM_ASKPASS_MAP" ]; then
-  # Prefer python3 for JSON + prompt match; fall back to single-file.
-  if command -v python3 >/dev/null 2>&1; then
-    exec python3 - "$PROMPT" <<'PY'
-import json, os, sys
-prompt = sys.argv[1] if len(sys.argv) > 1 else ""
-path = os.environ.get("SM_ASKPASS_MAP", "")
-try:
-    with open(path, "r", encoding="utf-8") as f:
-        m = json.load(f)
-except Exception:
-    sys.exit(1)
-if not isinstance(m, dict) or not m:
-    sys.exit(1)
-# exact
-if prompt in m:
-    sys.stdout.write(str(m[prompt]))
-    sys.exit(0)
-# substring, longest key first
-keys = sorted(m.keys(), key=len, reverse=True)
-for k in keys:
-    if k and k in prompt:
-        sys.stdout.write(str(m[k]))
-        sys.exit(0)
-if len(m) == 1:
-    sys.stdout.write(str(next(iter(m.values()))))
-    sys.exit(0)
-sys.exit(1)
-PY
-  fi
-fi
-if [ -n "$SM_ASKPASS_FILE" ] && [ -f "$SM_ASKPASS_FILE" ]; then
-  cat "$SM_ASKPASS_FILE"
-  exit 0
-fi
-exit 1
-"#
 }
 
 /// Execute SSH remote command with credential injection; returns captured output.
@@ -624,11 +589,10 @@ pub async fn run_ssh(spec: SshSpec) -> anyhow::Result<RunOutput> {
     let pems = collect_key_pems(&spec);
     let mut identity_paths: HashMap<usize, PathBuf> = HashMap::new();
     for (i, pem) in pems.iter().enumerate() {
-        let key_path = temps.push(write_private_file(
-            &spec.tmp_dir,
-            &format!("id{i}"),
-            pem.as_bytes(),
-        )?);
+        let key_path = temps.push(
+            spec.environment
+                .write_private_temp(&format!("id{i}"), pem.as_bytes())?,
+        );
         identity_paths.insert(i, key_path);
     }
 
@@ -639,14 +603,13 @@ pub async fn run_ssh(spec: SshSpec) -> anyhow::Result<RunOutput> {
             &spec.jumps,
             &spec.target,
             &identity_paths,
-            &spec.known_hosts,
+            spec.environment.known_hosts(),
             &spec.strict_host_key_checking,
         );
-        let conf_path = temps.push(write_private_file(
-            &spec.tmp_dir,
-            "sshconf",
-            conf.as_bytes(),
-        )?);
+        let conf_path = temps.push(
+            spec.environment
+                .write_private_temp("sshconf", conf.as_bytes())?,
+        );
         for a in args.iter_mut() {
             if a == "__SSH_CONFIG__" {
                 *a = conf_path.display().to_string();
@@ -680,32 +643,27 @@ pub async fn run_ssh(spec: SshSpec) -> anyhow::Result<RunOutput> {
 
     if plan.uses_askpass {
         let map = collect_password_map(&spec);
-        let map_json =
-            serde_json::to_vec(&map).map_err(|e| anyhow::anyhow!("encode askpass map: {e}"))?;
-        let map_file = temps.push(write_private_file(&spec.tmp_dir, "pwmap", &map_json)?);
+        let map_json = zeroize::Zeroizing::new(
+            serde_json::to_vec(&map).map_err(|e| anyhow::anyhow!("encode askpass map: {e}"))?,
+        );
+        let map_file = temps.push(spec.environment.write_private_temp("pwmap", &map_json)?);
 
         // Single-password compat: also write first password file if only one unique password value.
-        let unique_pw: Vec<String> = {
-            let mut v: Vec<String> = map.values().cloned().collect();
+        let unique_pw: Vec<SecretText> = {
+            let mut v: Vec<SecretText> = map.values().cloned().collect();
             v.sort();
             v.dedup();
             v
         };
         if unique_pw.len() == 1 {
-            let pass_file = temps.push(write_private_file(
-                &spec.tmp_dir,
-                "pw",
-                unique_pw[0].as_bytes(),
-            )?);
+            let pass_file = temps.push(
+                spec.environment
+                    .write_private_temp("pw", unique_pw[0].as_bytes())?,
+            );
             cmd.env("SM_ASKPASS_FILE", &pass_file);
         }
 
-        let helper = temps.push(write_private_file(
-            &spec.tmp_dir,
-            "askpass",
-            askpass_script().as_bytes(),
-        )?);
-        private_fs().set_private_executable(&helper)?;
+        let helper = temps.push(spec.environment.write_askpass_helper()?);
 
         cmd.env("SSH_ASKPASS", &helper);
         cmd.env("SSH_ASKPASS_REQUIRE", "force");
@@ -713,7 +671,6 @@ pub async fn run_ssh(spec: SshSpec) -> anyhow::Result<RunOutput> {
         if std::env::var_os("DISPLAY").is_none() {
             cmd.env("DISPLAY", ":0");
         }
-        let _ = &spec.askpass_helper;
     }
 
     let mut child = cmd.spawn()?;
@@ -830,28 +787,21 @@ pub async fn run_scp(spec: ScpSpec) -> anyhow::Result<ScpOutput> {
     let plan = plan_scp_argv(&spec)?;
     let mut temps = TempPaths::new();
 
-    let ssh_spec = SshSpec {
-        target: spec.target.clone(),
-        jumps: spec.jumps.clone(),
-        command: vec!["true".into()],
-        stdin: None,
-        timeout_ms: spec.timeout_ms,
-        max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
-        ssh_bin: "ssh".into(),
-        known_hosts: spec.known_hosts.clone(),
-        tmp_dir: spec.tmp_dir.clone(),
-        askpass_helper: PathBuf::new(),
-        strict_host_key_checking: spec.strict_host_key_checking.clone(),
-    };
-
-    let pems = collect_key_pems(&ssh_spec);
+    let pems = spec
+        .jumps
+        .iter()
+        .chain(std::iter::once(&spec.target))
+        .filter_map(|hop| match &hop.auth {
+            SshAuthMaterial::PrivateKey { pem } => Some(pem.clone()),
+            SshAuthMaterial::Password(_) => None,
+        })
+        .collect::<Vec<_>>();
     let mut identity_paths: HashMap<usize, PathBuf> = HashMap::new();
     for (i, pem) in pems.iter().enumerate() {
-        let key_path = temps.push(write_private_file(
-            &spec.tmp_dir,
-            &format!("id{i}"),
-            pem.as_bytes(),
-        )?);
+        let key_path = temps.push(
+            spec.environment
+                .write_private_temp(&format!("id{i}"), pem.as_bytes())?,
+        );
         identity_paths.insert(i, key_path);
     }
 
@@ -859,14 +809,13 @@ pub async fn run_scp(spec: ScpSpec) -> anyhow::Result<ScpOutput> {
         &spec.jumps,
         &spec.target,
         &identity_paths,
-        &spec.known_hosts,
+        spec.environment.known_hosts(),
         &spec.strict_host_key_checking,
     );
-    let config_path = temps.push(write_private_file(
-        &spec.tmp_dir,
-        "sshconf",
-        config.as_bytes(),
-    )?);
+    let config_path = temps.push(
+        spec.environment
+            .write_private_temp("sshconf", config.as_bytes())?,
+    );
     let mut args = plan.args;
     for arg in &mut args {
         if arg == "__SSH_CONFIG__" {
@@ -883,17 +832,13 @@ pub async fn run_scp(spec: ScpSpec) -> anyhow::Result<ScpOutput> {
         .env_remove("SSH_AUTH_SOCK");
 
     if plan.uses_askpass {
-        let map = collect_password_map(&ssh_spec);
-        let map_json =
-            serde_json::to_vec(&map).map_err(|e| anyhow::anyhow!("encode askpass map: {e}"))?;
-        let map_file = temps.push(write_private_file(&spec.tmp_dir, "pwmap", &map_json)?);
+        let map = collect_password_map_from_hops(&spec.jumps, &spec.target);
+        let map_json = zeroize::Zeroizing::new(
+            serde_json::to_vec(&map).map_err(|e| anyhow::anyhow!("encode askpass map: {e}"))?,
+        );
+        let map_file = temps.push(spec.environment.write_private_temp("pwmap", &map_json)?);
 
-        let helper = temps.push(write_private_file(
-            &spec.tmp_dir,
-            "askpass",
-            askpass_script().as_bytes(),
-        )?);
-        private_fs().set_private_executable(&helper)?;
+        let helper = temps.push(spec.environment.write_askpass_helper()?);
         cmd.env("SSH_ASKPASS", &helper)
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("SM_ASKPASS_MAP", &map_file);
@@ -980,10 +925,12 @@ mod tests {
             stdin: None,
             timeout_ms: 5_000,
             max_output_bytes: 4096,
-            ssh_bin: "ssh".into(),
-            known_hosts: PathBuf::from("/tmp/known_hosts_test"),
-            tmp_dir: PathBuf::from("/tmp"),
-            askpass_helper: PathBuf::from("/bin/false"),
+            environment: crate::platform_ssh::open_ssh_environment_with_tools(
+                PathBuf::from("/tmp"),
+                PathBuf::from("/tmp/known_hosts_test"),
+                PathBuf::from("ssh"),
+                PathBuf::from("scp"),
+            ),
             strict_host_key_checking: "accept-new".into(),
         }
     }
@@ -1004,9 +951,12 @@ mod tests {
             remote_path: "/opt/app/release.tgz".into(),
             recursive: false,
             timeout_ms: 5_000,
-            scp_bin: "scp".into(),
-            known_hosts: PathBuf::from("/tmp/known_hosts_test"),
-            tmp_dir: PathBuf::from("/tmp"),
+            environment: crate::platform_ssh::open_ssh_environment_with_tools(
+                PathBuf::from("/tmp"),
+                PathBuf::from("/tmp/known_hosts_test"),
+                PathBuf::from("ssh"),
+                PathBuf::from("scp"),
+            ),
             strict_host_key_checking: "accept-new".into(),
         }
     }
@@ -1028,9 +978,17 @@ mod tests {
         let mut spec = base_scp_spec(ScpDirection::Get);
         spec.recursive = true;
         let plan = plan_scp_argv(&spec).unwrap();
-        assert_eq!(plan.args[2], "-r");
+        assert_eq!(plan.args[3], "-r");
         assert_eq!(plan.args[4], "sm-target:/opt/app/release.tgz");
         assert_eq!(plan.args[5], "/tmp/release.tgz");
+    }
+
+    #[test]
+    fn scp_plan_neutralizes_option_like_relative_local_path() {
+        let mut spec = base_scp_spec(ScpDirection::Put);
+        spec.local_path = PathBuf::from("-source");
+        let plan = plan_scp_argv(&spec).unwrap();
+        assert!(plan.args.contains(&"./-source".into()));
     }
 
     #[tokio::test]
@@ -1044,12 +1002,17 @@ mod tests {
 
         let mut spec = base_scp_spec(ScpDirection::Put);
         spec.local_path = source;
-        spec.scp_bin = scp.display().to_string();
-        spec.tmp_dir = dir.path().join("runtime");
+        let runtime = dir.path().join("runtime");
+        spec.environment = crate::platform_ssh::open_ssh_environment_with_tools(
+            runtime.clone(),
+            dir.path().join("known_hosts"),
+            PathBuf::from("ssh"),
+            scp,
+        );
         let output = run_scp(spec.clone()).await.unwrap();
         assert_eq!(output.exit_code, Some(0));
         assert!(!output.timed_out);
-        assert!(std::fs::read_dir(&spec.tmp_dir).unwrap().next().is_none());
+        assert!(std::fs::read_dir(runtime).unwrap().next().is_none());
     }
 
     #[test]
@@ -1170,7 +1133,7 @@ mod tests {
 
     #[test]
     fn multi_password_askpass_map_lookup() {
-        let mut map = HashMap::new();
+        let mut map: HashMap<String, String> = HashMap::new();
         map.insert("jump@jumper.example".into(), "pw-jump".into());
         map.insert("root@target.example".into(), "pw-target".into());
         map.insert("jumper.example".into(), "pw-jump".into());
@@ -1254,8 +1217,12 @@ mod tests {
         private_fs().set_private_executable(&fake_ssh).unwrap();
 
         let mut spec = base_spec(SshAuthMaterial::Password("unused".into()));
-        spec.ssh_bin = fake_ssh.display().to_string();
-        spec.tmp_dir = dir.path().join("runtime");
+        spec.environment = crate::platform_ssh::open_ssh_environment_with_tools(
+            dir.path().join("runtime"),
+            dir.path().join("known_hosts"),
+            fake_ssh,
+            PathBuf::from("scp"),
+        );
         spec.stdin = Some(b"line one\nline two\n".to_vec());
         let output = run_ssh(spec).await.unwrap();
         assert_eq!(output.exit_code, Some(0));

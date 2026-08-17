@@ -1,6 +1,68 @@
 //! Redact known secret values from command output.
 
+use std::ffi::OsStr;
+use std::fmt;
+
+use serde::ser::{Serialize, Serializer};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
 pub const REDACTED: &str = "***REDACTED***";
+
+/// Plaintext held by an action executor. It is intentionally non-printing and
+/// clears its owned buffer when dropped.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Zeroize, ZeroizeOnDrop)]
+pub struct SecretText(String);
+
+impl SecretText {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl From<String> for SecretText {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SecretText {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl AsRef<str> for SecretText {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<OsStr> for SecretText {
+    fn as_ref(&self) -> &OsStr {
+        OsStr::new(self.as_str())
+    }
+}
+
+impl fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+// The askpass map is deliberately written to a private file for the child
+// process. Serialization never appears in an RPC response or log.
+impl Serialize for SecretText {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
 
 /// Replace each known secret value with [`REDACTED`]. Longer secrets first.
 /// Returns `(redacted_text, did_redact)`.

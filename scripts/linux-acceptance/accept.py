@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+"""PM1 Linux acceptance harness.
+
+The harness keeps all fixture secrets in process memory or the temporary vault
+and never prints command output. It exercises the real daemon, OpenSSH client,
+RPC client path, and MCP stdio adapter.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any
+
+
+VAULT_PASSWORD = "pm1-vault-password"
+TARGET_PASSWORD = "pm1-target-password"
+JUMP_PASSWORD = "pm1-jump-password"
+TOKEN_VALUE = "pm1-token-value"
+
+
+class EchoHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
+        body = json.dumps(
+            {
+                "ok": True,
+                "authorization": self.headers.get("Authorization", ""),
+                "path": self.path,
+            }
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, _format: str, *_args: Any) -> None:
+        return
+
+
+def fail(message: str) -> None:
+    # Never include subprocess output or response bodies in failure messages.
+    raise RuntimeError(message)
+
+
+class Acceptance:
+    def __init__(self, sm: Path, home: Path, known_hosts: Path) -> None:
+        self.sm = sm
+        self.home = home
+        self.known_hosts = known_hosts
+        self.work = home.parent / "acceptance-work"
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.secrets = (VAULT_PASSWORD, TARGET_PASSWORD, JUMP_PASSWORD, TOKEN_VALUE)
+        self.base_env = os.environ.copy()
+        self.base_env.pop("SM_AGENT_TOKEN", None)
+        self.base_env.pop("SM_PASSWORD", None)
+        self.base_env.update(
+            {
+                "SM_HOME": str(home),
+                "SM_KNOWN_HOSTS": str(known_hosts),
+            }
+        )
+        self.http: HTTPServer | None = None
+        self.http_thread: threading.Thread | None = None
+
+    def env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = self.base_env.copy()
+        if extra:
+            env.update(extra)
+        return env
+
+    def run_sm(
+        self,
+        args: list[str],
+        *,
+        input_text: str | None = None,
+        extra_env: dict[str, str] | None = None,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
+        if any(any(secret in arg for secret in self.secrets) for arg in args):
+            fail("fixture secret entered an sm argv")
+        result = subprocess.run(
+            [str(self.sm), *args],
+            input=input_text,
+            text=True,
+            capture_output=True,
+            env=self.env(extra_env),
+            check=False,
+        )
+        if check and result.returncode != 0:
+            detail = self.safe_diagnostic(result.stderr)
+            suffix = f": {detail}" if detail else ""
+            fail(f"sm command failed: {' '.join(args)} (exit {result.returncode}){suffix}")
+        return result
+
+    def assert_clean(self, value: Any) -> None:
+        encoded = value if isinstance(value, str) else json.dumps(value, sort_keys=True)
+        if any(secret in encoded for secret in self.secrets):
+            fail("secret appeared in an agent-visible result")
+
+    def safe_diagnostic(self, value: str) -> str:
+        for secret in self.secrets:
+            value = value.replace(secret, "<redacted>")
+        return value.strip()[:512]
+
+    def socket_path(self) -> Path:
+        return self.home / "runtime" / "smd.sock"
+
+    def read_line(self, stream: socket.socket) -> dict[str, Any]:
+        data = bytearray()
+        while not data.endswith(b"\n"):
+            chunk = stream.recv(4096)
+            if not chunk:
+                fail("RPC peer closed the connection")
+            data.extend(chunk)
+        try:
+            return json.loads(data.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("invalid RPC response") from exc
+
+    def rpc_raw(self, principal: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        token_path = self.home / "runtime" / f"{principal}.token"
+        token = token_path.read_text(encoding="utf-8").strip()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+            stream.connect(str(self.socket_path()))
+            stream.sendall(
+                (
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "rpc.hello",
+                            "params": {"principal": principal, "token": token},
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+            hello = self.read_line(stream)
+            if "error" in hello:
+                fail("RPC hello failed")
+            stream.sendall(
+                (
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": method,
+                            "params": params,
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+            response = self.read_line(stream)
+        self.assert_clean(response)
+        return response
+
+    def rpc_ok(self, principal: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        response = self.rpc_raw(principal, method, params)
+        if "error" in response:
+            fail("RPC action failed")
+        return response
+
+    def start_http(self) -> str:
+        self.http = HTTPServer(("127.0.0.1", 18080), EchoHandler)
+        self.http_thread = threading.Thread(target=self.http.serve_forever, daemon=True)
+        self.http_thread.start()
+        return "http://127.0.0.1:18080/echo"
+
+    def stop_http(self) -> None:
+        if self.http is not None:
+            self.http.shutdown()
+            self.http.server_close()
+        if self.http_thread is not None:
+            self.http_thread.join(timeout=2)
+
+    def mcp_transfer(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        env = self.env()
+        process = subprocess.Popen(
+            [str(self.sm), "mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        assert process.stdin is not None
+        assert process.stdout is not None
+
+        def send(message: dict[str, Any]) -> dict[str, Any]:
+            process.stdin.write(json.dumps(message) + "\n")
+            process.stdin.flush()
+            line = process.stdout.readline()
+            if not line:
+                fail("MCP peer closed the connection")
+            response = json.loads(line)
+            self.assert_clean(response)
+            return response
+
+        try:
+            initialize = send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "linux-acceptance", "version": "1"},
+                    },
+                }
+            )
+            if "error" in initialize:
+                fail("MCP initialize failed")
+            tools = send(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+            )
+            tool_names = {item["name"] for item in tools["result"]["tools"]}
+            if "use_transfer" not in tool_names or "secret_get" in tool_names:
+                fail("MCP tool permission surface is incorrect")
+            response = send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "use_transfer", "arguments": arguments},
+                }
+            )
+            if "error" in response:
+                fail("MCP transfer failed")
+            return response
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+
+    def run(self) -> None:
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.known_hosts.parent.mkdir(parents=True, exist_ok=True)
+        self.known_hosts.touch()
+        self.known_hosts.chmod(0o600)
+
+        self.run_sm(["init"], extra_env={"SM_PASSWORD": VAULT_PASSWORD, "SM_NO_DAEMON": "1"})
+        self.run_sm(
+            ["set", "ssh/target", "--kind", "password"],
+            input_text=TARGET_PASSWORD + "\n",
+            extra_env={"SM_NO_DAEMON": "1"},
+        )
+        self.run_sm(
+            ["set", "ssh/jump", "--kind", "password"],
+            input_text=JUMP_PASSWORD + "\n",
+            extra_env={"SM_NO_DAEMON": "1"},
+        )
+        self.run_sm(
+            ["set", "api/token", "--kind", "token"],
+            input_text=TOKEN_VALUE + "\n",
+            extra_env={"SM_NO_DAEMON": "1"},
+        )
+
+        # Human get is permitted, but its plaintext is only held in this
+        # process and is never printed by the harness.
+        human_get = self.run_sm(["get", "api/token"], extra_env={"SM_NO_DAEMON": "1"})
+        if TOKEN_VALUE not in human_get.stdout:
+            fail("human secret.get did not return the secret")
+
+        profile_dir = self.work / "profiles"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        direct_profile = {
+            "name": "direct",
+            "action": "ssh",
+            "host": "127.0.0.1",
+            "port": 2223,
+            "user": "target",
+            "auth": {"type": "password", "secret": "ssh/target"},
+            "options": {"strict_host_key_checking": "accept-new"},
+        }
+        jumped_profile = {
+            "name": "jumped",
+            "action": "ssh",
+            "host": "127.0.0.1",
+            "port": 2223,
+            "user": "target",
+            "auth": {"type": "password", "secret": "ssh/target"},
+            "jumps": [
+                {
+                    "host": "127.0.0.1",
+                    "port": 2222,
+                    "user": "jump",
+                    "auth": {"type": "password", "secret": "ssh/jump"},
+                }
+            ],
+            "options": {"strict_host_key_checking": "accept-new"},
+        }
+        config_profile = {
+            "name": "service/config",
+            "action": "config",
+            "labels": ["linux", "pm1"],
+            "data": {
+                "base_url": "http://127.0.0.1:18080",
+                "api_key": {"$secret": "api/token"},
+            },
+        }
+        self.run_sm(["daemon", "start"])
+        self.run_sm(["daemon", "status"])
+        self.run_sm(["unlock"], extra_env={"SM_PASSWORD": VAULT_PASSWORD})
+
+        for name, document in (
+            ("direct", direct_profile),
+            ("jumped", jumped_profile),
+            ("config.json", config_profile),
+        ):
+            path = profile_dir / f"{name}.json"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            self.run_sm(["profile", "set", "--file", str(path)])
+
+        shown = self.run_sm(["profile", "show", "service/config", "--json"])
+        if "api/token" not in shown.stdout or TOKEN_VALUE in shown.stdout:
+            fail("config profile exposed or lost its secret reference")
+
+        # Human action path.
+        human_ssh = self.run_sm(["ssh", "--profile", "direct", "--", "printf", "human-ok"])
+        if "human-ok" not in human_ssh.stdout:
+            fail("human SSH action failed")
+        human_run = self.run_sm(["run", "--", "printf", "human-run"])
+        if "human-run" not in human_run.stdout:
+            fail("human run action failed")
+
+        http_url = self.start_http()
+        try:
+            human_http = self.rpc_ok(
+                "human",
+                "use.http",
+                {
+                    "url": http_url,
+                    "headers": {"Authorization": "Bearer {{secret:api/token}}"},
+                },
+            )
+            human_http_body = human_http["result"]["body"]
+            if "***REDACTED***" not in human_http_body or TOKEN_VALUE in human_http_body:
+                fail("human HTTP response was not redacted")
+
+            # Agent metadata and permission matrix.
+            for method, params in (
+                ("session.status", {}),
+                ("secret.list", {}),
+                ("secret.describe", {"name": "api/token"}),
+                ("profile.list", {"action": "config"}),
+                ("profile.get", {"name": "service/config"}),
+            ):
+                self.rpc_ok("agent", method, params)
+
+            for method, params in (
+                ("secret.get", {"name": "api/token"}),
+                ("profile.set", {"name": "agent-mutation", "action": "config", "data": {}}),
+                ("session.unlock", {"password": "permission-probe"}),
+                ("session.lock", {}),
+            ):
+                denied = self.rpc_raw("agent", method, params)
+                if denied.get("error", {}).get("data", {}).get("sm_code") != "permission_denied":
+                    fail("agent permission matrix accepted a human-only method")
+
+            agent_http = self.rpc_ok(
+                "agent",
+                "use.http",
+                {
+                    "url": http_url,
+                    "headers": {"Authorization": "Bearer {{secret:api/token}}"},
+                },
+            )
+            agent_http_body = agent_http["result"]["body"]
+            if "***REDACTED***" not in agent_http_body or TOKEN_VALUE in agent_http_body:
+                fail("agent HTTP response was not redacted")
+
+            agent_run = self.rpc_ok(
+                "agent",
+                "use.run",
+                {"argv": ["curl", "-fsS", http_url], "with": []},
+            )
+            if agent_run["result"]["exit_code"] != 0:
+                fail("agent allowlisted run failed")
+            denied_run = self.rpc_raw(
+                "agent", "use.run", {"argv": ["sh", "-c", "true"], "with": []}
+            )
+            if denied_run.get("error", {}).get("data", {}).get("sm_code") != "policy_denied":
+                fail("agent run policy did not deny an unallowlisted binary")
+
+            direct = self.rpc_ok(
+                "agent", "use.ssh", {"profile": "direct", "command": ["printf", "direct-ok"]}
+            )
+            if direct["result"]["exit_code"] != 0 or "direct-ok" not in direct["result"]["stdout"]:
+                fail("direct SSH action failed")
+            jumped = self.rpc_ok(
+                "agent", "use.ssh", {"profile": "jumped", "command": ["printf", "jump-ok"]}
+            )
+            if jumped["result"]["exit_code"] != 0 or "jump-ok" not in jumped["result"]["stdout"]:
+                fail("ProxyJump SSH action failed")
+
+            human_local = self.work / "human-put.txt"
+            human_local.write_text("human-transfer", encoding="utf-8")
+            self.run_sm(
+                [
+                    "transfer",
+                    "put",
+                    "--profile",
+                    "direct",
+                    "--local",
+                    str(human_local),
+                    "--remote",
+                    "/tmp/pm1-human-put.txt",
+                ]
+            )
+
+            rpc_local = self.work / "rpc-put.txt"
+            rpc_local.write_text("rpc-transfer", encoding="utf-8")
+            rpc_put = self.rpc_ok(
+                "agent",
+                "use.transfer",
+                {
+                    "direction": "put",
+                    "profile": "jumped",
+                    "local_path": str(rpc_local),
+                    "remote_path": "/tmp/pm1-rpc-put.txt",
+                },
+            )
+            if rpc_put["result"]["bytes"] != rpc_local.stat().st_size:
+                fail("agent RPC transfer put returned the wrong size")
+            self.assert_clean(rpc_put)
+
+            remote_seed = self.rpc_ok(
+                "agent",
+                "use.ssh",
+                {
+                    "profile": "jumped",
+                    "command": [
+                        "sh",
+                        "-c",
+                        "printf '%s' mcp-transfer > /tmp/pm1-mcp-source.txt",
+                    ],
+                },
+            )
+            if remote_seed["result"]["exit_code"] != 0:
+                fail("remote transfer fixture could not be created")
+
+            mcp_local = self.work / "mcp-get.txt"
+            mcp_result = self.mcp_transfer(
+                {
+                    "direction": "get",
+                    "profile": "jumped",
+                    "local_path": str(mcp_local),
+                    "remote_path": "/tmp/pm1-mcp-source.txt",
+                }
+            )
+            if not mcp_local.is_file() or mcp_local.read_text(encoding="utf-8") != "mcp-transfer":
+                fail("MCP transfer get did not create the local file")
+            self.assert_clean(mcp_result)
+
+            invalid_path = self.rpc_raw(
+                "agent",
+                "use.transfer",
+                {
+                    "direction": "put",
+                    "profile": "direct",
+                    "local_path": str(self.work / ".." / "escape.txt"),
+                    "remote_path": "/tmp/pm1-escape.txt",
+                },
+            )
+            if invalid_path.get("error", {}).get("data", {}).get("sm_code") not in {
+                "policy_denied",
+                "invalid_params",
+            }:
+                fail("transfer path policy accepted a parent traversal")
+
+            audit = self.run_sm(["audit", "--json", "-n", "100"])
+            for method in ("use.run", "use.http", "use.ssh", "use.transfer"):
+                if method not in audit.stdout:
+                    fail("audit is missing an exercised action")
+            if any(secret in audit.stdout or secret in audit.stderr for secret in self.secrets):
+                fail("audit output contains a fixture secret")
+        finally:
+            self.stop_http()
+
+        self.run_sm(["daemon", "stop"])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sm", type=Path, required=True)
+    parser.add_argument("--home", type=Path, required=True)
+    parser.add_argument("--known-hosts", type=Path, required=True)
+    args = parser.parse_args()
+    acceptance = Acceptance(args.sm, args.home, args.known_hosts)
+    try:
+        acceptance.run()
+    except Exception as exc:  # noqa: BLE001 - keep failure output secret-free
+        print(f"Linux PM1 acceptance failed: {exc}", file=sys.stderr)
+        return 1
+    print("Linux PM1 acceptance passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

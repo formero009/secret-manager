@@ -1,8 +1,7 @@
 //! Line-delimited JSON-RPC client over Unix domain socket.
 
-use std::io::{BufRead as _, BufReader as StdBufReader, Read as _, Write as _};
+use std::io::{BufRead as _, BufReader as StdBufReader, Write as _};
 use std::path::Path;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
@@ -11,9 +10,12 @@ use sm_rpc::{
     DAEMON_API_ID,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::platform::rpc_transport::{BlockingRpcStream, RpcStream};
-use crate::platform::{local_rpc_transport, LocalRpcTransport};
+use crate::platform::{
+    local_rpc_transport, process_control, validate_server_identity, LocalRpcTransport,
+};
 
 #[allow(dead_code)]
 pub struct RpcClient {
@@ -22,12 +24,49 @@ pub struct RpcClient {
     principal: Principal,
 }
 
+struct SensitiveRequest(JsonRpcRequest);
+
+impl Drop for SensitiveRequest {
+    fn drop(&mut self) {
+        zeroize_json_value(&mut self.0.params);
+    }
+}
+
+fn zeroize_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => text.zeroize(),
+        serde_json::Value::Array(values) => {
+            for value in values {
+                zeroize_json_value(value);
+            }
+        }
+        serde_json::Value::Object(values) => {
+            for value in values.values_mut() {
+                zeroize_json_value(value);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
 impl RpcClient {
     pub async fn connect(socket: &Path, principal: Principal, token: &str) -> anyhow::Result<Self> {
-        let stream = local_rpc_transport()
+        let transport = local_rpc_transport();
+        let expected = process_control().current_executable_identity()?;
+        let identity = transport
+            .probe(socket)
+            .with_context(|| format!("probe local RPC peer at {}", socket.display()))?;
+        validate_server_identity(&identity, &expected)
+            .with_context(|| format!("validate local RPC peer at {}", socket.display()))?;
+        let stream = transport
             .connect(socket)
             .await
             .with_context(|| format!("connect to {}", socket.display()))?;
+        let connected_identity = transport
+            .peer_identity(&stream)
+            .with_context(|| format!("inspect local RPC peer at {}", socket.display()))?;
+        validate_server_identity(&connected_identity, &expected)
+            .with_context(|| format!("validate connected RPC peer at {}", socket.display()))?;
         let mut client = Self {
             stream: BufReader::new(stream),
             next_id: 1,
@@ -71,8 +110,8 @@ impl RpcClient {
     ) -> anyhow::Result<serde_json::Value> {
         let id = self.next_id;
         self.next_id += 1;
-        let req = JsonRpcRequest::new(id, method, params);
-        let mut line = serde_json::to_string(&req)?;
+        let req = SensitiveRequest(JsonRpcRequest::new(id, method, params));
+        let mut line = Zeroizing::new(serde_json::to_string(&req.0)?);
         line.push('\n');
         self.stream
             .get_mut()
@@ -81,13 +120,13 @@ impl RpcClient {
             .context("write rpc request")?;
         self.stream.get_mut().flush().await?;
 
-        let mut resp_line = String::new();
+        let mut resp_line = Zeroizing::new(String::new());
         let n = self.stream.read_line(&mut resp_line).await?;
         if n == 0 {
             anyhow::bail!("daemon closed connection");
         }
-        let resp: JsonRpcResponse = serde_json::from_str(resp_line.trim())
-            .with_context(|| format!("invalid rpc response: {resp_line}"))?;
+        let resp: JsonRpcResponse =
+            serde_json::from_str(resp_line.trim()).context("invalid rpc response")?;
         if let Some(err) = resp.error {
             let code = err
                 .get("data")
@@ -112,7 +151,7 @@ impl RpcClient {
 pub async fn wait_socket(socket: &Path, timeout: Duration) -> anyhow::Result<()> {
     let start = std::time::Instant::now();
     loop {
-        if local_rpc_transport().probe(socket) {
+        if local_rpc_transport().probe(socket).is_ok() {
             return Ok(());
         }
         if start.elapsed() > timeout {
@@ -123,7 +162,7 @@ pub async fn wait_socket(socket: &Path, timeout: Duration) -> anyhow::Result<()>
 }
 
 pub fn socket_alive(socket: &Path) -> bool {
-    local_rpc_transport().probe(socket)
+    local_rpc_transport().probe(socket).is_ok()
 }
 
 /// Fingerprint the executable bytes once per process.
@@ -132,36 +171,7 @@ pub fn socket_alive(socket: &Path) -> bool {
 /// replacement, new clients therefore reject the still-running old process
 /// even when the public RPC API identifier did not change.
 pub fn current_executable_fingerprint() -> anyhow::Result<String> {
-    static FINGERPRINT: OnceLock<Result<String, String>> = OnceLock::new();
-    FINGERPRINT
-        .get_or_init(|| {
-            let path = std::env::current_exe().map_err(|e| e.to_string())?;
-            fingerprint_file(&path).map_err(|e| e.to_string())
-        })
-        .clone()
-        .map_err(|error| anyhow!(error))
-}
-
-fn fingerprint_file(path: &Path) -> std::io::Result<String> {
-    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x100000001b3;
-
-    let mut file = std::fs::File::open(path)?;
-    let mut buffer = [0u8; 64 * 1024];
-    let mut hash = FNV_OFFSET;
-    let mut size = 0u64;
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        size += read as u64;
-        for byte in &buffer[..read] {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
-    }
-    Ok(format!("fnv1a64:{size}:{hash:016x}"))
+    Ok(process_control().current_executable_identity()?.fingerprint)
 }
 
 fn validate_daemon_compatibility(hello: &HelloResult) -> anyhow::Result<()> {
@@ -187,25 +197,38 @@ pub fn probe_compatible_daemon(
     principal: Principal,
     token: &str,
 ) -> anyhow::Result<HelloResult> {
-    let mut stream: BlockingRpcStream = local_rpc_transport()
+    let transport = local_rpc_transport();
+    let expected = process_control().current_executable_identity()?;
+    let identity = transport
+        .probe(socket)
+        .with_context(|| format!("probe local RPC peer at {}", socket.display()))?;
+    validate_server_identity(&identity, &expected)
+        .with_context(|| format!("validate local RPC peer at {}", socket.display()))?;
+    let mut stream: BlockingRpcStream = transport
         .connect_blocking(socket)
         .with_context(|| format!("connect to {}", socket.display()))?;
+    let connected_identity = transport
+        .peer_identity_blocking(&stream)
+        .with_context(|| format!("inspect local RPC peer at {}", socket.display()))?;
+    validate_server_identity(&connected_identity, &expected)
+        .with_context(|| format!("validate connected RPC peer at {}", socket.display()))?;
     let timeout = Some(Duration::from_secs(2));
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
-    let request = JsonRpcRequest::new(
+    let request = SensitiveRequest(JsonRpcRequest::new(
         1,
         "rpc.hello",
         serde_json::to_value(AuthParams {
             principal,
             token: token.to_string(),
         })?,
-    );
-    serde_json::to_writer(&mut stream, &request)?;
-    stream.write_all(b"\n")?;
+    ));
+    let mut line = Zeroizing::new(serde_json::to_vec(&request.0)?);
+    line.push(b'\n');
+    stream.write_all(&line)?;
     stream.flush()?;
 
-    let mut line = String::new();
+    let mut line = Zeroizing::new(String::new());
     StdBufReader::new(stream).read_line(&mut line)?;
     if line.is_empty() {
         anyhow::bail!("daemon closed connection during rpc.hello");
@@ -235,6 +258,7 @@ mod tests {
         let transport = local_rpc_transport();
         let mut listener = transport.bind(&socket).unwrap();
         let server = tokio::spawn(async move {
+            let _probe = transport.accept(&mut listener).await.unwrap();
             let stream = transport.accept(&mut listener).await.unwrap();
             let mut reader = tokio::io::BufReader::new(stream);
             let mut request = String::new();
@@ -274,6 +298,7 @@ mod tests {
         let transport = local_rpc_transport();
         let mut listener = transport.bind(&socket).unwrap();
         let server = tokio::spawn(async move {
+            let _probe = transport.accept(&mut listener).await.unwrap();
             let stream = transport.accept(&mut listener).await.unwrap();
             let mut reader = tokio::io::BufReader::new(stream);
             let mut request = String::new();

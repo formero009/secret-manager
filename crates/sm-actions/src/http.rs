@@ -66,7 +66,7 @@ fn is_valid_secret_ref(name: &str) -> bool {
 }
 
 /// Expand all `{{secret:name}}` using the provided map. Missing keys → error.
-pub fn expand_templates(text: &str, secrets: &HashMap<String, String>) -> Result<String> {
+pub fn expand_templates<S: AsRef<str>>(text: &str, secrets: &HashMap<String, S>) -> Result<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find(SECRET_PLACEHOLDER_PREFIX) {
@@ -82,7 +82,7 @@ pub fn expand_templates(text: &str, secrets: &HashMap<String, String>) -> Result
         let value = secrets
             .get(name)
             .ok_or_else(|| anyhow!("secret not found for template: {name}"))?;
-        out.push_str(value);
+        out.push_str(value.as_ref());
         rest = &after[end + SECRET_PLACEHOLDER_SUFFIX.len()..];
     }
     out.push_str(rest);
@@ -119,11 +119,11 @@ pub fn collect_all_refs(
 }
 
 /// Expand templates in all request fields.
-pub fn expand_request(
+pub fn expand_request<S: AsRef<str>>(
     url: &str,
     headers: &HashMap<String, String>,
     body: Option<&str>,
-    secrets: &HashMap<String, String>,
+    secrets: &HashMap<String, S>,
 ) -> Result<(String, HashMap<String, String>, Option<String>)> {
     let url = expand_templates(url, secrets)?;
     let mut hdrs = HashMap::new();
@@ -246,7 +246,7 @@ mod tests {
         let text = "Bearer {{secret:api/github}} and {{secret:api/github}}";
         let refs = collect_secret_refs(text);
         assert_eq!(refs, vec!["api/github"]);
-        let mut map = HashMap::new();
+        let mut map: HashMap<String, String> = HashMap::new();
         map.insert("api/github".into(), "tok_abc".into());
         let out = expand_templates(text, &map).unwrap();
         assert_eq!(out, "Bearer tok_abc and tok_abc");
@@ -254,7 +254,8 @@ mod tests {
 
     #[test]
     fn expand_missing_errors() {
-        let err = expand_templates("{{secret:missing}}", &HashMap::new()).unwrap_err();
+        let err =
+            expand_templates("{{secret:missing}}", &HashMap::<String, String>::new()).unwrap_err();
         assert!(err.to_string().contains("not found"));
     }
 

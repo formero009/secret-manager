@@ -227,10 +227,10 @@ fn resolve_socket(paths: &SmPaths) -> PathBuf {
     paths.socket_path()
 }
 
-fn resolve_agent_token(paths: &SmPaths) -> anyhow::Result<String> {
+fn resolve_agent_token(paths: &SmPaths) -> anyhow::Result<sm_actions::SecretText> {
     if let Ok(t) = std::env::var("SM_AGENT_TOKEN") {
         if !t.is_empty() {
-            return Ok(t.trim().to_string());
+            return Ok(sm_actions::SecretText::from(t.trim()));
         }
     }
     auth_tokens::read_agent_token(paths)
@@ -244,7 +244,7 @@ pub async fn run_mcp_stdio(paths: SmPaths) -> anyhow::Result<()> {
     crate::daemon::ensure_daemon_running(&paths)?;
     let sock = resolve_socket(&paths);
     let token = resolve_agent_token(&paths)?;
-    let mut client = RpcClient::connect(&sock, Principal::Agent, &token)
+    let mut client = RpcClient::connect(&sock, Principal::Agent, token.as_str())
         .await
         .with_context(|| format!("connect agent to {}", sock.display()))?;
 

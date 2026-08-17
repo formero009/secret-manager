@@ -20,4 +20,6 @@ jobs:
       - run: cargo test
       - run: cargo build
       - if: matrix.os == 'ubuntu-latest'
-        run: ./scripts/smoke-linux.sh
+        run: docker build --file scripts/linux-acceptance/Dockerfile --tag sm-pm1-linux-acceptance .
+      - if: matrix.os == 'ubuntu-latest'
+        run: docker run --rm sm-pm1-linux-acceptance

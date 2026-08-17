@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use sm_core::{EntryMeta, SecretKind};
+use zeroize::Zeroize;
 
 use crate::error::RpcError;
 use crate::permission::Principal;
@@ -13,6 +14,12 @@ pub const JSONRPC_VERSION: &str = "2.0";
 pub struct AuthParams {
     pub principal: Principal,
     pub token: String,
+}
+
+impl Drop for AuthParams {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +39,13 @@ pub struct UnlockParams {
     pub password: Option<String>,
     #[serde(default)]
     pub recovery_key: Option<String>,
+}
+
+impl Drop for UnlockParams {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        self.recovery_key.zeroize();
+    }
 }
 
 impl UnlockParams {
@@ -117,6 +131,12 @@ pub struct SecretSetParams {
     pub name: String,
     pub kind: SecretKind,
     pub value: String,
+}
+
+impl Drop for SecretSetParams {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

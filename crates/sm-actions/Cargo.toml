@@ -16,6 +16,7 @@ tracing = { workspace = true }
 reqwest = { workspace = true }
 url = { workspace = true }
 bytes = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
