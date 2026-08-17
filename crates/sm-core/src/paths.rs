@@ -92,8 +92,8 @@ impl SmPaths {
         self.runtime_dir().join("smd.lock")
     }
 
-    /// Sibling lock used before the vault root exists during initialization.
-    pub fn init_lock_file(&self) -> PathBuf {
+    /// Sibling lock serializing publication of a new vault root.
+    pub fn publication_lock_file(&self) -> PathBuf {
         let parent = self
             .root
             .parent()
@@ -105,7 +105,12 @@ impl SmPaths {
             .and_then(|name| name.to_str())
             .filter(|name| !name.is_empty())
             .unwrap_or("sm");
-        parent.join(format!(".{name}.init.lock"))
+        parent.join(format!(".{name}.publication.lock"))
+    }
+
+    /// Backward-compatible name for the vault publication lock.
+    pub fn init_lock_file(&self) -> PathBuf {
+        self.publication_lock_file()
     }
 
     /// Token authenticating the human CLI (0600).

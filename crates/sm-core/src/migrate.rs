@@ -100,13 +100,18 @@ pub fn export_vault(paths: &SmPaths, dest: &Path) -> Result<()> {
 ///
 /// After import the vault is locked (no session). Caller should `unlock`.
 pub fn import_vault(paths: &SmPaths, src: &Path) -> Result<()> {
-    validate_import_target(paths)?;
     if !src.is_file() {
         return Err(Error::InvalidInput(format!(
             "import path is not a file: {}",
             src.display()
         )));
     }
+
+    // Init and import publish the same root.  Hold the sibling publication
+    // lock from the initial target check through the final re-check and
+    // atomic install so a concurrent init cannot win between those steps.
+    let _publication_lock = private_fs().acquire_lock(&paths.publication_lock_file())?;
+    validate_import_target(paths)?;
 
     let file = fs::File::open(src)?;
     let dec = GzDecoder::new(file);
@@ -419,6 +424,9 @@ mod tests {
     use super::*;
     use crate::types::SecretKind;
     use crate::vault::Vault;
+    use std::process::Command;
+    use std::thread;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     #[test]
@@ -631,5 +639,101 @@ mod tests {
 
         import_vault(&SmPaths::from_root(destination.path()), &package).unwrap();
         assert_eq!(fs::read(&sentinel).unwrap(), b"unowned");
+    }
+
+    #[test]
+    fn concurrent_init_and_import_have_one_publication_winner() {
+        let source = tempdir().unwrap();
+        let source_vault = Vault::new(SmPaths::from_root(source.path().join("source")));
+        source_vault.init("import-pass").unwrap();
+        source_vault
+            .set("imported", SecretKind::Token, "imported-value".into())
+            .unwrap();
+        let package = source.path().join("backup.tgz");
+        export_vault(source_vault.paths(), &package).unwrap();
+
+        let target_parent = tempdir().unwrap();
+        let target = target_parent.path().join("target");
+        let gate = target_parent.path().join("start");
+        let init_result = target_parent.path().join("init-result");
+        let import_result = target_parent.path().join("import-result");
+        let exe = std::env::current_exe().unwrap();
+
+        let mut init_worker = Command::new(&exe)
+            .args(["--exact", "vault::tests::init_worker", "--nocapture"])
+            .env("SM_TEST_INIT_ROOT", &target)
+            .env("SM_TEST_INIT_GATE", &gate)
+            .env("SM_TEST_INIT_RESULT", &init_result)
+            .spawn()
+            .unwrap();
+        let mut import_worker = Command::new(&exe)
+            .args(["--exact", "migrate::tests::import_worker", "--nocapture"])
+            .env("SM_TEST_IMPORT_ROOT", &target)
+            .env("SM_TEST_IMPORT_PACKAGE", &package)
+            .env("SM_TEST_IMPORT_GATE", &gate)
+            .env("SM_TEST_IMPORT_RESULT", &import_result)
+            .spawn()
+            .unwrap();
+
+        thread::sleep(Duration::from_millis(50));
+        fs::write(&gate, b"start").unwrap();
+
+        assert!(init_worker.wait().unwrap().success());
+        assert!(import_worker.wait().unwrap().success());
+
+        let init_outcome = fs::read_to_string(&init_result).unwrap();
+        let import_outcome = fs::read_to_string(&import_result).unwrap();
+        assert_eq!(
+            [init_outcome.trim(), import_outcome.trim()]
+                .iter()
+                .filter(|outcome| **outcome == "ok")
+                .count(),
+            1,
+            "init={init_outcome:?}, import={import_outcome:?}"
+        );
+        assert!(
+            matches!(init_outcome.trim(), "ok" | "already" | "locked")
+                && matches!(import_outcome.trim(), "ok" | "already" | "locked"),
+            "init={init_outcome:?}, import={import_outcome:?}"
+        );
+
+        let target_paths = SmPaths::from_root(&target);
+        assert!(target_paths.is_initialized());
+        if import_outcome.trim() == "ok" {
+            assert_eq!(
+                fs::read(target_paths.manifest()).unwrap(),
+                fs::read(source_vault.paths().manifest()).unwrap()
+            );
+            let imported = Vault::new(target_paths.clone());
+            imported.unlock("import-pass").unwrap();
+            assert_eq!(imported.get("imported").unwrap().value(), "imported-value");
+        } else {
+            let initialized = Vault::new(target_paths);
+            initialized.unlock("parallel-init").unwrap();
+            assert!(initialized.list().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn import_worker() {
+        let (Ok(root), Ok(package), Ok(gate), Ok(result)) = (
+            std::env::var("SM_TEST_IMPORT_ROOT"),
+            std::env::var("SM_TEST_IMPORT_PACKAGE"),
+            std::env::var("SM_TEST_IMPORT_GATE"),
+            std::env::var("SM_TEST_IMPORT_RESULT"),
+        ) else {
+            return;
+        };
+
+        while !std::path::Path::new(&gate).exists() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let outcome = match import_vault(&SmPaths::from_root(root), Path::new(&package)) {
+            Ok(()) => "ok",
+            Err(Error::AlreadyInitialized) => "already",
+            Err(Error::Io(_)) => "locked",
+            Err(_) => "other",
+        };
+        fs::write(result, outcome).unwrap();
     }
 }

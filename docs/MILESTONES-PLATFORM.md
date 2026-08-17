@@ -51,7 +51,7 @@ DoD：
 
 目标：把 Unix 特有逻辑收口到平台 adapter，并让 Linux 达到与 macOS 相同的非迁移业务能力。
 
-状态：已完成（二轮修复后复验通过，2026-08-17）。
+状态：已完成（三轮修复后复验通过，2026-08-17）。
 
 交付：
 
@@ -70,9 +70,12 @@ DoD：
 - [x] 无新增 secret 日志、argv、RPC 或临时路径泄漏；
 - [x] macOS 行为和现有 vault 格式无回归。
 
-二轮复验：Linux Docker 验收同时通过 root 与非 root 用户场景；验收环境固定包含
+三轮复验：Linux Docker 验收同时通过 root 与非 root 用户场景；验收环境固定包含
 OpenSSH client/server 和 SFTP subsystem，覆盖真实私钥、混合认证、Agent RPC/MCP
-transfer、超大小限制及响应无文件正文。
+transfer、超大小限制及响应无文件正文；Vault init/import 共享 sibling publication
+lock 并通过跨进程并发验收；运行中 daemon socket 改名/删除时 stop 拒绝清理并保留
+PID bookkeeping；transfer put 通过远端文件大小与 SHA-256 校验；泄漏断言覆盖原始
+secret、JSON 转义 secret、PEM marker/core，并通过转义 PEM 负向自测。
 
 ## PM2 / P10：Windows 对齐
 

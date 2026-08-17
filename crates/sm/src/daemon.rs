@@ -1422,12 +1422,7 @@ pub fn stop_daemon(paths: &SmPaths) -> anyhow::Result<()> {
     let peer = inspect_active_daemon_peer(paths)?;
 
     let Some(peer) = peer else {
-        // With no live RPC peer there is no daemon identity to authorize a
-        // signal against.  Clean only stale bookkeeping; never kill a PID
-        // merely because it appears in smd.pid.
-        let _ = local_rpc_transport().remove(&sock);
-        let _ = private_fs().remove_private(&pid_path);
-        return Ok(());
+        return stop_without_rpc_peer(&sock, &pid_path);
     };
 
     let pid_text = fs::read_to_string(&pid_path)
@@ -1453,6 +1448,46 @@ pub fn stop_daemon(paths: &SmPaths) -> anyhow::Result<()> {
     )?;
     local_rpc_transport().remove(&sock)?;
     private_fs().remove_private(&pid_path)?;
+    Ok(())
+}
+
+fn stop_without_rpc_peer(sock: &Path, pid_path: &Path) -> anyhow::Result<()> {
+    let pid_text = match fs::read_to_string(pid_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if sock.exists() {
+                anyhow::bail!(
+                    "daemon RPC socket has no reachable peer and no PID file; refusing cleanup"
+                );
+            }
+            // There is no daemon endpoint or bookkeeping left to clean.
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let pid = pid_text
+        .trim()
+        .parse::<i32>()
+        .context("invalid daemon pid file")?;
+    let expected = process_control().current_executable_identity()?;
+
+    match process_control().executable_identity(pid)? {
+        Some(actual) if actual == expected => {
+            if process_control().is_alive(pid, &expected)? {
+                anyhow::bail!(
+                    "daemon PID {pid} is a live sm process but its RPC socket peer is unavailable; refusing signal and cleanup"
+                );
+            }
+        }
+        Some(_) | None => {
+            // A missing PID or a PID reused by another executable is stale
+            // bookkeeping.  It is safe to remove only after this identity
+            // check; no signal is sent in this branch.
+        }
+    }
+
+    local_rpc_transport().remove(sock)?;
+    private_fs().remove_private(pid_path)?;
     Ok(())
 }
 
@@ -1625,6 +1660,59 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn stop_refuses_when_running_daemon_socket_is_renamed() {
+        let _test_guard = crate::platform::process::PROCESS_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SmPaths::from_root(dir.path().join("home"));
+        let mut child = start_running_daemon_worker(dir.path(), &paths);
+        let moved_socket = dir.path().join("smd.sock.moved");
+        std::fs::rename(paths.socket_path(), &moved_socket).unwrap();
+
+        let result = stop_daemon(&paths);
+        let alive = child.try_wait().unwrap().is_none();
+        let pid_kept = paths.pid_file().is_file();
+        let moved_kept = moved_socket.exists();
+        finish_running_daemon_worker(&mut child, &paths, &moved_socket);
+
+        assert!(result.is_err());
+        assert!(
+            alive,
+            "stop_daemon terminated the daemon without a socket peer"
+        );
+        assert!(
+            pid_kept,
+            "stop_daemon removed PID bookkeeping without a peer"
+        );
+        assert!(moved_kept);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_refuses_when_running_daemon_socket_is_deleted() {
+        let _test_guard = crate::platform::process::PROCESS_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SmPaths::from_root(dir.path().join("home"));
+        let mut child = start_running_daemon_worker(dir.path(), &paths);
+        std::fs::remove_file(paths.socket_path()).unwrap();
+
+        let result = stop_daemon(&paths);
+        let alive = child.try_wait().unwrap().is_none();
+        let pid_kept = paths.pid_file().is_file();
+        finish_running_daemon_worker(&mut child, &paths, &dir.path().join("missing.sock"));
+
+        assert!(result.is_err());
+        assert!(
+            alive,
+            "stop_daemon terminated the daemon without a socket peer"
+        );
+        assert!(
+            pid_kept,
+            "stop_daemon removed PID bookkeeping without a peer"
+        );
+    }
+
+    #[cfg(unix)]
     fn start_same_binary_socket_worker(
         parent: &std::path::Path,
         paths: &SmPaths,
@@ -1670,6 +1758,52 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn start_running_daemon_worker(
+        parent: &std::path::Path,
+        paths: &SmPaths,
+    ) -> std::process::Child {
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "daemon::tests::running_daemon_worker",
+                "--nocapture",
+            ])
+            .env("SM_TEST_DAEMON_HOME", paths.root())
+            .spawn()
+            .unwrap();
+
+        for _ in 0..300 {
+            if paths.socket_path().exists() && paths.pid_file().is_file() {
+                return child;
+            }
+            if child.try_wait().unwrap().is_some() {
+                panic!("running daemon worker exited before becoming ready");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "running daemon worker did not become ready under {}",
+            parent.display()
+        );
+    }
+
+    #[cfg(unix)]
+    fn finish_running_daemon_worker(
+        child: &mut std::process::Child,
+        paths: &SmPaths,
+        moved_socket: &std::path::Path,
+    ) {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(paths.socket_path());
+        let _ = std::fs::remove_file(moved_socket);
+        let _ = std::fs::remove_file(paths.pid_file());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn same_binary_socket_worker() {
         let (Ok(socket), Ok(ready), Ok(stop)) = (
@@ -1709,5 +1843,20 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(socket);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn running_daemon_worker() {
+        let Ok(home) = std::env::var("SM_TEST_DAEMON_HOME") else {
+            return;
+        };
+        let paths = SmPaths::from_root(home);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            run_foreground(paths)
+                .await
+                .expect("running daemon worker failed");
+        });
     }
 }

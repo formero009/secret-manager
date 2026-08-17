@@ -68,10 +68,10 @@ impl Vault {
             return Err(Error::InvalidInput("password must not be empty".into()));
         }
 
-        // The root may not exist yet, so the initialization lock lives beside
-        // it.  Re-check core files only after acquiring the cross-process lock
-        // so concurrent initializers cannot both pass the precondition.
-        let _init_lock = private_fs().acquire_lock(&self.paths.init_lock_file())?;
+        // The root may not exist yet, so the publication lock lives beside it.
+        // Re-check core files only after acquiring the cross-process lock so
+        // concurrent publishers cannot both pass the precondition.
+        let _publication_lock = private_fs().acquire_lock(&self.paths.publication_lock_file())?;
         if self.paths.has_core_files() {
             return Err(Error::AlreadyInitialized);
         }

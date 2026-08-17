@@ -9,6 +9,7 @@ RPC client path, and MCP stdio adapter.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import socket
@@ -66,6 +67,12 @@ class Acceptance:
             TOKEN_VALUE,
             self.private_key,
         )
+        self.secret_variants = {
+            variant
+            for secret in self.secrets
+            for variant in self.secret_variants_for(secret)
+            if variant
+        }
         self.base_env = os.environ.copy()
         self.base_env.pop("SM_AGENT_TOKEN", None)
         self.base_env.pop("SM_PASSWORD", None)
@@ -77,6 +84,26 @@ class Acceptance:
         )
         self.http: HTTPServer | None = None
         self.http_thread: threading.Thread | None = None
+
+    @staticmethod
+    def secret_variants_for(secret: str) -> set[str]:
+        variants = {secret}
+        for ensure_ascii in (False, True):
+            encoded = json.dumps(secret, ensure_ascii=ensure_ascii)
+            variants.add(encoded)
+            if len(encoded) >= 2:
+                variants.add(encoded[1:-1])
+
+        # A private key can leak piecemeal even when the complete PEM is not
+        # present.  Scan both marker text and each non-empty PEM body line.
+        lines = secret.splitlines()
+        if len(lines) >= 2 and lines[0].startswith("-----BEGIN "):
+            variants.add(lines[0])
+            variants.add(lines[-1])
+            variants.add(lines[0].strip("-"))
+            variants.add(lines[-1].strip("-"))
+            variants.update(line for line in lines[1:-1] if line)
+        return variants
 
     def env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         env = self.base_env.copy()
@@ -92,7 +119,7 @@ class Acceptance:
         extra_env: dict[str, str] | None = None,
         check: bool = True,
     ) -> subprocess.CompletedProcess[str]:
-        if any(any(secret in arg for secret in self.secrets) for arg in args):
+        if any(any(secret in arg for secret in self.secret_variants) for arg in args):
             fail("fixture secret entered an sm argv")
         result = subprocess.run(
             [str(self.sm), *args],
@@ -110,18 +137,36 @@ class Acceptance:
 
     def assert_clean(self, value: Any) -> None:
         encoded = value if isinstance(value, str) else json.dumps(value, sort_keys=True)
-        if any(secret in encoded for secret in self.secrets):
+        if any(secret in encoded for secret in self.secret_variants):
             fail("secret appeared in an agent-visible result")
 
     def assert_response_excludes(self, value: Any, file_body: str) -> None:
         encoded = value if isinstance(value, str) else json.dumps(value, sort_keys=True)
-        if file_body in encoded:
+        variants = self.secret_variants_for(file_body)
+        if any(variant in encoded for variant in variants):
             fail("file body appeared in an RPC or MCP response")
 
     def safe_diagnostic(self, value: str) -> str:
-        for secret in self.secrets:
+        for secret in sorted(self.secret_variants, key=len, reverse=True):
             value = value.replace(secret, "<redacted>")
         return value.strip()[:512]
+
+    def assert_remote_file(self, profile: str, remote_path: str, expected_body: str) -> None:
+        expected_bytes = expected_body.encode("utf-8")
+        expected = f"{len(expected_bytes)} {hashlib.sha256(expected_bytes).hexdigest()}"
+        command = [
+            "sh",
+            "-c",
+            "size=$(wc -c < \"$1\"); "
+            "hash=$(sha256sum \"$1\" | awk '{print $1}'); "
+            "printf '%s %s' \"$size\" \"$hash\"",
+            "sm-transfer-check",
+            remote_path,
+        ]
+        checked = self.rpc_ok("agent", "use.ssh", {"profile": profile, "command": command})
+        if checked["result"].get("stdout", "").strip() != expected:
+            fail("remote transfer file size or SHA-256 did not match")
+        self.assert_response_excludes(checked, expected_body)
 
     def socket_path(self) -> Path:
         return self.home / "runtime" / "smd.sock"
@@ -259,6 +304,14 @@ class Acceptance:
                 process.wait(timeout=3)
 
     def run(self) -> None:
+        escaped_pem = json.dumps({"private_key": self.private_key}, ensure_ascii=True)
+        try:
+            self.assert_clean(escaped_pem)
+        except RuntimeError:
+            pass
+        else:
+            fail("secret scanner did not detect a JSON-escaped PEM")
+
         self.home.mkdir(parents=True, exist_ok=True)
         self.known_hosts.parent.mkdir(parents=True, exist_ok=True)
         self.known_hosts.touch()
@@ -489,6 +542,7 @@ class Acceptance:
             if direct_put["result"]["bytes"] != direct_local.stat().st_size:
                 fail("direct agent transfer put returned the wrong size")
             self.assert_response_excludes(direct_put, direct_body)
+            self.assert_remote_file("direct-key", "/tmp/pm1-direct-agent-put.txt", direct_body)
 
             direct_get_body = "direct-agent-get-content"
             direct_seed = self.rpc_ok(
@@ -536,6 +590,7 @@ class Acceptance:
             if rpc_put["result"]["bytes"] != rpc_local.stat().st_size:
                 fail("agent RPC transfer put returned the wrong size")
             self.assert_response_excludes(rpc_put, rpc_body)
+            self.assert_remote_file("jumped", "/tmp/pm1-rpc-put.txt", rpc_body)
 
             jumped_get_body = "jumped-agent-get-content"
             remote_seed = self.rpc_ok(
@@ -657,7 +712,10 @@ class Acceptance:
             for method in ("use.run", "use.http", "use.ssh", "use.transfer"):
                 if method not in audit.stdout:
                     fail("audit is missing an exercised action")
-            if any(secret in audit.stdout or secret in audit.stderr for secret in self.secrets):
+            if any(
+                variant in audit.stdout or variant in audit.stderr
+                for variant in self.secret_variants
+            ):
                 fail("audit output contains a fixture secret")
         finally:
             self.stop_http()
