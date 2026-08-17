@@ -1,8 +1,10 @@
 # sm 实施计划（P0 → Pn）
 
 **依据**：[SPEC.md](./SPEC.md)（冲突以 SPEC 为准）  
-**目标平台（交付顺序）**：macOS 优先 → Linux 对齐 → Windows 后置  
+**目标平台（交付顺序）**：macOS 基线 → Linux 对齐 → Windows 对齐
 **完成定义**：macOS 上 SPEC §8 验收项全部通过；项目达到「人 + agent 可日常使用」的完整 MVP。
+
+平台扩展和安全迁移在实现前先遵循 [FEATURE-PLATFORM-MIGRATION.md](./FEATURE-PLATFORM-MIGRATION.md) 与 [MILESTONES-PLATFORM.md](./MILESTONES-PLATFORM.md)。两份文档完成评审前，不直接进入 P9/P10 代码实现。
 
 ---
 
