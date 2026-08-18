@@ -13,6 +13,14 @@ pub enum ErrorCode {
     Io,
     Crypto,
     Internal,
+    MigrationKeyInvalid,
+    MigrationKeyRequired,
+    MigrationKeyFileInsecure,
+    UnsupportedPackage,
+    LegacyPackageRequiresConversion,
+    UnsafeMigrationArchive,
+    ImportTargetNotEmpty,
+    MigrationInProgress,
 }
 
 impl ErrorCode {
@@ -28,6 +36,14 @@ impl ErrorCode {
             Self::Io => "io",
             Self::Crypto => "crypto",
             Self::Internal => "internal",
+            Self::MigrationKeyInvalid => "migration_key_invalid",
+            Self::MigrationKeyRequired => "migration_key_required",
+            Self::MigrationKeyFileInsecure => "migration_key_file_insecure",
+            Self::UnsupportedPackage => "unsupported_package",
+            Self::LegacyPackageRequiresConversion => "legacy_package_requires_conversion",
+            Self::UnsafeMigrationArchive => "unsafe_migration_archive",
+            Self::ImportTargetNotEmpty => "import_target_not_empty",
+            Self::MigrationInProgress => "migration_in_progress",
         }
     }
 }
@@ -54,6 +70,22 @@ pub enum Error {
     Crypto(String),
     #[error("internal error: {0}")]
     Internal(String),
+    #[error("migration key is invalid")]
+    MigrationKeyInvalid,
+    #[error("migration key file is required in non-interactive mode")]
+    MigrationKeyRequired,
+    #[error("migration key file is insecure")]
+    MigrationKeyFileInsecure,
+    #[error("unsupported migration package")]
+    UnsupportedPackage,
+    #[error("legacy package requires explicit convert-v1")]
+    LegacyPackageRequiresConversion,
+    #[error("unsafe migration archive")]
+    UnsafeMigrationArchive,
+    #[error("import target is not empty")]
+    ImportTargetNotEmpty,
+    #[error("migration is already in progress")]
+    MigrationInProgress,
     #[error("{0}")]
     Other(#[from] anyhow::Error),
 }
@@ -71,6 +103,14 @@ impl Error {
             Self::Io(_) => ErrorCode::Io,
             Self::Crypto(_) => ErrorCode::Crypto,
             Self::Internal(_) | Self::Other(_) => ErrorCode::Internal,
+            Self::MigrationKeyInvalid => ErrorCode::MigrationKeyInvalid,
+            Self::MigrationKeyRequired => ErrorCode::MigrationKeyRequired,
+            Self::MigrationKeyFileInsecure => ErrorCode::MigrationKeyFileInsecure,
+            Self::UnsupportedPackage => ErrorCode::UnsupportedPackage,
+            Self::LegacyPackageRequiresConversion => ErrorCode::LegacyPackageRequiresConversion,
+            Self::UnsafeMigrationArchive => ErrorCode::UnsafeMigrationArchive,
+            Self::ImportTargetNotEmpty => ErrorCode::ImportTargetNotEmpty,
+            Self::MigrationInProgress => ErrorCode::MigrationInProgress,
         }
     }
 }

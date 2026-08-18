@@ -14,7 +14,10 @@ pub mod vault;
 
 pub use audit::{append as audit_append, tail as audit_tail, AuditEvent};
 pub use error::{Error, ErrorCode, Result};
-pub use migrate::{export_vault, import_vault, MigrateManifest};
+pub use migrate::{
+    convert_legacy_v1, export_package, import_package, ExportOptions, ExportSummary, ImportSummary,
+    MigrationKey, MigrationWarning,
+};
 pub use paths::SmPaths;
 pub use platform::{
     platform_paths, private_fs, PlatformPaths, PrivateFs, PrivateLock, PrivateTemp,

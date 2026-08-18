@@ -26,7 +26,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 rand = "0.8"
 zeroize = { version = "1", features = ["derive"] }
 argon2 = "0.5"
-chacha20poly1305 = "0.10"
+chacha20poly1305 = { version = "0.10", features = ["stream"] }
+hkdf = "0.12"
+sha2 = "0.10"
 data-encoding = "2"
 fs-err = "3"
 libc = "0.2"
