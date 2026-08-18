@@ -22,7 +22,10 @@
 ## 已知限制
 
 - **无交互 TTY** / 完整交互式 SSH 登录壳（仅 remote command）
-- **当前仅验收 macOS**；Linux/Windows 与安全迁移 v2 按 [平台实施方案](docs/IMPLEMENTATION-PLATFORM-MIGRATION.md) 的 P9/P10/P12–P14 推进
+- macOS 与 Linux 非迁移业务能力已完成当前阶段验收；Windows 候选实现暂缓到真实
+  Windows 环境，恢复清单见 [Windows 延期任务](docs/WINDOWS-DEFERRED.md)
+- 安全迁移 package v2 尚未完成；当前下一阶段先实现和验证 macOS/Linux，完整三平台
+  互操作与 0.2.0 发布仍等待 Windows 恢复验收
 - **高熵脱敏有限**：优先 redact 本轮注入的 secret 值，非通用熵检测
 - SSH 真实跳板/主机 **login success** 依赖可达环境；自动化覆盖规划、spawn、清理与无泄漏
 - 非目标：多用户 RBAC、云 vault、生物识别唯一解锁、防本机 root 读内存

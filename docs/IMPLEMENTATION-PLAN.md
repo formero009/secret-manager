@@ -469,6 +469,10 @@ PEM marker/core，并通过转义 PEM 负向自测。
 
 **目标**：Windows 使用 Named Pipe、protected DACL 和 OpenSSH for Windows 达到同一业务语义。
 
+**当前状态（2026-08-18）**：延期，未完成。四个候选提交已保留，但真实 Windows
+runtime、PowerShell、ACL/Named Pipe 多用户和真实 OpenSSH 验收尚未执行，且静态审计
+存在待修问题。恢复规则见 [WINDOWS-DEFERRED.md](./WINDOWS-DEFERRED.md)。
+
 ### 交付物
 
 - Windows `PrivateFs`、`LocalRpcTransport`、`ProcessControl` adapter
@@ -491,6 +495,9 @@ PEM marker/core，并通过转义 PEM 负向自测。
 ## P12 / PM3 — 安全迁移 package v2
 
 **目标**：迁移包使用独立随机迁移密钥，具备认证加密、严格解析、原子 import 和 v1 恢复路径。
+
+**当前建议**：作为下一阶段先在 macOS/Linux 实现和验证；Windows 专属验证延期，但
+不得删除 Windows 解析安全规则或降低最终 DoD。
 
 ### 交付物
 
@@ -516,6 +523,8 @@ PEM marker/core，并通过转义 PEM 负向自测。
 ## P13 / PM4 — 三平台互操作
 
 **目标**：完成三平台各自 round-trip 和六个跨平台迁移方向。
+
+Windows 延期期间可以先完成四个非 Windows 格子并留存结果，但不得据此勾选 P13。
 
 ### 完成标准
 

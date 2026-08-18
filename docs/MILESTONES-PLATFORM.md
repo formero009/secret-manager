@@ -11,7 +11,7 @@ PM0 规格与方案冻结
   │
   ▼
 PM1 平台 seam + Linux 对齐
-  ├──────────────► PM2 Windows 对齐 ──┐
+  ├──────────────► PM2 Windows 对齐（延期）──┐
   └──────────────► PM3 迁移 package v2 ├──► PM4 三平台互操作 ──► PM5 发布
                                       ┘
 ```
@@ -26,6 +26,10 @@ PM1 平台 seam + Linux 对齐
 | PM3 | P12 |
 | PM4 | P13 |
 | PM5 | P14 |
+
+当前推进策略（2026-08-18）：PM2 保留候选实现但延期到真实 Windows 环境；现在继续
+PM3 的 macOS/Linux 实现。PM4 可先记录四个非 Windows 格子的结果，但必须等待 PM2
+及全部 Windows 格子完成后才能勾选。
 
 ## PM0：规格与方案冻结
 
@@ -81,6 +85,10 @@ secret、JSON 转义 secret、PEM marker/core，并通过转义 PEM 负向自测
 
 目标：Windows 使用 Named Pipe、protected DACL 和 OpenSSH for Windows 运行完整业务能力。
 
+状态：**延期，未完成**。候选实现已提交，但没有 Windows runtime 证据，静态审计仍有
+阻断项。恢复口令、已知问题和验证顺序见
+[WINDOWS-DEFERRED.md](./WINDOWS-DEFERRED.md)。DoD 保持未勾选。
+
 交付：
 
 - Windows 默认 `SM_HOME`、known_hosts 和临时目录；
@@ -103,6 +111,9 @@ DoD：
 ## PM3 / P12：安全迁移 package v2
 
 目标：实现独立迁移密钥、流式认证加密、严格归档校验和 legacy v1 转换。
+
+状态：下一阶段。先完成 macOS/Linux 的实现与同平台验证；Windows 专属 DACL、路径和
+同平台 round-trip 证据随 PM2 恢复后补齐，在此之前不得宣称三平台 PM3 验收完成。
 
 交付：
 
@@ -129,6 +140,9 @@ DoD：
 ## PM4 / P13：三平台互操作验收
 
 目标：验证同一个 package v2 和 vault 语义在三平台之间可迁移并可继续使用。
+
+延期期间可先执行并留存 macOS→macOS、Linux→Linux、macOS→Linux、Linux→macOS
+四格结果；完整 PM4 仍以九格矩阵全部通过为准。
 
 矩阵：
 

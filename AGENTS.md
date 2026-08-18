@@ -18,7 +18,8 @@
 | `tests/` | 集成测试（`SM_HOME` 临时目录） |
 | `scripts/` | 冒烟脚本 |
 
-当前阶段可能仅有 `docs/`；实现按 `docs/IMPLEMENTATION-PLAN.md` 的 P0→P8 推进。
+当前代码已完成 macOS 主能力和 PM1/Linux 对齐；后续按
+`docs/IMPLEMENTATION-PLAN.md` 与平台里程碑推进，Windows 延期状态见专门恢复清单。
 
 ## 修改范围 (Scope)
 
@@ -91,6 +92,18 @@ cargo run -p sm -- unlock
 7. 范围膨胀前先改 SPEC/计划：交互 TTY SSH、生物识别、外部密码库、Windows 完整支持等属后置。
 8. 引入依赖时优先计划中的选型基线；SSH 优先系统 OpenSSH + 安全注入，不轻易改对外语义。
 
+## Windows 延期与恢复规则
+
+- PM2 / P10 的 Windows 代码当前仅为候选实现，真实 Windows runtime、PowerShell、
+  ACL、Named Pipe 多用户和真实 OpenSSH 验收均未完成；不得将 PM2 标记为完成。
+- Windows 已知问题和恢复步骤统一记录在 `docs/WINDOWS-DEFERRED.md`，后续不得依赖
+  聊天记忆替代该文档。
+- 当用户说出 **“已经迁移到win了，继续之前的任务”** 时，视为明确恢复 PM2：
+  先读取延期清单和当前实现，修复其中问题，再在真实 Windows 环境执行完整 DoD；
+  不要求用户重新描述此前背景。
+- 在恢复口令出现前，可以继续 PM3 的 macOS/Linux 安全迁移 v2，以及 PM4 的
+  macOS/Linux 子矩阵；不得勾选完整 PM4 或宣称三平台完整支持。
+
 ## Git Workflow
 
 - 当前工作分支：`claude-changes`
@@ -115,6 +128,9 @@ cargo run -p sm -- unlock
 | P6 | migrate / 策略 |
 | P7 | Agent / MCP 适配 |
 | P8 | macOS MVP 验收（SPEC §8） |
-| P9–P10 | Linux / Windows 后置 |
+| P9 | Linux 对齐（已完成） |
+| P10 / PM2 | Windows 候选实现（延期，恢复规则见 `docs/WINDOWS-DEFERRED.md`） |
+| P12 / PM3 | 安全迁移 package v2（下一阶段，先做 macOS/Linux） |
+| P13 / PM4 | 三平台互操作（可先做 macOS/Linux 子矩阵） |
 
 **完整可用**：P8 + SPEC §8 在 macOS 通过。

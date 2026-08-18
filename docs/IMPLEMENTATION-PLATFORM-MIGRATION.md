@@ -384,6 +384,9 @@ CI 在 macOS 与 Linux 分别运行全套命令，测试使用临时 `SM_HOME`�
 
 ### PM2 / P10：Windows
 
+状态（2026-08-18）：**延期，未完成**。候选实现保留，待迁移到真实 Windows 环境后
+按 [WINDOWS-DEFERRED.md](./WINDOWS-DEFERRED.md) 修复并验收；本节定义的安全要求不变。
+
 #### 修改范围
 
 - 增加 `windows-sys` 所需 `Win32_Foundation`、`Win32_Security`、`Win32_Storage_FileSystem`、`Win32_System_Pipes`、`Win32_System_Threading` 等最小 features。
@@ -399,6 +402,9 @@ CI 在 macOS 与 Linux 分别运行全套命令，测试使用临时 `SM_HOME`�
 4. `更新：增加 Windows 平台验收`
 
 ### PM3 / P12：Migration v2
+
+PM2 延期不阻塞 package v2 的 macOS/Linux 实现。当前先完成平台无关格式、安全解析、
+一致性锁和原子导入，并在 macOS/Linux 验证；Windows 专属证据恢复 PM2 后补齐。
 
 #### 修改范围
 
@@ -426,6 +432,8 @@ migrate/
 3. `新功能：增加旧迁移包转换`
 
 ### PM4 / P13：互操作
+
+可以提前执行 macOS/Linux 四格子矩阵，但九格矩阵和 PM4 DoD 必须等待 Windows 恢复。
 
 #### CI 设计
 
