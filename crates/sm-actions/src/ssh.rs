@@ -992,6 +992,7 @@ mod tests {
         assert!(plan.args.contains(&"./-source".into()));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn scp_executor_uses_temp_auth_files_and_cleans_them() {
         let dir = tempfile::tempdir().unwrap();
@@ -1014,6 +1015,31 @@ mod tests {
         assert_eq!(output.exit_code, Some(0));
         assert!(!output.timed_out);
         assert!(std::fs::read_dir(runtime).unwrap().next().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_scp_fixture_uses_fake_exe_paths_and_private_material() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = base_scp_spec(ScpDirection::Put);
+        spec.environment = crate::platform_ssh::open_ssh_environment_with_tools(
+            dir.path().join("runtime"),
+            dir.path().join("known_hosts"),
+            PathBuf::from("fake-ssh.exe"),
+            PathBuf::from("fake-scp.exe"),
+        );
+        let plan = plan_scp_argv(&spec).unwrap();
+        assert_eq!(plan.program, "fake-scp.exe");
+        assert!(plan.uses_identity_file);
+        assert!(!plan.args.contains(&"-O".into()));
+        let key = spec
+            .environment
+            .write_private_temp("fixture-key", b"fixture-key-material")
+            .unwrap();
+        assert!(private_fs()
+            .validate_private_regular_file(key.path())
+            .is_ok());
+        drop(key);
     }
 
     #[test]
@@ -1210,6 +1236,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn remote_stdin_is_streamed_without_becoming_an_argv_argument() {
         let dir = tempfile::tempdir().unwrap();
@@ -1228,6 +1255,22 @@ mod tests {
         let output = run_ssh(spec).await.unwrap();
         assert_eq!(output.exit_code, Some(0));
         assert_eq!(output.stdout, b"line one\nline two\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ssh_fixture_uses_fake_exe_without_key_material_in_argv() {
+        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nFIXTURE\n-----END OPENSSH PRIVATE KEY-----";
+        let mut spec = base_spec(SshAuthMaterial::PrivateKey { pem: pem.into() });
+        spec.environment = crate::platform_ssh::open_ssh_environment_with_tools(
+            PathBuf::from("C:\\fixture\\runtime"),
+            PathBuf::from("C:\\fixture\\known_hosts"),
+            PathBuf::from("fake-ssh.exe"),
+            PathBuf::from("fake-scp.exe"),
+        );
+        let plan = plan_ssh_argv(&spec).unwrap();
+        assert_eq!(plan.program, "fake-ssh.exe");
+        assert!(assert_argv_has_no_secrets(&plan, &[pem, "FIXTURE"]));
     }
 
     #[test]

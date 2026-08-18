@@ -149,7 +149,7 @@ mod windows {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, FALSE, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -161,11 +161,12 @@ mod windows {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
         TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, DETACHED_PROCESS,
-        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        PROCESS_TERMINATE,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     };
 
-    const PROCESS_ACCESS: u32 = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    const PROCESS_ACCESS: u32 =
+        PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
 
     #[derive(Debug, Clone, Copy, Default)]
     pub(super) struct WindowsProcessControl;
@@ -310,10 +311,10 @@ mod windows {
             Err(error) if matches!(error.raw_os_error(), Some(2 | 6 | 87)) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let result = (|| {
+        let result: anyhow::Result<ExecutableIdentity> = (|| {
             let path = process_image_path(handle)?;
             let sid = process_sid(handle)?;
-            Ok(identity_for_path_and_sid(&path, Some(sid)))
+            identity_for_path_and_sid(&path, Some(sid))
         })();
         unsafe {
             let _ = CloseHandle(handle);
@@ -492,6 +493,7 @@ pub(crate) fn executable_identity_for_pid(pid: i32) -> anyhow::Result<Option<Exe
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn executable_identity_for_pid(pid: i32) -> anyhow::Result<Option<ExecutableIdentity>> {
     windows::executable_identity_for_pid(pid)
 }

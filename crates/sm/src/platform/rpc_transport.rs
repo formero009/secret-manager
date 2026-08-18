@@ -1,5 +1,4 @@
 use std::future::Future;
-use std::io::{Read, Write};
 use std::path::Path;
 use std::pin::Pin;
 
@@ -26,17 +25,11 @@ pub struct ServerIdentity {
 pub trait LocalRpcTransport: Clone + Copy + Send + Sync + 'static {
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
     type Listener: Send + 'static;
-    type BlockingStream: Read + Write + Send + 'static;
 
     fn bind(&self, endpoint: &Path) -> std::io::Result<Self::Listener>;
     fn accept<'a>(&self, listener: &'a mut Self::Listener) -> AcceptFuture<'a, Self::Stream>;
     fn connect<'a>(&self, endpoint: &'a Path) -> ConnectFuture<'a, Self::Stream>;
-    fn connect_blocking(&self, endpoint: &Path) -> std::io::Result<Self::BlockingStream>;
     fn peer_identity(&self, stream: &Self::Stream) -> std::io::Result<ServerIdentity>;
-    fn peer_identity_blocking(
-        &self,
-        stream: &Self::BlockingStream,
-    ) -> std::io::Result<ServerIdentity>;
     fn probe(&self, endpoint: &Path) -> std::io::Result<ServerIdentity>;
     fn remove(&self, endpoint: &Path) -> std::io::Result<()>;
 }
@@ -54,7 +47,6 @@ mod unix {
     impl LocalRpcTransport for UnixRpcTransport {
         type Stream = UnixStream;
         type Listener = UnixListener;
-        type BlockingStream = BlockingUnixStream;
 
         fn bind(&self, endpoint: &Path) -> std::io::Result<Self::Listener> {
             let listener = UnixListener::bind(endpoint)?;
@@ -73,20 +65,7 @@ mod unix {
             Box::pin(UnixStream::connect(endpoint))
         }
 
-        fn connect_blocking(&self, endpoint: &Path) -> std::io::Result<Self::BlockingStream> {
-            BlockingUnixStream::connect(endpoint)
-        }
-
         fn peer_identity(&self, stream: &Self::Stream) -> std::io::Result<ServerIdentity> {
-            use std::os::unix::io::AsRawFd;
-
-            peer_identity_from_fd(stream.as_raw_fd())
-        }
-
-        fn peer_identity_blocking(
-            &self,
-            stream: &Self::BlockingStream,
-        ) -> std::io::Result<ServerIdentity> {
             use std::os::unix::io::AsRawFd;
 
             peer_identity_from_fd(stream.as_raw_fd())
@@ -114,14 +93,16 @@ mod windows {
     use super::*;
     use std::ffi::{OsStr, OsString};
     use std::fs::File;
-    use std::io::{ErrorKind, Read, Write};
+    use std::io::ErrorKind;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
     use std::ptr::{null, null_mut};
 
     use serde::{Deserialize, Serialize};
-    use sm_core::platform::PrivateFs;
-    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+    use tokio::io::ReadBuf;
+    use tokio::net::windows::named_pipe::{
+        ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
+    };
     use windows_sys::Win32::Foundation::{
         FALSE, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
     };
@@ -129,7 +110,7 @@ mod windows {
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     };
-    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
 
     const DESCRIPTOR_VERSION: u32 = 1;
     const PIPE_PREFIX: &str = r"\\.\pipe\sm-";
@@ -151,13 +132,73 @@ mod windows {
         pipe: OsString,
     }
 
+    #[derive(Debug)]
+    pub(crate) enum WindowsPipeStream {
+        Server(NamedPipeServer),
+        Client(NamedPipeClient),
+    }
+
+    impl WindowsPipeStream {
+        fn raw_handle(&self) -> RawHandle {
+            match self {
+                Self::Server(stream) => stream.as_raw_handle(),
+                Self::Client(stream) => stream.as_raw_handle(),
+            }
+        }
+    }
+
+    impl AsyncRead for WindowsPipeStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            match self.get_mut() {
+                Self::Server(stream) => Pin::new(stream).poll_read(cx, buf),
+                Self::Client(stream) => Pin::new(stream).poll_read(cx, buf),
+            }
+        }
+    }
+
+    impl AsyncWrite for WindowsPipeStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            match self.get_mut() {
+                Self::Server(stream) => Pin::new(stream).poll_write(cx, bytes),
+                Self::Client(stream) => Pin::new(stream).poll_write(cx, bytes),
+            }
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            match self.get_mut() {
+                Self::Server(stream) => Pin::new(stream).poll_flush(cx),
+                Self::Client(stream) => Pin::new(stream).poll_flush(cx),
+            }
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            match self.get_mut() {
+                Self::Server(stream) => Pin::new(stream).poll_shutdown(cx),
+                Self::Client(stream) => Pin::new(stream).poll_shutdown(cx),
+            }
+        }
+    }
+
     #[derive(Debug, Clone, Copy, Default)]
     pub(crate) struct WindowsRpcTransport;
 
     impl LocalRpcTransport for WindowsRpcTransport {
-        type Stream = NamedPipeServer;
+        type Stream = WindowsPipeStream;
         type Listener = WindowsRpcListener;
-        type BlockingStream = File;
 
         fn bind(&self, endpoint: &Path) -> std::io::Result<Self::Listener> {
             match std::fs::symlink_metadata(endpoint) {
@@ -179,7 +220,11 @@ mod windows {
                     "current Windows process has no user SID",
                 )
             })?;
-            let pipe = OsString::from(format!("{PIPE_PREFIX}{:032x}", rand::random::<u128>()));
+            let pipe = OsString::from(format!(
+                "{PIPE_PREFIX}{}-{:032x}",
+                sid_group(&sid),
+                rand::random::<u128>()
+            ));
             let server = create_server(&pipe, true)?;
             let descriptor = EndpointDescriptor {
                 version: DESCRIPTOR_VERSION,
@@ -209,7 +254,7 @@ mod windows {
                 let pipe = listener.pipe.clone();
                 let connected =
                     std::mem::replace(&mut listener.server, create_server(&pipe, false)?);
-                Ok(connected)
+                Ok(WindowsPipeStream::Server(connected))
             })
         }
 
@@ -218,50 +263,21 @@ mod windows {
             Box::pin(async move {
                 let descriptor = read_descriptor(&endpoint)?;
                 let pipe = OsString::from(&descriptor.pipe);
+                wait_for_pipe(&pipe)?;
                 let client = ClientOptions::new().open(pipe)?;
                 let identity = identity_from_handle(client.as_raw_handle())?;
                 verify_descriptor(&descriptor, &identity)?;
-                Ok(client)
+                Ok(WindowsPipeStream::Client(client))
             })
         }
 
-        fn connect_blocking(&self, endpoint: &Path) -> std::io::Result<Self::BlockingStream> {
-            let descriptor = read_descriptor(endpoint)?;
-            let pipe = wide_path(Path::new(&descriptor.pipe));
-            let handle = unsafe {
-                CreateFileW(
-                    pipe.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    null(),
-                    OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL | SECURITY_IDENTIFICATION | SECURITY_SQOS_PRESENT,
-                    null_mut(),
-                )
-            };
-            if handle == INVALID_HANDLE_VALUE {
-                return Err(std::io::Error::last_os_error());
-            }
-            let stream = unsafe { File::from_raw_handle(handle as RawHandle) };
-            let identity = identity_from_handle(stream.as_raw_handle())?;
-            verify_descriptor(&descriptor, &identity)?;
-            Ok(stream)
-        }
-
         fn peer_identity(&self, stream: &Self::Stream) -> std::io::Result<ServerIdentity> {
-            identity_from_handle(stream.as_raw_handle())
-        }
-
-        fn peer_identity_blocking(
-            &self,
-            stream: &Self::BlockingStream,
-        ) -> std::io::Result<ServerIdentity> {
-            identity_from_handle(stream.as_raw_handle())
+            identity_from_handle(stream.raw_handle())
         }
 
         fn probe(&self, endpoint: &Path) -> std::io::Result<ServerIdentity> {
             let descriptor = read_descriptor(endpoint)?;
-            let stream = self.connect_blocking(endpoint)?;
+            let stream = connect_blocking(&descriptor)?;
             let identity = identity_from_handle(stream.as_raw_handle())?;
             verify_descriptor(&descriptor, &identity)?;
             Ok(identity)
@@ -286,14 +302,47 @@ mod windows {
         std::io::Error::other(error.to_string())
     }
 
+    fn wait_for_pipe(pipe: &OsStr) -> std::io::Result<()> {
+        let wide = wide_os(pipe);
+        let ready = unsafe { WaitNamedPipeW(wide.as_ptr(), 2_000) };
+        if ready == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn connect_blocking(descriptor: &EndpointDescriptor) -> std::io::Result<File> {
+        let pipe_name = OsString::from(&descriptor.pipe);
+        wait_for_pipe(&pipe_name)?;
+        let pipe = wide_os(&pipe_name);
+        let handle = unsafe {
+            CreateFileW(
+                pipe.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | SECURITY_IDENTIFICATION | SECURITY_SQOS_PRESENT,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_handle(handle as RawHandle) })
+    }
+
     fn create_server(pipe: &OsStr, first: bool) -> std::io::Result<NamedPipeServer> {
         let mut options = ServerOptions::new();
         options
             .first_pipe_instance(first)
             .reject_remote_clients(true)
-            .max_instances(16)
-            .write_dac(true);
-        let server = options.create(pipe)?;
+            .max_instances(16);
+        let security = private_fs()
+            .private_security_attributes()
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let server =
+            unsafe { options.create_with_security_attributes_raw(pipe, security.as_raw())? };
         if let Err(error) =
             private_fs().set_private_handle_security(server.as_raw_handle() as usize)
         {
@@ -325,10 +374,7 @@ mod windows {
             || descriptor.executable.is_empty()
             || descriptor.fingerprint.is_empty()
             || !descriptor.pipe.starts_with(PIPE_PREFIX)
-            || descriptor.pipe.len() != PIPE_PREFIX.len() + 32
-            || !descriptor.pipe[PIPE_PREFIX.len()..]
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
+            || !valid_pipe_suffix(&descriptor.pipe[PIPE_PREFIX.len()..])
         {
             return Err(std::io::Error::new(
                 ErrorKind::PermissionDenied,
@@ -336,6 +382,27 @@ mod windows {
             ));
         }
         Ok(())
+    }
+
+    fn valid_pipe_suffix(suffix: &str) -> bool {
+        let Some((sid_hash, endpoint_id)) = suffix.split_once('-') else {
+            return false;
+        };
+        sid_hash.len() == 16
+            && endpoint_id.len() == 32
+            && sid_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && endpoint_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }
+
+    fn sid_group(sid: &str) -> String {
+        const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+        const FNV_PRIME: u64 = 0x100000001b3;
+        let mut hash = FNV_OFFSET;
+        for byte in sid.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        format!("{hash:016x}")
     }
 
     fn verify_descriptor(
@@ -390,11 +457,8 @@ mod windows {
         })
     }
 
-    fn wide_path(path: &Path) -> Vec<u16> {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
+    fn wide_os(value: &OsStr) -> Vec<u16> {
+        value.encode_wide().chain(std::iter::once(0)).collect()
     }
 }
 
@@ -415,7 +479,6 @@ mod unsupported {
     impl LocalRpcTransport for UnsupportedRpcTransport {
         type Stream = tokio::io::DuplexStream;
         type Listener = ();
-        type BlockingStream = std::io::Cursor<Vec<u8>>;
 
         fn bind(&self, _: &Path) -> std::io::Result<Self::Listener> {
             Err(unsupported())
@@ -426,16 +489,7 @@ mod unsupported {
         fn connect<'a>(&self, _: &'a Path) -> ConnectFuture<'a, Self::Stream> {
             Box::pin(async { Err(unsupported()) })
         }
-        fn connect_blocking(&self, _: &Path) -> std::io::Result<Self::BlockingStream> {
-            Err(unsupported())
-        }
         fn peer_identity(&self, _: &Self::Stream) -> std::io::Result<ServerIdentity> {
-            Err(unsupported())
-        }
-        fn peer_identity_blocking(
-            &self,
-            _: &Self::BlockingStream,
-        ) -> std::io::Result<ServerIdentity> {
             Err(unsupported())
         }
         fn probe(&self, _: &Path) -> std::io::Result<ServerIdentity> {
@@ -456,7 +510,6 @@ pub type PlatformRpcTransport = unsupported::UnsupportedRpcTransport;
 
 pub type RpcStream = <PlatformRpcTransport as LocalRpcTransport>::Stream;
 pub type RpcListener = <PlatformRpcTransport as LocalRpcTransport>::Listener;
-pub type BlockingRpcStream = <PlatformRpcTransport as LocalRpcTransport>::BlockingStream;
 
 pub fn local_rpc_transport() -> PlatformRpcTransport {
     PlatformRpcTransport::default()

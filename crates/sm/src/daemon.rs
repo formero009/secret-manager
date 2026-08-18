@@ -1545,9 +1545,13 @@ fn _kind_touch(k: SecretKind) -> SecretKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::{Read, Write};
+    #[cfg(unix)]
     use std::process::Command;
+    #[cfg(unix)]
     use std::thread;
+    #[cfg(unix)]
     use std::time::Duration;
 
     #[cfg(unix)]
@@ -1710,6 +1714,46 @@ mod tests {
             pid_kept,
             "stop_daemon removed PID bookkeeping without a peer"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stop_refuses_a_live_same_binary_pid_without_named_pipe_peer() {
+        let _test_guard = crate::platform::process::PROCESS_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SmPaths::from_root(dir.path().join("home"));
+        private_fs()
+            .ensure_private_dir(&paths.runtime_dir())
+            .unwrap();
+        private_fs()
+            .atomic_write_private(
+                &paths.pid_file(),
+                format!("{}\n", std::process::id()).as_bytes(),
+            )
+            .unwrap();
+
+        let result = stop_daemon(&paths);
+        assert!(result.is_err());
+        assert!(paths.pid_file().is_file());
+        assert!(!paths.socket_path().exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stop_cleans_a_dead_windows_pid_without_signalling() {
+        let _test_guard = crate::platform::process::PROCESS_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SmPaths::from_root(dir.path().join("home"));
+        private_fs()
+            .ensure_private_dir(&paths.runtime_dir())
+            .unwrap();
+        private_fs()
+            .atomic_write_private(&paths.pid_file(), b"2147483647\n")
+            .unwrap();
+
+        stop_daemon(&paths).unwrap();
+        assert!(!paths.pid_file().exists());
+        assert!(!paths.socket_path().exists());
     }
 
     #[cfg(unix)]

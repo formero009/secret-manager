@@ -1,6 +1,5 @@
-//! Line-delimited JSON-RPC client over Unix domain socket.
+//! Line-delimited JSON-RPC client over the platform-local transport.
 
-use std::io::{BufRead as _, BufReader as StdBufReader, Write as _};
 use std::path::Path;
 use std::time::Duration;
 
@@ -12,7 +11,7 @@ use sm_rpc::{
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::platform::rpc_transport::{BlockingRpcStream, RpcStream};
+use crate::platform::rpc_transport::RpcStream;
 use crate::platform::{
     local_rpc_transport, process_control, validate_server_identity, LocalRpcTransport,
 };
@@ -22,6 +21,7 @@ pub struct RpcClient {
     stream: BufReader<RpcStream>,
     next_id: u64,
     principal: Principal,
+    hello: HelloResult,
 }
 
 struct SensitiveRequest(JsonRpcRequest);
@@ -71,26 +71,40 @@ impl RpcClient {
             stream: BufReader::new(stream),
             next_id: 1,
             principal,
+            hello: HelloResult {
+                principal,
+                ok: false,
+                server: None,
+                build_id: None,
+            },
         };
-        let hello: HelloResult = client
-            .call(
+        let hello: HelloResult = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.call(
                 "rpc.hello",
                 serde_json::to_value(AuthParams {
                     principal,
                     token: token.to_string(),
                 })?,
-            )
-            .await?;
+            ),
+        )
+        .await
+        .context("rpc.hello timed out")??;
         if !hello.ok {
             anyhow::bail!("rpc.hello rejected");
         }
         validate_daemon_compatibility(&hello)?;
+        client.hello = hello;
         Ok(client)
     }
 
     #[allow(dead_code)]
     pub fn principal(&self) -> Principal {
         self.principal
+    }
+
+    pub fn hello(&self) -> &HelloResult {
+        &self.hello
     }
 
     pub async fn call<T: serde::de::DeserializeOwned>(
@@ -197,53 +211,22 @@ pub fn probe_compatible_daemon(
     principal: Principal,
     token: &str,
 ) -> anyhow::Result<HelloResult> {
-    let transport = local_rpc_transport();
-    let expected = process_control().current_executable_identity()?;
-    let identity = transport
-        .probe(socket)
-        .with_context(|| format!("probe local RPC peer at {}", socket.display()))?;
-    validate_server_identity(&identity, &expected)
-        .with_context(|| format!("validate local RPC peer at {}", socket.display()))?;
-    let mut stream: BlockingRpcStream = transport
-        .connect_blocking(socket)
-        .with_context(|| format!("connect to {}", socket.display()))?;
-    let connected_identity = transport
-        .peer_identity_blocking(&stream)
-        .with_context(|| format!("inspect local RPC peer at {}", socket.display()))?;
-    validate_server_identity(&connected_identity, &expected)
-        .with_context(|| format!("validate connected RPC peer at {}", socket.display()))?;
-    let timeout = Some(Duration::from_secs(2));
-    stream.set_read_timeout(timeout)?;
-    stream.set_write_timeout(timeout)?;
-    let request = SensitiveRequest(JsonRpcRequest::new(
-        1,
-        "rpc.hello",
-        serde_json::to_value(AuthParams {
-            principal,
-            token: token.to_string(),
-        })?,
-    ));
-    let mut line = Zeroizing::new(serde_json::to_vec(&request.0)?);
-    line.push(b'\n');
-    stream.write_all(&line)?;
-    stream.flush()?;
-
-    let mut line = Zeroizing::new(String::new());
-    StdBufReader::new(stream).read_line(&mut line)?;
-    if line.is_empty() {
-        anyhow::bail!("daemon closed connection during rpc.hello");
+    let socket = socket.to_path_buf();
+    let token = token.to_owned();
+    let probe = async move {
+        let client = tokio::time::timeout(
+            Duration::from_secs(2),
+            RpcClient::connect(&socket, principal, &token),
+        )
+        .await
+        .context("rpc.hello timed out")??;
+        Ok(client.hello().clone())
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| handle.block_on(probe))
+    } else {
+        tokio::runtime::Runtime::new()?.block_on(probe)
     }
-    let response: JsonRpcResponse = serde_json::from_str(line.trim())?;
-    if let Some(error) = response.error {
-        anyhow::bail!("rpc.hello failed: {error}");
-    }
-    let hello: HelloResult = serde_json::from_value(
-        response
-            .result
-            .ok_or_else(|| anyhow!("rpc.hello response missing result"))?,
-    )?;
-    validate_daemon_compatibility(&hello)?;
-    Ok(hello)
 }
 
 #[cfg(test)]

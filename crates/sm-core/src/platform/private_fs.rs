@@ -118,7 +118,22 @@ pub trait PrivateFs: Send + Sync {
     fn validate_private_handle_security(&self, _handle: usize) -> Result<()> {
         Ok(())
     }
+
+    /// Create protected kernel-object security attributes for a platform
+    /// adapter that must apply its DACL at object creation time.
+    fn private_security_attributes(&self) -> Result<PrivateSecurityAttributes> {
+        Err(Error::Internal(
+            "private kernel-object security attributes are not implemented".into(),
+        ))
+    }
 }
+
+#[cfg(windows)]
+pub use windows::PrivateSecurityAttributes;
+
+#[cfg(not(windows))]
+#[derive(Debug, Default)]
+pub struct PrivateSecurityAttributes;
 
 #[cfg(unix)]
 mod unix {
@@ -520,10 +535,10 @@ mod windows {
     use windows_sys::Win32::Storage::FileSystem::{
         CreateDirectoryW, CreateFileW, GetFileAttributesW, GetFileInformationByHandle, LockFileEx,
         MoveFileExW, BY_HANDLE_FILE_INFORMATION, CREATE_NEW, DELETE, FILE_ATTRIBUTE_NORMAL,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES,
-        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, MOVEFILE_REPLACE_EXISTING,
-        MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::Win32::System::IO::OVERLAPPED;
@@ -533,6 +548,11 @@ mod windows {
 
     #[derive(Debug, Clone, Copy, Default)]
     pub(super) struct WindowsPrivateFs;
+
+    pub struct PrivateSecurityAttributes {
+        _descriptor: SecurityDescriptor,
+        attributes: SECURITY_ATTRIBUTES,
+    }
 
     struct SecurityDescriptor {
         ptr: PSECURITY_DESCRIPTOR,
@@ -594,6 +614,21 @@ mod windows {
         }
     }
 
+    impl PrivateSecurityAttributes {
+        pub fn new() -> std::io::Result<Self> {
+            let descriptor = SecurityDescriptor::new()?;
+            let attributes = descriptor.attributes();
+            Ok(Self {
+                _descriptor: descriptor,
+                attributes,
+            })
+        }
+
+        pub fn as_raw(&self) -> *mut std::ffi::c_void {
+            &self.attributes as *const SECURITY_ATTRIBUTES as *mut std::ffi::c_void
+        }
+    }
+
     impl PrivateFs for WindowsPrivateFs {
         fn ensure_private_dir(&self, path: &Path) -> Result<()> {
             if path.as_os_str().is_empty() {
@@ -604,7 +639,7 @@ mod windows {
             if fs::symlink_metadata(path).is_ok() {
                 self.validate_directory_shape(path)?;
                 set_private_security(path)?;
-                return Ok(());
+                return self.validate_private_dir(path);
             }
 
             let parent = path.parent().ok_or_else(|| {
@@ -640,7 +675,7 @@ mod windows {
         fn ensure_private_file(&self, path: &Path) -> Result<()> {
             self.validate_regular_shape(path)?;
             set_private_security(path)?;
-            Ok(())
+            self.validate_private_regular_file(path)
         }
 
         fn validate_private_regular_file(&self, path: &Path) -> Result<()> {
@@ -696,6 +731,9 @@ mod windows {
             prefix: &str,
             suffix: &str,
         ) -> Result<PrivateTemp> {
+            if fs::symlink_metadata(parent).is_err() {
+                self.ensure_private_dir(parent)?;
+            }
             let parent = self.validate_private_child_parent(parent)?;
             for _ in 0..32 {
                 let path = parent.join(format!("{prefix}-{}{suffix}", Uuid::new_v4()));
@@ -789,7 +827,7 @@ mod windows {
                         windows_sys::Win32::Foundation::GENERIC_READ
                             | windows_sys::Win32::Foundation::GENERIC_WRITE,
                         OPEN_EXISTING,
-                        FILE_ATTRIBUTE_NORMAL,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
                         None,
                     )?
                 }
@@ -808,13 +846,14 @@ mod windows {
                         windows_sys::Win32::Foundation::GENERIC_READ
                             | windows_sys::Win32::Foundation::GENERIC_WRITE,
                         OPEN_EXISTING,
-                        FILE_ATTRIBUTE_NORMAL,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
                         None,
                     )?,
                     Err(error) => return Err(error.into()),
                 },
                 Err(error) => return Err(error.into()),
             };
+            self.validate_regular_shape(path)?;
             validate_private_security(path)?;
             let mut overlapped = OVERLAPPED::default();
             let ok = unsafe {
@@ -866,13 +905,13 @@ mod windows {
         fn set_private_executable(&self, path: &Path) -> Result<()> {
             self.validate_regular_shape(path)?;
             set_private_security(path)?;
-            Ok(())
+            self.validate_private_regular_file(path)
         }
 
         fn set_private_endpoint(&self, path: &Path) -> Result<()> {
             self.validate_regular_shape(path)?;
             set_private_security(path)?;
-            Ok(())
+            self.validate_private_regular_file(path)
         }
 
         fn set_private_handle_security(&self, handle: usize) -> Result<()> {
@@ -919,6 +958,10 @@ mod windows {
                 let _ = windows_sys::Win32::Foundation::LocalFree(descriptor as HLOCAL);
             }
             validation
+        }
+
+        fn private_security_attributes(&self) -> Result<PrivateSecurityAttributes> {
+            PrivateSecurityAttributes::new().map_err(Error::Io)
         }
 
         fn remove_private(&self, path: &Path) -> Result<()> {
@@ -1189,6 +1232,18 @@ mod windows {
     }
 
     fn set_private_security(path: &Path) -> Result<()> {
+        if is_reparse(path)? {
+            return Err(Error::InvalidInput(format!(
+                "refusing to change security on a Windows reparse point: {}",
+                path.display()
+            )));
+        }
+        if !owner_is_current_user(path)? {
+            return Err(Error::InvalidInput(format!(
+                "Windows private object is not owned by the current user: {}",
+                path.display()
+            )));
+        }
         let descriptor = SecurityDescriptor::new()?;
         let dacl = descriptor.dacl()?;
         let wide = wide_path(path);
@@ -1590,6 +1645,84 @@ mod tests {
                     & 0o777,
                 0o700
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_validation_rejects_reparse_point_and_broad_dacl() {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        private_fs()
+            .atomic_write_private(&target, b"fixture")
+            .unwrap();
+
+        let link = dir.path().join("link");
+        match std::os::windows::fs::symlink_file(&target, &link) {
+            Ok(()) => assert!(private_fs().validate_private_regular_file(&link).is_err()),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(error) => panic!("could not create Windows reparse-point fixture: {error}"),
+        }
+
+        let wide = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>();
+        let result = unsafe {
+            SetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        assert_eq!(result, 0);
+        assert!(private_fs().validate_private_regular_file(&target).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_private_temp_creates_missing_private_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("runtime").join("tmp");
+        let temp = write_private_temp(&parent, "fixture", b"data").unwrap();
+
+        assert!(parent.is_dir());
+        assert!(private_fs().validate_private_dir(&parent).is_ok());
+        assert!(private_fs()
+            .validate_private_regular_file(temp.path())
+            .is_ok());
+        let path = temp.path().to_path_buf();
+        drop(temp);
+        assert!(!path.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_private_lock_rejects_reparse_point_without_touching_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.lock");
+        let link = dir.path().join("link.lock");
+        private_fs()
+            .atomic_write_private(&target, b"untouched")
+            .unwrap();
+
+        match std::os::windows::fs::symlink_file(&target, &link) {
+            Ok(()) => {
+                assert!(private_fs().acquire_lock(&link).is_err());
+                assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => (),
+            Err(error) => panic!("could not create Windows reparse-point fixture: {error}"),
         }
     }
 }

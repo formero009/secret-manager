@@ -1,0 +1,25 @@
+name: Platform PM2
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  platform-pm2:
+    runs-on: windows-latest
+    env:
+      SM_HOME: ${{ runner.temp }}\sm-pm2-cargo-home
+      SM_KNOWN_HOSTS: ${{ runner.temp }}\sm-pm2-known_hosts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: rustfmt --check scripts/windows-fake-openssh.rs
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --all-targets
+      - run: cargo build
+      - name: Windows temporary-home acceptance
+        shell: pwsh
+        run: ./scripts/windows-acceptance.ps1

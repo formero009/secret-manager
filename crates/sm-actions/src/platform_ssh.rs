@@ -16,6 +16,7 @@ pub trait OpenSshEnvironment: Clone + Send + Sync + 'static {
     fn write_askpass_helper(&self) -> anyhow::Result<PrivateTemp>;
 }
 
+#[cfg(unix)]
 const POSIX_ASKPASS_SCRIPT: &[u8] = br#"#!/bin/sh
 # sm multi-host askpass - secrets only via SM_ASKPASS_MAP / SM_ASKPASS_FILE (0600).
 PROMPT="${1-}"
@@ -287,6 +288,15 @@ mod tests {
         let env = open_ssh_environment(dir.path().join("tmp"), dir.path().join("known_hosts"));
         assert_eq!(env.ssh_program(), Path::new("ssh.exe"));
         assert_eq!(env.scp_program(), Path::new("scp.exe"));
+
+        let fake = open_ssh_environment_with_tools(
+            dir.path().join("fake-tmp"),
+            dir.path().join("known_hosts"),
+            PathBuf::from("fake-ssh.exe"),
+            PathBuf::from("fake-scp.exe"),
+        );
+        assert_eq!(fake.ssh_program(), Path::new("fake-ssh.exe"));
+        assert_eq!(fake.scp_program(), Path::new("fake-scp.exe"));
 
         let helper = env.write_askpass_helper().unwrap();
         assert_eq!(
