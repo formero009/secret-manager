@@ -496,8 +496,9 @@ runtime、PowerShell、ACL/Named Pipe 多用户和真实 OpenSSH 验收尚未执
 
 **目标**：迁移包使用独立随机迁移密钥，具备认证加密、严格解析、原子 import 和 v1 恢复路径。
 
-**当前建议**：作为下一阶段先在 macOS/Linux 实现和验证；Windows 专属验证延期，但
-不得删除 Windows 解析安全规则或降低最终 DoD。
+**当前状态（2026-08-18）**：macOS/Linux 的 PM3 实现与同平台安全验证已完成；Windows
+runtime、DACL、reparse point 和 Named Pipe 专属验证继续按 [WINDOWS-DEFERRED.md](./WINDOWS-DEFERRED.md)
+延期。本阶段未进入 PM4，也不宣称三平台完整支持。
 
 ### 交付物
 
@@ -510,11 +511,14 @@ runtime、PowerShell、ACL/Named Pipe 多用户和真实 OpenSSH 验收尚未执
 
 ### 完成标准
 
-- [ ] 同平台 v2 round-trip 通过
-- [ ] 错误 key、篡改、截断、重排、超限和危险归档均拒绝
-- [ ] import 失败无半成品，成功后 locked
-- [ ] 并发 mutation 不产生混合状态迁移包
-- [ ] v1 可显式转换且不修改原包
+- [x] macOS/Linux 同平台 v2 round-trip 通过
+- [x] 错误 key、篡改、截断、重排、超限和危险归档均拒绝
+- [x] import 失败无半成品，成功后 locked
+- [x] 并发 mutation 不产生混合状态迁移包
+- [x] v1 可显式转换且不修改原包
+
+以上勾选表示本阶段交付的 macOS/Linux 范围；Windows runtime、DACL、reparse point
+和 Named Pipe 真实验收仍属于延期项，不得据此勾选 P10/PM2 或 P13/PM4。
 
 完整任务与测试见平台实施方案 PM3。
 

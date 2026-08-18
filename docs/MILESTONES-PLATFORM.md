@@ -112,8 +112,9 @@ DoD：
 
 目标：实现独立迁移密钥、流式认证加密、严格归档校验和 legacy v1 转换。
 
-状态：下一阶段。先完成 macOS/Linux 的实现与同平台验证；Windows 专属 DACL、路径和
-同平台 round-trip 证据随 PM2 恢复后补齐，在此之前不得宣称三平台 PM3 验收完成。
+状态：**已完成 macOS/Linux 范围（2026-08-18）**。Windows 专属 DACL、reparse point、
+Named Pipe 和 Windows runtime round-trip 证据继续延期；本阶段未进入 PM4，不宣称三平台
+PM3 或完整三平台支持。
 
 交付：
 
@@ -128,14 +129,15 @@ DoD：
 
 DoD：
 
-- [ ] 正确迁移密钥 round-trip 通过；
-- [ ] 错误密钥、header/payload 篡改、截断、重排和超限包均拒绝；
-- [ ] v1 直接 import 返回明确转换错误，convert-v1 成功；
-- [ ] 非空目标、symlink/reparse point、重复路径、link/device、ADS/保留名/大小写碰撞均拒绝；
-- [ ] 任一失败路径无已初始化目标 vault、无明文 staging、无迁移密钥残留；
-- [ ] 并发 set/rm/passwd/profile/policy/config 时，export 只产生单一一致状态的快照；
-- [ ] 导入后 locked，原密码和恢复密钥仍可解锁；
-- [ ] 本阶段只验证同平台 round-trip，不提前宣称跨平台互操作完成。
+- [x] macOS/Linux 正确迁移密钥 round-trip 通过；
+- [x] 错误密钥、header/payload 篡改、截断、重排和超限包均拒绝；
+- [x] v1 直接 import 返回明确转换错误，convert-v1 成功；
+- [x] 非空目标、Unix symlink/special file、重复路径、ADS/保留名/大小写碰撞均拒绝；Windows
+  reparse point 真实验收延期；
+- [x] 任一失败路径无已初始化目标 vault、无明文 staging、无迁移密钥残留；
+- [x] 并发 set/rm/passwd/profile/policy/config 时，export 只产生单一一致状态的快照；
+- [x] 导入后 locked，原密码和恢复密钥仍可解锁；
+- [x] 本阶段只验证同平台 round-trip，不提前宣称跨平台互操作完成。
 
 ## PM4 / P13：三平台互操作验收
 

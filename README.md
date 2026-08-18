@@ -16,7 +16,7 @@
 - `run --with` 注入 env + 对本轮 secret 脱敏 + 审计（无明文）
 - SSH：密码（ASKPASS，argv 无密码）、私钥（临时 0600 清理）、**jumps 跳板链**、`~/.ssh/known_hosts`
 - HTTP：`{{secret:name}}` 展开 + host 策略
-- 迁移：`migrate export|import`（排除 `runtime/`）
+- 安全迁移 package v2：`migrate keygen|export|import|convert-v1`（`.smpkg`，排除 `runtime/`）
 - Agent：RPC 示例 + `sm mcp` 适配（无 `secret_get`；含 `profile_list` / `profile_get`）
 - **Config profile**：整套非敏感配置（如 LLM base_url/model）+ `{"$secret":"…"}` 引用；agent 可读、不展开
 ## 已知限制
@@ -24,8 +24,8 @@
 - **无交互 TTY** / 完整交互式 SSH 登录壳（仅 remote command）
 - macOS 与 Linux 非迁移业务能力已完成当前阶段验收；Windows 候选实现暂缓到真实
   Windows 环境，恢复清单见 [Windows 延期任务](docs/WINDOWS-DEFERRED.md)
-- 安全迁移 package v2 尚未完成；当前下一阶段先实现和验证 macOS/Linux，完整三平台
-  互操作与 0.2.0 发布仍等待 Windows 恢复验收
+- 安全迁移 package v2 已完成 macOS/Linux 的同平台安全路径；跨平台矩阵（PM4）和完整三平台
+  发布仍等待 Windows 恢复验收
 - **高熵脱敏有限**：优先 redact 本轮注入的 secret 值，非通用熵检测
 - SSH 真实跳板/主机 **login success** 依赖可达环境；自动化覆盖规划、spawn、清理与无泄漏
 - 非目标：多用户 RBAC、云 vault、生物识别唯一解锁、防本机 root 读内存
@@ -87,9 +87,9 @@ sm profile set llm/openai --action config --labels llm \
 sm profile show llm/openai --json        # agent 同权可读；无明文 key
 sm ssh jumper -- uptime
 sm run --with api/github=GITHUB_TOKEN -- gh api user
-sm migrate export ./backup.tgz
+sm migrate export ./backup.smpkg --migration-key-file /secure/path/migration.key
 # 另一台机器 / 新 SM_HOME：
-sm migrate import ./backup.tgz && sm unlock
+sm migrate import ./backup.smpkg --migration-key-file /secure/path/migration.key && sm unlock
 ```
 ## Daemon / Agent / MCP
 
@@ -186,7 +186,9 @@ Claude Code / Claude Desktop 配置示例：
 | `sm set` / `get` / `list` / `rm` | 人用 CRUD（get 仅 human） |
 | `sm run --with NAME[=ENV] -- cmd…` | 注入 env 后执行（策略 allowlist） |
 | `sm profile …` / `sm ssh` / `sm http` | profile 与 action |
-| `sm migrate export\|import <path>` | 跨机打包密文 vault（**不含 runtime/**） |
+| `sm migrate keygen <path>` | 创建一次性 `.smpkg` 迁移密钥文件（不打印密钥） |
+| `sm migrate export\|import <path>` | 使用独立迁移密钥打包/导入密文 vault（**不含 runtime/**） |
+| `sm migrate convert-v1 <old.tgz> <new.smpkg>` | 显式验证并转换旧 v1 包 |
 | `sm passwd` | 改口令（**保留恢复密钥 slot**） |
 | `sm audit [-n N]` | 查看最近审计行（元数据，无明文） |
 | `sm daemon run\|start\|stop\|status` | 守护进程 |
@@ -194,23 +196,38 @@ Claude Code / Claude Desktop 配置示例：
 
 ## 迁移
 
-以下是 0.1.x 当前实现的 v1 tar.gz 流程。0.2.0 将升级为带独立迁移密钥的 `.smpkg` package v2，并提供 v1 显式转换；方案见 [三平台与安全迁移](docs/FEATURE-PLATFORM-MIGRATION.md)。
+当前迁移格式是带独立 256-bit 迁移密钥的 package v2（`.smpkg`）。非交互脚本必须通过
+`--migration-key-file` 提供私有 key file；key file 内容不进入 argv、环境变量或日志。
 
 ```bash
-# 机器 A
-sm migrate export ./sm-backup.tgz
+# 机器 A：key file 只创建一次，并通过安全渠道带到机器 B
+sm migrate keygen /secure/path/migration.key
+sm migrate export ./sm-backup.smpkg \
+  --migration-key-file /secure/path/migration.key
 
 # 机器 B（空的 SM_HOME）
 export SM_HOME=/path/to/new-home
-sm migrate import ./sm-backup.tgz
+sm migrate import ./sm-backup.smpkg \
+  --migration-key-file /secure/path/migration.key
 sm unlock    # 原口令或恢复密钥
 sm list
 ```
 
-- 包内：`config.toml`、`vault/manifest.json`、`master.wrap`、`entries/`、`profiles/`、`policy.json`、可选 `audit.log`，以及 `sm-migrate.json` 标记。
-- **排除** `runtime/`（session 解锁态、socket、token、pid）。
-- 导入校验 `format_version`；导入后必须重新 `unlock`。
-- 目标 `SM_HOME` 若已初始化会失败（避免覆盖）。
+- v2 外层使用 `SMMIGR2\0`、HKDF-SHA-256 和 XChaCha20-Poly1305 authenticated stream；业务 payload
+  压缩后加密，包含 `config.toml`、vault manifest、`master.wrap`、密文 entries、profiles 和 policy。
+- `audit.log` 默认不迁移；human 显式指定 `--include-audit` 才纳入加密 payload。
+- **排除** `runtime/`（session 解锁态、socket、token、pid、lock、endpoint descriptor）以及 `known_hosts`。
+- 导入只接受不存在或安全的空 `SM_HOME`，完整验证后整目录原子安装；导入后 vault 保持 locked，token 在 staging
+  中重新生成。
+- v1 `tar.gz` 不会被静默导入；对可信来源的旧包使用隐藏输入的显式转换：
+
+  ```bash
+  sm migrate keygen /secure/path/new-migration.key
+  sm migrate convert-v1 ./old.tgz ./converted.smpkg \
+    --migration-key-file /secure/path/new-migration.key
+  ```
+
+  `convert-v1` 不修改原包，也不会先写入真实目标 `SM_HOME`；v1 缺少包级认证，只应转换可信来源。
 
 ## 改口令
 

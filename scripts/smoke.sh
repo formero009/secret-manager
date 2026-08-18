@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sm 0.1.0 macOS MVP smoke: init → set → list → run → migrate (temp SM_HOME).
+# sm 0.1.0 macOS PM3 smoke: init → set → list → run → migrate v2 (temp SM_HOME).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -55,9 +55,12 @@ if ! echo "$RUN_OUT" | grep -q 'REDACTED'; then
   exit 1
 fi
 
-BACKUP="$TMP/backup.tgz"
+MIGRATION_KEY="$TMP/migration.key"
+BACKUP="$TMP/backup.smpkg"
+echo "==> migrate keygen"
+"$SM_BIN" migrate keygen "$MIGRATION_KEY" >/dev/null
 echo "==> migrate export $BACKUP"
-"$SM_BIN" migrate export "$BACKUP" >/dev/null
+"$SM_BIN" migrate export "$BACKUP" --migration-key-file "$MIGRATION_KEY" >/dev/null
 [[ -f "$BACKUP" ]] || {
   echo "export missing $BACKUP" >&2
   exit 1
@@ -66,9 +69,8 @@ echo "==> migrate export $BACKUP"
 # import into a fresh home
 IMPORT_HOME="$TMP/import-home"
 export SM_HOME="$IMPORT_HOME"
-mkdir -p "$SM_HOME"
 echo "==> migrate import"
-"$SM_BIN" migrate import "$BACKUP" >/dev/null
+"$SM_BIN" migrate import "$BACKUP" --migration-key-file "$MIGRATION_KEY" >/dev/null
 echo "==> unlock + list after import"
 "$SM_BIN" unlock >/dev/null
 LIST2="$("$SM_BIN" list)"

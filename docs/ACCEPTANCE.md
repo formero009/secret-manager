@@ -1,10 +1,10 @@
-# sm 0.1.0 MVP 验收记录（macOS）
+# sm 0.1.0 MVP / PM3 验收记录（macOS）
 
-**对照**：`docs/SPEC.md` §7、§8；`docs/IMPLEMENTATION-PLAN.md` P8  
-**日期**：2026-07-14  
+**对照**：`docs/SPEC.md` §7、§8；`docs/IMPLEMENTATION-PLAN.md` P8、P12
+**日期**：2026-08-18
 **平台**：macOS (darwin)，OpenSSH 客户端可用  
 **版本**：workspace `0.1.0`  
-**证据基线**：`cargo test --workspace` 全绿；集成测试 `crates/sm/tests/cli_p0.rs`–`cli_p7.rs` + 单元测试
+**证据基线**：macOS workspace 测试、PM3 迁移单元/集成测试；Linux root/non-root 证据单列于 PM3 小节
 
 勾选说明：
 
@@ -28,9 +28,32 @@
 ## §8.2 迁移
 
 - [x] export/import 后，用原口令或恢复密钥可解锁并列出相同逻辑名条目  
-  - 证据：`migrate::export_import_roundtrip_excludes_runtime`、`cli_p6::export_import_new_home_unlock_list_get`
+  - 证据：`migrate::tests::package_v2_roundtrip_preserves_private_key_profiles_and_policy`、`cli_p6::export_import_new_home_unlock_list_get`
 - [x] 迁移包不含 daemon 解锁态（排除 `runtime/`）  
-  - 证据：同上 + 导入路径显式拒绝 `runtime/*`
+  - 证据：`cli_p6::export_import_new_home_unlock_list_get`（目标 runtime/session/socket 不继承，token 重新生成）
+
+## PM3 / P12 安全迁移 package v2
+
+- [x] 独立 `smk1_` 迁移密钥、key file 权限、拒绝覆盖和非 TTY 缺 key
+  - 证据：`migrate::key::*`、`cli_p6::noninteractive_migration_requires_private_key_file`、keygen 权限断言
+- [x] v2 envelope 使用固定 magic、HKDF-SHA-256、XChaCha20-Poly1305 stream、原始 header AAD、gzip 内层和硬上限
+  - 证据：`migrate::envelope`、`migrate::tests::package_v2_rejects_wrong_key_and_stream_mutations`
+- [x] 错误 key、header/payload 篡改、截断、尾部追加和 chunk 重排拒绝
+  - 证据：`migrate::tests::package_v2_rejects_wrong_key_and_stream_mutations`、`migrate::tests::package_v2_rejects_reordered_authenticated_chunks`
+- [x] allowlist、路径逃逸、重复项、大小写碰撞、ADS、保留名、链接和特殊文件拒绝
+  - 证据：`migrate::archive::tests::*`
+- [x] 非空/已初始化/不安全目标、SM_HOME 内导出目标和失败清理
+  - 证据：`migrate::tests::export_and_import_target_safety_checks_preserve_state`
+- [x] 快照 mutation lock 覆盖 secret/profile/passwd 写路径，冲突返回 `migration_in_progress`
+  - 证据：`migrate::tests::migration_lock_serializes_mutations_and_snapshot`、`vault`/`profile` mutation tests
+- [x] v1 直接 import 明确拒绝；`convert-v1` 在私有 staging 中验证并生成全新 v2，原包不变
+  - 证据：`migrate::legacy::tests::convert_v1_roundtrip_preserves_vault_and_does_not_modify_source`
+- [x] macOS root/user 同平台 v2 round-trip 通过
+  - 证据：workspace tests + `cli_p6`，全部使用临时 `SM_HOME`
+- [x] Linux root/non-root 临时 `SM_HOME` 验收通过
+  - 证据：Linux 容器中 root 与 UID 1000 分别执行 `cargo test -p sm-core migrate --ignore-rust-version` 和 `cargo test -p sm --test cli_p6 --ignore-rust-version`；未将 workspace 中既有 daemon 超时测试计入 PM3 证据
+- [ ] Windows runtime、DACL、reparse point 和 Named Pipe 真实验收
+  - 说明：按 `docs/WINDOWS-DEFERRED.md` 延期；本阶段不宣称 PM2/Windows 完成
 
 ## §8.3 run
 
@@ -120,9 +143,12 @@
 
 | 检查 | 结果 |
 |------|------|
-| `cargo test --workspace` | 全绿（2026-07-14） |
-| `cargo clippy --workspace --all-targets -- -D warnings` | 通过（P8 修关键项） |
-| `scripts/smoke.sh` | 有：临时 `SM_HOME` 跑 init/set/list/run/migrate |
+| `cargo fmt --all -- --check` | 通过（macOS，2026-08-18） |
+| `cargo clippy --all-targets -- -D warnings` | 通过（macOS，2026-08-18） |
+| `cargo test` | 通过（macOS，2026-08-18） |
+| `cargo build` | 通过（macOS，2026-08-18） |
+| `scripts/smoke.sh` | 通过：临时 `SM_HOME` 跑 init/set/list/run/migrate v2（macOS，2026-08-18） |
+| Linux PM3 定向测试 | root/UID 1000 均通过 `sm-core migrate` + `sm cli_p6`；workspace 全量尝试有既有 `cli_config_profile::config_profile_inline_data_flag` daemon `rpc.hello` 超时，未计入 PM3 证据 |
 
 ---
 
