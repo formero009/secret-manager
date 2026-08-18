@@ -93,6 +93,12 @@ pub trait PrivateFs: Send + Sync {
     fn validate_private_regular_file(&self, path: &Path) -> Result<()>;
     fn atomic_write_private(&self, path: &Path, bytes: &[u8]) -> Result<()>;
     fn create_private_temp(&self, parent: &Path, prefix: &str) -> Result<PrivateTemp>;
+    fn create_private_temp_with_suffix(
+        &self,
+        parent: &Path,
+        prefix: &str,
+        suffix: &str,
+    ) -> Result<PrivateTemp>;
     fn create_private_dir(&self, parent: &Path, prefix: &str) -> Result<PrivateDir>;
     fn remove_private_dir(&self, path: &Path, identity: &PrivateDirIdentity) -> Result<()>;
     fn acquire_lock(&self, path: &Path) -> Result<PrivateLock>;
@@ -219,9 +225,18 @@ mod unix {
         }
 
         fn create_private_temp(&self, parent: &Path, prefix: &str) -> Result<PrivateTemp> {
+            self.create_private_temp_with_suffix(parent, prefix, "")
+        }
+
+        fn create_private_temp_with_suffix(
+            &self,
+            parent: &Path,
+            prefix: &str,
+            suffix: &str,
+        ) -> Result<PrivateTemp> {
             self.ensure_private_dir(parent)?;
             for _ in 0..16 {
-                let name = format!("{prefix}-{}", Uuid::new_v4());
+                let name = format!("{prefix}-{}{suffix}", Uuid::new_v4());
                 let path = parent.join(name);
                 match OpenOptions::new()
                     .write(true)
@@ -672,9 +687,18 @@ mod windows {
         }
 
         fn create_private_temp(&self, parent: &Path, prefix: &str) -> Result<PrivateTemp> {
+            self.create_private_temp_with_suffix(parent, prefix, "")
+        }
+
+        fn create_private_temp_with_suffix(
+            &self,
+            parent: &Path,
+            prefix: &str,
+            suffix: &str,
+        ) -> Result<PrivateTemp> {
             let parent = self.validate_private_child_parent(parent)?;
             for _ in 0..32 {
-                let path = parent.join(format!("{prefix}-{}", Uuid::new_v4()));
+                let path = parent.join(format!("{prefix}-{}{suffix}", Uuid::new_v4()));
                 let descriptor = SecurityDescriptor::new()?;
                 let file = open_file(
                     &path,
@@ -1360,6 +1384,14 @@ mod unsupported {
         fn create_private_temp(&self, _: &Path, _: &str) -> Result<PrivateTemp> {
             Err(unsupported())
         }
+        fn create_private_temp_with_suffix(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+        ) -> Result<PrivateTemp> {
+            Err(unsupported())
+        }
         fn create_private_dir(&self, _: &Path, _: &str) -> Result<PrivateDir> {
             Err(unsupported())
         }
@@ -1398,7 +1430,16 @@ pub fn private_fs() -> &'static dyn PrivateFs {
 }
 
 pub fn write_private_temp(parent: &Path, prefix: &str, bytes: &[u8]) -> Result<PrivateTemp> {
-    let mut temp = private_fs().create_private_temp(parent, prefix)?;
+    write_private_temp_with_suffix(parent, prefix, "", bytes)
+}
+
+pub fn write_private_temp_with_suffix(
+    parent: &Path,
+    prefix: &str,
+    suffix: &str,
+    bytes: &[u8],
+) -> Result<PrivateTemp> {
+    let mut temp = private_fs().create_private_temp_with_suffix(parent, prefix, suffix)?;
     {
         let mut file = OpenOptions::new()
             .write(true)

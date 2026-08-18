@@ -36,7 +36,7 @@ pub trait ProcessControl: Send + Sync {
     ) -> anyhow::Result<()>;
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 pub(crate) static PROCESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(unix)]
@@ -609,5 +609,41 @@ mod tests {
         assert!(child.try_wait().unwrap().is_none());
         child.kill().unwrap();
         let _ = child.wait();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn windows_identity_includes_current_user_sid() {
+        let _test_guard = PROCESS_TEST_LOCK.lock().unwrap();
+        let identity = process_control().current_executable_identity().unwrap();
+        assert!(identity.sid.as_deref().is_some_and(|sid| !sid.is_empty()));
+    }
+
+    #[test]
+    fn windows_stop_refuses_pid_reuse_by_another_image() {
+        let _test_guard = PROCESS_TEST_LOCK.lock().unwrap();
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "ping", "127.0.0.1", "-n", "11", "-w", "1000"])
+            .spawn()
+            .unwrap();
+        let expected = process_control().current_executable_identity().unwrap();
+        let result =
+            process_control().terminate(child.id() as i32, &expected, Duration::from_millis(100));
+        assert!(result.is_err());
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn windows_stale_pid_is_reported_dead_without_signalling() {
+        let _test_guard = PROCESS_TEST_LOCK.lock().unwrap();
+        let expected = process_control().current_executable_identity().unwrap();
+        assert!(!process_control().is_alive(i32::MAX, &expected).unwrap());
     }
 }

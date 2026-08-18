@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+use sm_core::platform::write_private_temp_with_suffix;
 use sm_core::platform::{platform_paths, private_fs, write_private_temp, PrivateTemp};
 
 /// OpenSSH runtime environment used by both SSH commands and SCP transfers.
@@ -53,6 +55,20 @@ if [ -n "$SM_ASKPASS_FILE" ] && [ -f "$SM_ASKPASS_FILE" ]; then
   exit 0
 fi
 exit 1
+"#;
+
+/// Windows OpenSSH invokes `SSH_ASKPASS` as a process.  Keep the launcher
+/// secret-free: the prompt is passed as an argument, while all credential
+/// material is read from the private map/file named by the environment.
+#[cfg(windows)]
+const WINDOWS_ASKPASS_SCRIPT: &[u8] = br#"@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+set "SM_ASKPASS_PROMPT=%~1"
+powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ^
+  "$p=$env:SM_ASKPASS_PROMPT; $f=$env:SM_ASKPASS_MAP; if ([string]::IsNullOrEmpty($f)) {$f=$env:SM_ASKPASS_FILE}; if ([string]::IsNullOrEmpty($f)) {exit 1}; try {$json=Get-Content -LiteralPath $f -Raw -ErrorAction Stop; $m=$json | ConvertFrom-Json; $props=@($m.PSObject.Properties); $hit=$props | Where-Object {$_.Name -eq $p} | Select-Object -First 1; if (-not $hit) {$hit=$props | Where-Object {$_.Name -and $p.Contains($_.Name)} | Sort-Object {$_.Name.Length} -Descending | Select-Object -First 1}; if (-not $hit -and $props.Count -eq 1) {$hit=$props[0]}; if ($hit) {[Console]::Out.Write([string]$hit.Value); exit 0}; exit 1} catch {exit 1}"
+set "SM_ASKPASS_STATUS=%ERRORLEVEL%"
+set "SM_ASKPASS_PROMPT="
+endlocal & exit /b %SM_ASKPASS_STATUS%
 "#;
 
 #[cfg(unix)]
@@ -110,11 +126,71 @@ impl OpenSshEnvironment for UnixOpenSshEnvironment {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub struct WindowsOpenSshEnvironment {
+    ssh_program: PathBuf,
+    scp_program: PathBuf,
+    known_hosts: PathBuf,
+    temp_dir: PathBuf,
+}
+
+#[cfg(windows)]
+impl WindowsOpenSshEnvironment {
+    fn new(
+        temp_dir: PathBuf,
+        known_hosts: PathBuf,
+        ssh_program: PathBuf,
+        scp_program: PathBuf,
+    ) -> Self {
+        Self {
+            ssh_program,
+            scp_program,
+            known_hosts,
+            temp_dir,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl OpenSshEnvironment for WindowsOpenSshEnvironment {
+    fn ssh_program(&self) -> &Path {
+        &self.ssh_program
+    }
+
+    fn scp_program(&self) -> &Path {
+        &self.scp_program
+    }
+
+    fn known_hosts(&self) -> &Path {
+        &self.known_hosts
+    }
+
+    fn temp_dir(&self) -> &Path {
+        &self.temp_dir
+    }
+
+    fn write_private_temp(&self, prefix: &str, bytes: &[u8]) -> anyhow::Result<PrivateTemp> {
+        Ok(write_private_temp(&self.temp_dir, prefix, bytes)?)
+    }
+
+    fn write_askpass_helper(&self) -> anyhow::Result<PrivateTemp> {
+        let temp = write_private_temp_with_suffix(
+            &self.temp_dir,
+            "askpass",
+            ".cmd",
+            WINDOWS_ASKPASS_SCRIPT,
+        )?;
+        private_fs().set_private_executable(temp.path())?;
+        Ok(temp)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 #[derive(Debug, Clone, Copy)]
 pub struct UnsupportedOpenSshEnvironment;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl OpenSshEnvironment for UnsupportedOpenSshEnvironment {
     fn ssh_program(&self) -> &Path {
         Path::new("")
@@ -142,16 +218,17 @@ impl OpenSshEnvironment for UnsupportedOpenSshEnvironment {
 
 #[cfg(unix)]
 pub type PlatformOpenSshEnvironment = UnixOpenSshEnvironment;
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub type PlatformOpenSshEnvironment = WindowsOpenSshEnvironment;
+#[cfg(not(any(unix, windows)))]
 pub type PlatformOpenSshEnvironment = UnsupportedOpenSshEnvironment;
 
 pub fn open_ssh_environment(temp_dir: PathBuf, known_hosts: PathBuf) -> PlatformOpenSshEnvironment {
-    open_ssh_environment_with_tools(
-        temp_dir,
-        known_hosts,
-        PathBuf::from("ssh"),
-        PathBuf::from("scp"),
-    )
+    #[cfg(windows)]
+    let (ssh, scp) = (PathBuf::from("ssh.exe"), PathBuf::from("scp.exe"));
+    #[cfg(not(windows))]
+    let (ssh, scp) = (PathBuf::from("ssh"), PathBuf::from("scp"));
+    open_ssh_environment_with_tools(temp_dir, known_hosts, ssh, scp)
 }
 
 pub fn open_ssh_environment_with_tools(
@@ -164,7 +241,11 @@ pub fn open_ssh_environment_with_tools(
     {
         UnixOpenSshEnvironment::new(temp_dir, known_hosts, ssh_program, scp_program)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        WindowsOpenSshEnvironment::new(temp_dir, known_hosts, ssh_program, scp_program)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (temp_dir, known_hosts, ssh_program, scp_program);
         UnsupportedOpenSshEnvironment
@@ -197,5 +278,29 @@ mod tests {
         assert!(private_fs()
             .validate_private_regular_file(helper.path())
             .is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_environment_uses_exe_tools_and_cmd_helper_with_private_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = open_ssh_environment(dir.path().join("tmp"), dir.path().join("known_hosts"));
+        assert_eq!(env.ssh_program(), Path::new("ssh.exe"));
+        assert_eq!(env.scp_program(), Path::new("scp.exe"));
+
+        let helper = env.write_askpass_helper().unwrap();
+        assert_eq!(
+            helper.path().extension().and_then(|s| s.to_str()),
+            Some("cmd")
+        );
+        let script = std::fs::read_to_string(helper.path()).unwrap();
+        assert!(script.contains("powershell.exe"));
+        assert!(script.contains("SM_ASKPASS_MAP"));
+        assert!(private_fs()
+            .validate_private_regular_file(helper.path())
+            .is_ok());
+        let path = helper.path().to_path_buf();
+        drop(helper);
+        assert!(!path.exists());
     }
 }

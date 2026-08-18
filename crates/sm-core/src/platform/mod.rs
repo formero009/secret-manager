@@ -9,4 +9,7 @@ pub mod paths;
 pub mod private_fs;
 
 pub use paths::{platform_paths, PlatformPaths};
-pub use private_fs::{private_fs, write_private_temp, PrivateFs, PrivateLock, PrivateTemp};
+pub use private_fs::{
+    private_fs, write_private_temp, write_private_temp_with_suffix, PrivateFs, PrivateLock,
+    PrivateTemp,
+};

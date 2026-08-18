@@ -617,4 +617,27 @@ mod tests {
         assert!(transport.probe(&endpoint).is_err());
         transport.remove(&endpoint).unwrap();
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_probe_rejects_remote_pipe_descriptor_before_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir.path().join("rpc-endpoint.json");
+        let transport = local_rpc_transport();
+        let listener = transport.bind(&endpoint).unwrap();
+        let mut descriptor: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&endpoint).unwrap()).unwrap();
+        descriptor["pipe"] = serde_json::Value::String(
+            "\\\\evil.example\\pipe\\sm-00000000000000000000000000000000".into(),
+        );
+        let bytes = serde_json::to_vec(&descriptor).unwrap();
+        sm_core::platform::private_fs()
+            .atomic_write_private(&endpoint, &bytes)
+            .unwrap();
+
+        let error = transport.probe(&endpoint).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        drop(listener);
+        transport.remove(&endpoint).unwrap();
+    }
 }
