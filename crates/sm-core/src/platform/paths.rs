@@ -103,6 +103,7 @@ pub fn platform_paths() -> &'static dyn PlatformPaths {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn unix_layout_uses_runtime_socket_and_user_ssh_trust_file() {
         let runtime = Path::new("/tmp/sm-platform-runtime");
@@ -113,5 +114,18 @@ mod tests {
         assert!(platform_paths()
             .default_known_hosts()
             .ends_with(".ssh/known_hosts"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_layout_uses_endpoint_descriptor_and_user_ssh_trust_file() {
+        let runtime = Path::new(r"C:\Temp\sm-platform-runtime");
+        assert_eq!(
+            platform_paths().rpc_endpoint_path(runtime),
+            runtime.join("rpc-endpoint.json")
+        );
+        assert!(platform_paths()
+            .default_known_hosts()
+            .ends_with(r".ssh\known_hosts"));
     }
 }

@@ -10,6 +10,9 @@ use sm_core::platform::{private_fs, PrivateLock};
 pub struct ExecutableIdentity {
     pub path: PathBuf,
     pub fingerprint: String,
+    /// Windows process identity is tied to the current user SID. Unix uses
+    /// the UID carried by the local socket peer credentials instead.
+    pub sid: Option<String>,
 }
 
 /// Process and singleton lifecycle seam for the local daemon.
@@ -137,7 +140,279 @@ mod unix {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use std::ffi::OsString;
+    use std::fs::OpenOptions;
+    use std::io::ErrorKind;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::ptr::{null, null_mut};
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, FALSE, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{
+        GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+        TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, DETACHED_PROCESS,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE,
+    };
+
+    const PROCESS_ACCESS: u32 = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(super) struct WindowsProcessControl;
+
+    impl ProcessControl for WindowsProcessControl {
+        fn acquire_singleton(&self, path: &Path) -> anyhow::Result<PrivateLock> {
+            private_fs().acquire_lock(path).map_err(|error| {
+                anyhow::anyhow!(
+                    "another sm daemon already holds {}: {error}",
+                    path.display()
+                )
+            })
+        }
+
+        fn current_executable_identity(&self) -> anyhow::Result<ExecutableIdentity> {
+            identity_for_path(&std::env::current_exe()?)
+        }
+
+        fn spawn_detached(
+            &self,
+            executable: &ExecutableIdentity,
+            home: &Path,
+            log: &Path,
+        ) -> anyhow::Result<()> {
+            private_fs().atomic_write_private(log, &[])?;
+            let log_file = OpenOptions::new().append(true).open(log)?;
+            Command::new(&executable.path)
+                .args(["daemon", "run"])
+                .env("SM_HOME", home)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(log_file))
+                .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+                .spawn()?;
+            Ok(())
+        }
+
+        fn executable_identity(&self, pid: i32) -> anyhow::Result<Option<ExecutableIdentity>> {
+            executable_identity_for_pid(pid)
+        }
+
+        fn is_alive(&self, pid: i32, expected: &ExecutableIdentity) -> anyhow::Result<bool> {
+            let Some(actual) = self.executable_identity(pid)? else {
+                return Ok(false);
+            };
+            if &actual != expected {
+                return Ok(false);
+            }
+            let handle = match open_process(pid, PROCESS_ACCESS) {
+                Ok(handle) => handle,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
+            let state = unsafe { WaitForSingleObject(handle, 0) };
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            match state {
+                WAIT_TIMEOUT => Ok(true),
+                WAIT_OBJECT_0 => Ok(false),
+                WAIT_FAILED => Err(std::io::Error::last_os_error().into()),
+                _ => Ok(false),
+            }
+        }
+
+        fn terminate(
+            &self,
+            pid: i32,
+            expected: &ExecutableIdentity,
+            graceful_timeout: Duration,
+        ) -> anyhow::Result<()> {
+            let Some(actual) = self.executable_identity(pid)? else {
+                return Ok(());
+            };
+            if &actual != expected {
+                anyhow::bail!("refusing to terminate pid {pid}: executable identity mismatch");
+            }
+            let handle = open_process(
+                pid,
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            )?;
+            let state = unsafe { WaitForSingleObject(handle, 0) };
+            if state == WAIT_OBJECT_0 {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return Ok(());
+            }
+            if state == WAIT_FAILED {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return Err(std::io::Error::last_os_error().into());
+            }
+            if !same_process_identity(pid, expected)? {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                anyhow::bail!("refusing to terminate pid {pid}: executable identity changed");
+            }
+            if unsafe { TerminateProcess(handle, 1) } == FALSE {
+                let error = std::io::Error::last_os_error();
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return Err(error.into());
+            }
+            let timeout_ms = graceful_timeout.as_millis().min(u32::MAX as u128) as u32;
+            let state = unsafe { WaitForSingleObject(handle, timeout_ms) };
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            if state == WAIT_TIMEOUT {
+                anyhow::bail!("Windows daemon pid {pid} did not terminate after the deadline");
+            }
+            if state == WAIT_FAILED {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(())
+        }
+    }
+
+    fn open_process(pid: i32, access: u32) -> std::io::Result<HANDLE> {
+        if pid <= 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::NotFound,
+                "invalid Windows process ID",
+            ));
+        }
+        let handle = unsafe { OpenProcess(access, FALSE, pid as u32) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(handle)
+    }
+
+    pub(crate) fn executable_identity_for_pid(
+        pid: i32,
+    ) -> anyhow::Result<Option<ExecutableIdentity>> {
+        let handle = match open_process(pid, PROCESS_ACCESS) {
+            Ok(handle) => handle,
+            Err(error) if matches!(error.raw_os_error(), Some(2 | 6 | 87)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let result = (|| {
+            let path = process_image_path(handle)?;
+            let sid = process_sid(handle)?;
+            Ok(identity_for_path_and_sid(&path, Some(sid)))
+        })();
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        Ok(Some(result?))
+    }
+
+    fn same_process_identity(pid: i32, expected: &ExecutableIdentity) -> anyhow::Result<bool> {
+        Ok(executable_identity_for_pid(pid)?.as_ref() == Some(expected))
+    }
+
+    fn process_image_path(handle: HANDLE) -> std::io::Result<PathBuf> {
+        let mut buffer = vec![0u16; 32 * 1024];
+        let mut length = buffer.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buffer.as_mut_ptr(), &mut length)
+        };
+        if ok == FALSE {
+            return Err(std::io::Error::last_os_error());
+        }
+        buffer.truncate(length as usize);
+        Ok(PathBuf::from(OsString::from_wide(&buffer)))
+    }
+
+    fn process_sid(handle: HANDLE) -> std::io::Result<String> {
+        let mut token = null_mut();
+        let ok = unsafe { OpenProcessToken(handle, TOKEN_QUERY, &mut token) };
+        if ok == FALSE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let result = token_sid(token);
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        result
+    }
+
+    fn token_sid(token: HANDLE) -> std::io::Result<String> {
+        let mut length = 0u32;
+        unsafe {
+            let _ = GetTokenInformation(token, TokenUser, null_mut(), 0, &mut length);
+        }
+        if length == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut buffer = vec![0u8; length as usize];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                length,
+                &mut length,
+            )
+        };
+        if ok == FALSE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
+        let sid_length = unsafe { GetLengthSid(user.User.Sid) } as usize;
+        let mut string_sid = null_mut();
+        let ok = unsafe { ConvertSidToStringSidW(user.User.Sid, &mut string_sid) };
+        if ok == FALSE || string_sid.is_null() || sid_length == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut length = 0usize;
+        unsafe {
+            while *string_sid.add(length) != 0 {
+                length += 1;
+            }
+        }
+        let value =
+            unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(string_sid, length)) };
+        unsafe {
+            let _ = windows_sys::Win32::Foundation::LocalFree(
+                string_sid as windows_sys::Win32::Foundation::HLOCAL,
+            );
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn current_user_sid() -> anyhow::Result<String> {
+        process_sid(unsafe { GetCurrentProcess() }).map_err(Into::into)
+    }
+
+    pub(crate) fn identity_for_path_and_sid(
+        path: &Path,
+        sid: Option<String>,
+    ) -> anyhow::Result<ExecutableIdentity> {
+        let path = std::fs::canonicalize(path)?;
+        Ok(ExecutableIdentity {
+            fingerprint: fingerprint_file(&path)?,
+            path,
+            sid,
+        })
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod unsupported {
     use super::*;
 
@@ -172,20 +447,30 @@ mod unsupported {
 
 #[cfg(unix)]
 static PROCESS_CONTROL: unix::UnixProcessControl = unix::UnixProcessControl;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 static PROCESS_CONTROL: unsupported::UnsupportedProcessControl =
     unsupported::UnsupportedProcessControl;
+
+#[cfg(windows)]
+static PROCESS_CONTROL: windows::WindowsProcessControl = windows::WindowsProcessControl;
 
 pub fn process_control() -> &'static dyn ProcessControl {
     &PROCESS_CONTROL
 }
 
+#[cfg(not(windows))]
 pub(crate) fn identity_for_path(path: &Path) -> anyhow::Result<ExecutableIdentity> {
     let path = std::fs::canonicalize(path)?;
     Ok(ExecutableIdentity {
         fingerprint: fingerprint_file(&path)?,
         path,
+        sid: None,
     })
+}
+
+#[cfg(windows)]
+pub(crate) fn identity_for_path(path: &Path) -> anyhow::Result<ExecutableIdentity> {
+    windows::identity_for_path_and_sid(path, Some(windows::current_user_sid()?))
 }
 
 #[cfg(unix)]
@@ -206,7 +491,12 @@ pub(crate) fn executable_identity_for_pid(pid: i32) -> anyhow::Result<Option<Exe
     Ok(Some(identity_for_path(&path)?))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn executable_identity_for_pid(pid: i32) -> anyhow::Result<Option<ExecutableIdentity>> {
+    windows::executable_identity_for_pid(pid)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn executable_identity_for_pid(_: i32) -> anyhow::Result<Option<ExecutableIdentity>> {
     Err(unsupported_identity())
 }
@@ -283,7 +573,7 @@ fn fingerprint_file(path: &Path) -> std::io::Result<String> {
     Ok(format!("fnv1a64:{size}:{hash:016x}"))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn unsupported_identity() -> anyhow::Error {
     anyhow::anyhow!("process identity adapter is not implemented on this platform")
 }

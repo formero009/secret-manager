@@ -100,6 +100,18 @@ pub trait PrivateFs: Send + Sync {
     fn set_private_executable(&self, path: &Path) -> Result<()>;
     fn set_private_endpoint(&self, path: &Path) -> Result<()>;
     fn remove_private(&self, path: &Path) -> Result<()>;
+
+    /// Apply/verify the same private security policy to a kernel object owned
+    /// by a platform adapter (for example, a Windows named pipe). Unix
+    /// adapters do not need a separate handle policy because their endpoint
+    /// permissions are path based.
+    fn set_private_handle_security(&self, _handle: usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn validate_private_handle_security(&self, _handle: usize) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
@@ -480,7 +492,8 @@ mod windows {
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
+        GetNamedSecurityInfoW, GetSecurityInfo, SetNamedSecurityInfoW, SetSecurityInfo,
+        SE_FILE_OBJECT, SE_KERNEL_OBJECT,
     };
     use windows_sys::Win32::Security::{
         EqualSid, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
@@ -836,6 +849,52 @@ mod windows {
             self.validate_regular_shape(path)?;
             set_private_security(path)?;
             Ok(())
+        }
+
+        fn set_private_handle_security(&self, handle: usize) -> Result<()> {
+            let descriptor = SecurityDescriptor::new()?;
+            let dacl = descriptor.dacl()?;
+            let result = unsafe {
+                SetSecurityInfo(
+                    handle as HANDLE,
+                    SE_KERNEL_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    dacl,
+                    null_mut(),
+                )
+            };
+            if result != 0 {
+                return Err(Error::Io(std::io::Error::from_raw_os_error(result as i32)));
+            }
+            self.validate_private_handle_security(handle)
+        }
+
+        fn validate_private_handle_security(&self, handle: usize) -> Result<()> {
+            let mut owner = null_mut();
+            let mut dacl = null_mut();
+            let mut descriptor = null_mut();
+            let result = unsafe {
+                GetSecurityInfo(
+                    handle as HANDLE,
+                    SE_KERNEL_OBJECT,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    &mut owner,
+                    null_mut(),
+                    &mut dacl,
+                    null_mut(),
+                    &mut descriptor,
+                )
+            };
+            if result != 0 {
+                return Err(Error::Io(std::io::Error::from_raw_os_error(result as i32)));
+            }
+            let validation = validate_descriptor(owner, dacl, descriptor);
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::LocalFree(descriptor as HLOCAL);
+            }
+            validation
         }
 
         fn remove_private(&self, path: &Path) -> Result<()> {
@@ -1471,6 +1530,7 @@ mod tests {
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"unrelated");
     }
 
+    #[cfg(unix)]
     #[cfg(unix)]
     #[test]
     fn private_directory_creation_uses_random_0700_child_under_tmp() {

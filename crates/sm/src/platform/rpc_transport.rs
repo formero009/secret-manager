@@ -16,6 +16,7 @@ type ConnectFuture<'a, S> = Pin<Box<dyn Future<Output = std::io::Result<S>> + Se
 pub struct ServerIdentity {
     pub pid: i32,
     pub uid: u32,
+    pub sid: Option<String>,
     pub executable: ExecutableIdentity,
 }
 
@@ -108,7 +109,296 @@ mod unix {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use std::ffi::{OsStr, OsString};
+    use std::fs::File;
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
+    use std::ptr::{null, null_mut};
+
+    use serde::{Deserialize, Serialize};
+    use sm_core::platform::PrivateFs;
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+    use windows_sys::Win32::Foundation::{
+        FALSE, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    };
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+    const DESCRIPTOR_VERSION: u32 = 1;
+    const PIPE_PREFIX: &str = r"\\.\pipe\sm-";
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct EndpointDescriptor {
+        version: u32,
+        transport: String,
+        pipe: String,
+        pid: i32,
+        sid: String,
+        executable: String,
+        fingerprint: String,
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct WindowsRpcListener {
+        server: NamedPipeServer,
+        pipe: OsString,
+    }
+
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(crate) struct WindowsRpcTransport;
+
+    impl LocalRpcTransport for WindowsRpcTransport {
+        type Stream = NamedPipeServer;
+        type Listener = WindowsRpcListener;
+        type BlockingStream = File;
+
+        fn bind(&self, endpoint: &Path) -> std::io::Result<Self::Listener> {
+            match std::fs::symlink_metadata(endpoint) {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        "Windows RPC endpoint descriptor already exists",
+                    ));
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            let identity = process_control()
+                .current_executable_identity()
+                .map_err(io_from_anyhow)?;
+            let sid = identity.sid.clone().ok_or_else(|| {
+                std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "current Windows process has no user SID",
+                )
+            })?;
+            let pipe = OsString::from(format!("{PIPE_PREFIX}{:032x}", rand::random::<u128>()));
+            let server = create_server(&pipe, true)?;
+            let descriptor = EndpointDescriptor {
+                version: DESCRIPTOR_VERSION,
+                transport: "named-pipe".into(),
+                pipe: pipe.to_string_lossy().into_owned(),
+                pid: identity_pid(),
+                sid,
+                executable: identity.path.to_string_lossy().into_owned(),
+                fingerprint: identity.fingerprint,
+            };
+            let bytes = serde_json::to_vec(&descriptor).map_err(|error| {
+                std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("encode RPC endpoint: {error}"),
+                )
+            })?;
+            if let Err(error) = private_fs().atomic_write_private(endpoint, &bytes) {
+                drop(server);
+                return Err(std::io::Error::other(error.to_string()));
+            }
+            Ok(WindowsRpcListener { server, pipe })
+        }
+
+        fn accept<'a>(&self, listener: &'a mut Self::Listener) -> AcceptFuture<'a, Self::Stream> {
+            Box::pin(async move {
+                listener.server.connect().await?;
+                let pipe = listener.pipe.clone();
+                let connected =
+                    std::mem::replace(&mut listener.server, create_server(&pipe, false)?);
+                Ok(connected)
+            })
+        }
+
+        fn connect<'a>(&self, endpoint: &'a Path) -> ConnectFuture<'a, Self::Stream> {
+            let endpoint = endpoint.to_path_buf();
+            Box::pin(async move {
+                let descriptor = read_descriptor(&endpoint)?;
+                let pipe = OsString::from(&descriptor.pipe);
+                let client = ClientOptions::new().open(pipe)?;
+                let identity = identity_from_handle(client.as_raw_handle())?;
+                verify_descriptor(&descriptor, &identity)?;
+                Ok(client)
+            })
+        }
+
+        fn connect_blocking(&self, endpoint: &Path) -> std::io::Result<Self::BlockingStream> {
+            let descriptor = read_descriptor(endpoint)?;
+            let pipe = wide_path(Path::new(&descriptor.pipe));
+            let handle = unsafe {
+                CreateFileW(
+                    pipe.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL | SECURITY_IDENTIFICATION | SECURITY_SQOS_PRESENT,
+                    null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
+            }
+            let stream = unsafe { File::from_raw_handle(handle as RawHandle) };
+            let identity = identity_from_handle(stream.as_raw_handle())?;
+            verify_descriptor(&descriptor, &identity)?;
+            Ok(stream)
+        }
+
+        fn peer_identity(&self, stream: &Self::Stream) -> std::io::Result<ServerIdentity> {
+            identity_from_handle(stream.as_raw_handle())
+        }
+
+        fn peer_identity_blocking(
+            &self,
+            stream: &Self::BlockingStream,
+        ) -> std::io::Result<ServerIdentity> {
+            identity_from_handle(stream.as_raw_handle())
+        }
+
+        fn probe(&self, endpoint: &Path) -> std::io::Result<ServerIdentity> {
+            let descriptor = read_descriptor(endpoint)?;
+            let stream = self.connect_blocking(endpoint)?;
+            let identity = identity_from_handle(stream.as_raw_handle())?;
+            verify_descriptor(&descriptor, &identity)?;
+            Ok(identity)
+        }
+
+        fn remove(&self, endpoint: &Path) -> std::io::Result<()> {
+            match std::fs::symlink_metadata(endpoint) {
+                Ok(_) => private_fs()
+                    .remove_private(endpoint)
+                    .map_err(|error| std::io::Error::other(error.to_string())),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
+    }
+
+    fn identity_pid() -> i32 {
+        std::process::id() as i32
+    }
+
+    fn io_from_anyhow(error: anyhow::Error) -> std::io::Error {
+        std::io::Error::other(error.to_string())
+    }
+
+    fn create_server(pipe: &OsStr, first: bool) -> std::io::Result<NamedPipeServer> {
+        let mut options = ServerOptions::new();
+        options
+            .first_pipe_instance(first)
+            .reject_remote_clients(true)
+            .max_instances(16)
+            .write_dac(true);
+        let server = options.create(pipe)?;
+        if let Err(error) =
+            private_fs().set_private_handle_security(server.as_raw_handle() as usize)
+        {
+            return Err(std::io::Error::other(error.to_string()));
+        }
+        Ok(server)
+    }
+
+    fn read_descriptor(endpoint: &Path) -> std::io::Result<EndpointDescriptor> {
+        private_fs()
+            .validate_private_regular_file(endpoint)
+            .map_err(|error| std::io::Error::new(ErrorKind::PermissionDenied, error.to_string()))?;
+        let bytes = std::fs::read(endpoint)?;
+        let descriptor: EndpointDescriptor = serde_json::from_slice(&bytes).map_err(|error| {
+            std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("invalid RPC endpoint descriptor: {error}"),
+            )
+        })?;
+        validate_descriptor_shape(&descriptor)?;
+        Ok(descriptor)
+    }
+
+    fn validate_descriptor_shape(descriptor: &EndpointDescriptor) -> std::io::Result<()> {
+        if descriptor.version != DESCRIPTOR_VERSION
+            || descriptor.transport != "named-pipe"
+            || descriptor.pid <= 0
+            || descriptor.sid.is_empty()
+            || descriptor.executable.is_empty()
+            || descriptor.fingerprint.is_empty()
+            || !descriptor.pipe.starts_with(PIPE_PREFIX)
+            || descriptor.pipe.len() != PIPE_PREFIX.len() + 32
+            || !descriptor.pipe[PIPE_PREFIX.len()..]
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "unsafe Windows RPC endpoint descriptor",
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_descriptor(
+        descriptor: &EndpointDescriptor,
+        identity: &ServerIdentity,
+    ) -> std::io::Result<()> {
+        if descriptor.pid != identity.pid
+            || descriptor.sid != identity.sid.as_deref().unwrap_or_default()
+            || descriptor.fingerprint != identity.executable.fingerprint
+        {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "Windows RPC endpoint server identity does not match its descriptor",
+            ));
+        }
+        let descriptor_path = std::fs::canonicalize(&descriptor.executable)?;
+        if descriptor_path != identity.executable.path {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "Windows RPC endpoint executable path does not match its peer",
+            ));
+        }
+        Ok(())
+    }
+
+    fn identity_from_handle(handle: RawHandle) -> std::io::Result<ServerIdentity> {
+        let mut pid = 0u32;
+        let ok = unsafe { GetNamedPipeServerProcessId(handle as _, &mut pid) };
+        if ok == FALSE || pid == 0 || pid > i32::MAX as u32 {
+            return Err(std::io::Error::new(
+                ErrorKind::NotFound,
+                "Windows named pipe has no valid server PID",
+            ));
+        }
+        let executable = process_control()
+            .executable_identity(pid as i32)
+            .map_err(io_from_anyhow)?
+            .ok_or_else(|| {
+                std::io::Error::new(ErrorKind::NotFound, "pipe server process exited")
+            })?;
+        let sid = executable.sid.clone().ok_or_else(|| {
+            std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "pipe server process has no user SID",
+            )
+        })?;
+        Ok(ServerIdentity {
+            pid: pid as i32,
+            uid: 0,
+            sid: Some(sid),
+            executable,
+        })
+    }
+
+    fn wide_path(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod unsupported {
     use super::*;
 
@@ -159,7 +449,9 @@ mod unsupported {
 
 #[cfg(unix)]
 pub type PlatformRpcTransport = unix::UnixRpcTransport;
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub type PlatformRpcTransport = windows::WindowsRpcTransport;
+#[cfg(not(any(unix, windows)))]
 pub type PlatformRpcTransport = unsupported::UnsupportedRpcTransport;
 
 pub type RpcStream = <PlatformRpcTransport as LocalRpcTransport>::Stream;
@@ -183,12 +475,20 @@ pub fn validate_server_identity(
     }
     #[cfg(unix)]
     let current_uid = unsafe { libc::geteuid() } as u32;
-    #[cfg(not(unix))]
+    #[cfg(all(not(unix), not(windows)))]
     let current_uid = u32::MAX;
+    #[cfg(not(windows))]
     if identity.uid != current_uid {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "local RPC peer belongs to another user",
+        ));
+    }
+    #[cfg(windows)]
+    if identity.sid.is_none() || identity.sid != expected.sid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "local RPC peer belongs to another Windows user",
         ));
     }
     if &identity.executable != expected {
@@ -215,6 +515,7 @@ fn peer_identity_from_fd(fd: std::os::unix::io::RawFd) -> std::io::Result<Server
     Ok(ServerIdentity {
         pid,
         uid,
+        sid: None,
         executable,
     })
 }
@@ -279,7 +580,7 @@ fn peer_credentials(_: std::os::unix::io::RawFd) -> std::io::Result<(i32, u32)> 
     ))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
