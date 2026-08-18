@@ -28,9 +28,11 @@ pub trait PlatformPaths: Send + Sync {
     fn rpc_endpoint_path(&self, runtime_dir: &Path) -> PathBuf;
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, Default)]
 struct UnixPlatformPaths;
 
+#[cfg(unix)]
 impl PlatformPaths for UnixPlatformPaths {
     fn home_dir(&self) -> Result<PathBuf> {
         std::env::var_os("HOME")
@@ -44,21 +46,39 @@ impl PlatformPaths for UnixPlatformPaths {
     }
 }
 
-/// Temporary path adapter for targets that do not yet have a PM implementation.
-///
-/// Keeping this adapter explicit makes unsupported platforms fail at the
-/// platform seam instead of leaking conditional code into vault callers.
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, Default)]
+struct WindowsPlatformPaths;
+
+#[cfg(windows)]
+impl PlatformPaths for WindowsPlatformPaths {
+    fn home_dir(&self) -> Result<PathBuf> {
+        if let Some(path) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
+            return Ok(PathBuf::from(path));
+        }
+        let drive = std::env::var_os("HOMEDRIVE").unwrap_or_default();
+        let path = std::env::var_os("HOMEPATH").unwrap_or_default();
+        if !drive.is_empty() && !path.is_empty() {
+            return Ok(PathBuf::from(drive).join(path));
+        }
+        Err(Error::Internal(
+            "cannot determine Windows user home directory".into(),
+        ))
+    }
+
+    fn rpc_endpoint_path(&self, runtime_dir: &Path) -> PathBuf {
+        runtime_dir.join("rpc-endpoint.json")
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 #[derive(Debug, Clone, Copy, Default)]
 struct UnsupportedPlatformPaths;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl PlatformPaths for UnsupportedPlatformPaths {
     fn home_dir(&self) -> Result<PathBuf> {
-        std::env::var_os("USERPROFILE")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .ok_or_else(|| Error::Internal("cannot determine home directory".into()))
+        Err(Error::Internal("platform paths are not implemented".into()))
     }
 
     fn rpc_endpoint_path(&self, runtime_dir: &Path) -> PathBuf {
@@ -69,7 +89,10 @@ impl PlatformPaths for UnsupportedPlatformPaths {
 #[cfg(unix)]
 static PLATFORM_PATHS: UnixPlatformPaths = UnixPlatformPaths;
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+static PLATFORM_PATHS: WindowsPlatformPaths = WindowsPlatformPaths;
+
+#[cfg(not(any(unix, windows)))]
 static PLATFORM_PATHS: UnsupportedPlatformPaths = UnsupportedPlatformPaths;
 
 pub fn platform_paths() -> &'static dyn PlatformPaths {
