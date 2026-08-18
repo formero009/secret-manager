@@ -3,6 +3,7 @@
 mod auth_tokens;
 mod daemon;
 mod mcp;
+mod migration_cli;
 mod platform;
 mod rpc_client;
 
@@ -11,8 +12,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use sm_core::{
-    audit_tail, export_vault, import_vault, Error, JumpHop, Profile, ProfileAuth, SecretKind,
-    SmPaths, Vault,
+    audit_tail, convert_legacy_v1, export_package, import_package, Error, ExportOptions, JumpHop,
+    Profile, ProfileAuth, SecretKind, SmPaths, Vault,
 };
 use sm_rpc::{
     NameParams, OkResult, Principal, ProfileCloneParams, ProfileGetResult, ProfileListResult,
@@ -222,15 +223,42 @@ enum Commands {
 
 #[derive(Subcommand, Debug)]
 enum MigrateCmd {
-    /// Pack vault + config into a .tgz (excludes runtime/)
-    Export {
-        /// Destination archive path (e.g. backup.tgz)
+    /// Create a package-v2 migration key file
+    Keygen {
+        /// Destination key file (created once, never overwritten)
         path: std::path::PathBuf,
     },
-    /// Import a migrate package into empty $SM_HOME (then unlock)
-    Import {
-        /// Source archive path
+    /// Pack vault + config into an authenticated .smpkg (excludes runtime/)
+    Export {
+        /// Destination package path (e.g. backup.smpkg)
         path: std::path::PathBuf,
+        /// Read the migration key from a private file
+        #[arg(long)]
+        migration_key_file: Option<std::path::PathBuf>,
+        /// Include audit metadata in the encrypted payload
+        #[arg(long)]
+        include_audit: bool,
+    },
+    /// Import a package-v2 into empty $SM_HOME (then unlock)
+    Import {
+        /// Source package path
+        path: std::path::PathBuf,
+        /// Read the migration key from a private file
+        #[arg(long)]
+        migration_key_file: Option<std::path::PathBuf>,
+    },
+    /// Convert a trusted legacy v1 tar.gz into a new package-v2
+    ConvertV1 {
+        /// Source legacy v1 tar.gz
+        source: std::path::PathBuf,
+        /// Destination package-v2 path
+        destination: std::path::PathBuf,
+        /// Read the new migration key from a private file
+        #[arg(long)]
+        migration_key_file: Option<std::path::PathBuf>,
+        /// Include legacy audit metadata in the encrypted payload
+        #[arg(long)]
+        include_audit: bool,
     },
 }
 
@@ -475,21 +503,81 @@ fn run() -> anyhow::Result<()> {
 
 fn run_migrate(paths: SmPaths, cmd: MigrateCmd) -> anyhow::Result<()> {
     match cmd {
-        MigrateCmd::Export { path } => {
-            export_vault(&paths, &path)?;
-            println!("exported {}", path.display());
-            println!("(runtime/ session, socket, tokens excluded)");
+        MigrateCmd::Keygen { path } => {
+            migration_cli::keygen(&path)?;
+            println!("migration key file created at {}", path.display());
         }
-        MigrateCmd::Import { path } => {
-            import_vault(&paths, &path)?;
+        MigrateCmd::Export {
+            path,
+            migration_key_file,
+            include_audit,
+        } => {
+            let (key, generated) = migration_cli::key_for_export(migration_key_file.as_deref())?;
+            let summary = export_package(&paths, &path, &key, ExportOptions { include_audit })?;
+            println!("exported package-v2 {}", path.display());
+            println!(
+                "{} bytes written; runtime/session/tokens excluded",
+                summary.bytes_written
+            );
+            print_migration_warnings(&summary.warnings);
+            if generated {
+                migration_cli::display_generated_key(&key);
+            }
+        }
+        MigrateCmd::Import {
+            path,
+            migration_key_file,
+        } => {
+            let key = migration_cli::key_for_import(migration_key_file.as_deref())?;
+            let summary = import_package(&path, &paths, &key)?;
             auth_tokens::ensure_tokens(&paths)?;
-            println!("imported into {}", paths.root().display());
+            println!("imported package-v2 into {}", paths.root().display());
+            println!("source platform: {}", summary.source_platform);
+            print_migration_warnings(&summary.warnings);
             println!(
                 "Vault is locked. Run `sm unlock` with the original password or recovery key."
             );
         }
+        MigrateCmd::ConvertV1 {
+            source,
+            destination,
+            migration_key_file,
+            include_audit,
+        } => {
+            eprintln!(
+                "warning: legacy v1 has no package-level authentication; convert only a package from a trusted source"
+            );
+            let credential = migration_cli::vault_credential()?;
+            let (key, generated) = migration_cli::key_for_export(migration_key_file.as_deref())?;
+            let summary = convert_legacy_v1(
+                &source,
+                &destination,
+                credential.as_str(),
+                &key,
+                ExportOptions { include_audit },
+            )?;
+            println!("converted legacy v1 package to {}", destination.display());
+            println!("{} bytes written", summary.bytes_written);
+            print_migration_warnings(&summary.warnings);
+            if generated {
+                migration_cli::display_generated_key(&key);
+            }
+        }
     }
     Ok(())
+}
+
+fn print_migration_warnings(warnings: &[sm_core::MigrationWarning]) {
+    for warning in warnings {
+        match warning {
+            sm_core::MigrationWarning::ReviewConfigPaths => {
+                eprintln!("warning: review config profile paths on the target platform")
+            }
+            sm_core::MigrationWarning::ReviewPolicyPaths => {
+                eprintln!("warning: review policy path allowlists on the target platform")
+            }
+        }
+    }
 }
 
 fn run_passwd(

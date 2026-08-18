@@ -12,6 +12,7 @@ use std::path::Path;
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
+use crate::migrate::acquire_mutation_lock;
 use crate::paths::SmPaths;
 use crate::platform::private_fs;
 
@@ -586,6 +587,7 @@ impl ProfileStore {
 
     pub fn set_ssh(&self, input: SshProfileInput) -> Result<SshProfile> {
         validate_profile_name(&input.name)?;
+        let _mutation_lock = acquire_mutation_lock(&self.paths)?;
         self.ensure_dir()?;
         let now = Utc::now();
         let existing = self.get(&input.name).ok();
@@ -619,6 +621,7 @@ impl ProfileStore {
 
     pub fn set_config(&self, input: ConfigProfileInput) -> Result<ConfigProfile> {
         validate_profile_name(&input.name)?;
+        let _mutation_lock = acquire_mutation_lock(&self.paths)?;
         self.ensure_dir()?;
         let now = Utc::now();
         let existing = self.get(&input.name).ok();
@@ -643,6 +646,7 @@ impl ProfileStore {
 
     pub fn delete(&self, name: &str) -> Result<()> {
         validate_profile_name(name)?;
+        let _mutation_lock = acquire_mutation_lock(&self.paths)?;
         let path = self.profile_path(name).0;
         if !path.is_file() {
             return Err(Error::NotFound(format!("profile not found: {name}")));

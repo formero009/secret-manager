@@ -92,6 +92,12 @@ impl SmPaths {
         self.runtime_dir().join("smd.lock")
     }
 
+    /// Cross-process lock shared by migration snapshots and all vault/profile
+    /// mutation paths. It lives under runtime and is never part of a package.
+    pub fn migration_lock_file(&self) -> PathBuf {
+        self.runtime_dir().join("migration.lock")
+    }
+
     /// Sibling lock serializing publication of a new vault root.
     pub fn publication_lock_file(&self) -> PathBuf {
         let parent = self

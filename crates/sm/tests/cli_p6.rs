@@ -5,7 +5,6 @@
 use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::*;
 use std::fs;
-use std::process::Command;
 use tempfile::tempdir;
 
 fn sm() -> assert_cmd::Command {
@@ -35,7 +34,8 @@ fn export_import_new_home_unlock_list_get() {
     let a = tempdir().unwrap();
     let b_parent = tempdir().unwrap();
     let b = b_parent.path().join("home");
-    let pack = a.path().join("backup.tgz");
+    let key = b_parent.path().join("migration.key");
+    let pack = b_parent.path().join("backup.smpkg");
 
     sm().env("SM_HOME", a.path())
         .env("SM_PASSWORD", "p6-pass-xyz")
@@ -55,6 +55,30 @@ fn export_import_new_home_unlock_list_get() {
         .assert()
         .success();
 
+    sm().env("SM_HOME", a.path())
+        .args(["migrate", "keygen"])
+        .arg(&key)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("created"));
+    let key_bytes = fs::read(&key).unwrap();
+    assert!(key_bytes.starts_with(b"smk1_"));
+    assert!(!String::from_utf8_lossy(&key_bytes).contains("super-secret-p6"));
+    sm().env("SM_HOME", a.path())
+        .args(["migrate", "keygen"])
+        .arg(&key)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("already exists"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
     // Create fake runtime artifacts that must not be packed.
     let runtime = a.path().join("runtime");
     fs::create_dir_all(&runtime).unwrap();
@@ -69,32 +93,21 @@ fn export_import_new_home_unlock_list_get() {
     sm().env("SM_HOME", a.path())
         .args(["migrate", "export"])
         .arg(&pack)
+        .args(["--migration-key-file"])
+        .arg(&key)
         .assert()
         .success()
         .stdout(predicate::str::contains("exported"));
 
     assert!(pack.is_file());
-
-    // Archive must not contain runtime paths.
-    let out = Command::new("tar")
-        .args(["-tzf"])
-        .arg(&pack)
-        .output()
-        .expect("tar list");
-    assert!(out.status.success(), "tar failed: {out:?}");
-    let listing = String::from_utf8_lossy(&out.stdout);
-    assert!(listing.contains("sm-migrate.json"));
-    assert!(listing.contains("vault/manifest.json"));
-    assert!(listing.contains("vault/master.wrap"));
-    assert!(!listing.contains("runtime"));
-    assert!(!listing.contains("smd.sock"));
-    assert!(!listing.contains("session"));
-    assert!(!listing.contains("human.token"));
+    assert_eq!(&fs::read(&pack).unwrap()[..8], b"SMMIGR2\0");
 
     // Import into empty home.
     sm().env("SM_HOME", &b)
         .args(["migrate", "import"])
         .arg(&pack)
+        .args(["--migration-key-file"])
+        .arg(&key)
         .assert()
         .success()
         .stdout(predicate::str::contains("locked"));
@@ -102,6 +115,8 @@ fn export_import_new_home_unlock_list_get() {
     // Import must not carry over source session/socket.
     assert!(!b.join("runtime/session").is_file());
     assert!(!b.join("runtime/smd.sock").is_file());
+    assert_ne!(fs::read(b.join("runtime/human.token")).unwrap(), b"token");
+    assert!(b.join("runtime/agent.token").is_file());
 
     // Still locked until unlock.
     sm().env("SM_HOME", &b)
@@ -142,12 +157,21 @@ fn export_import_new_home_unlock_list_get() {
 fn import_rejects_bad_package_and_existing_vault() {
     let dir = tempdir().unwrap();
     let home = dir.path().join("home");
-    let bad = dir.path().join("bad.tgz");
+    let key = dir.path().join("migration.key");
+    let bad = dir.path().join("bad.smpkg");
     fs::write(&bad, b"not-gzip").unwrap();
+
+    sm().env("SM_HOME", &home)
+        .args(["migrate", "keygen"])
+        .arg(&key)
+        .assert()
+        .success();
 
     sm().env("SM_HOME", &home)
         .args(["migrate", "import"])
         .arg(&bad)
+        .args(["--migration-key-file"])
+        .arg(&key)
         .assert()
         .failure();
 
@@ -158,22 +182,94 @@ fn import_rejects_bad_package_and_existing_vault() {
         .assert()
         .success();
 
-    let pack = dir.path().join("ok.tgz");
+    let pack = dir.path().join("ok.smpkg");
     sm().env("SM_HOME", &home)
         .args(["migrate", "export"])
         .arg(&pack)
+        .args(["--migration-key-file"])
+        .arg(&key)
         .assert()
         .success();
 
     sm().env("SM_HOME", &home)
         .args(["migrate", "import"])
         .arg(&pack)
+        .args(["--migration-key-file"])
+        .arg(&key)
         .assert()
         .failure()
         .stderr(
             predicate::str::contains("already initialized")
                 .or(predicate::str::contains("already_initialized")),
         );
+}
+
+#[test]
+fn noninteractive_migration_requires_private_key_file() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let pack = dir.path().join("backup.smpkg");
+
+    sm().env("SM_HOME", &home)
+        .env("SM_PASSWORD", "noninteractive-pass")
+        .arg("init")
+        .assert()
+        .success();
+
+    sm().env("SM_HOME", &home)
+        .args(["migrate", "export"])
+        .arg(&pack)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("migration_key_required"));
+    assert!(!pack.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_key_file_rejects_broad_mode_and_symlink() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let key = dir.path().join("migration.key");
+    let link = dir.path().join("migration-link.key");
+    let broad_package = dir.path().join("broad.smpkg");
+    let symlink_package = dir.path().join("symlink.smpkg");
+
+    sm().env("SM_HOME", &home)
+        .env("SM_PASSWORD", "key-file-pass")
+        .arg("init")
+        .assert()
+        .success();
+    sm().env("SM_HOME", &home)
+        .args(["migrate", "keygen"])
+        .arg(&key)
+        .assert()
+        .success();
+
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+    sm().env("SM_HOME", &home)
+        .args(["migrate", "export"])
+        .arg(&broad_package)
+        .args(["--migration-key-file"])
+        .arg(&key)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("migration_key_file_insecure"));
+    assert!(!broad_package.exists());
+
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&key, &link).unwrap();
+    sm().env("SM_HOME", &home)
+        .args(["migrate", "export"])
+        .arg(&symlink_package)
+        .args(["--migration-key-file"])
+        .arg(&link)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("migration_key_file_insecure"));
+    assert!(!symlink_package.exists());
 }
 
 #[test]

@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{decrypt_entry, encrypt_entry, MasterKey, MasterWrap, RecoveryKey};
 use crate::error::{Error, Result};
+use crate::migrate::acquire_mutation_lock;
 use crate::paths::SmPaths;
 use crate::platform::private_fs;
 use crate::session::Session;
@@ -132,6 +133,7 @@ impl Vault {
         if new_password.is_empty() {
             return Err(Error::InvalidInput("password must not be empty".into()));
         }
+        let _mutation_lock = acquire_mutation_lock(&self.paths)?;
         let wrap: MasterWrap = read_json(&self.paths.master_wrap())?;
         // Prefer verifying with the provided current password (works even if unlocked via recovery).
         let master = wrap
@@ -182,6 +184,7 @@ impl Vault {
         if value.is_empty() {
             return Err(Error::InvalidInput("secret value must not be empty".into()));
         }
+        let _mutation_lock = acquire_mutation_lock(&self.paths)?;
         let master = self.require_master()?;
         let mut manifest = self.load_manifest()?;
 
@@ -244,6 +247,7 @@ impl Vault {
     }
 
     pub fn rm(&self, name: &str) -> Result<()> {
+        let _mutation_lock = acquire_mutation_lock(&self.paths)?;
         let _master = self.require_master()?; // require unlock for destructive ops
         let mut manifest = self.load_manifest()?;
         let idx = manifest

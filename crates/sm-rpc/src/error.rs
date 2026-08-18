@@ -18,6 +18,7 @@ pub enum RpcErrorCode {
     Unauthorized,
     Internal,
     MethodNotFound,
+    MigrationInProgress,
 }
 
 impl RpcErrorCode {
@@ -36,6 +37,7 @@ impl RpcErrorCode {
             Self::Unauthorized => "unauthorized",
             Self::Internal => "internal",
             Self::MethodNotFound => "method_not_found",
+            Self::MigrationInProgress => "migration_in_progress",
         }
     }
 
@@ -55,6 +57,7 @@ impl RpcErrorCode {
             Self::AlreadyInitialized => -32008,
             Self::AlreadyExists => -32009,
             Self::Unauthorized => -32010,
+            Self::MigrationInProgress => -32011,
         }
     }
 
@@ -73,6 +76,7 @@ impl RpcErrorCode {
             "unauthorized" => Some(Self::Unauthorized),
             "internal" => Some(Self::Internal),
             "method_not_found" => Some(Self::MethodNotFound),
+            "migration_in_progress" => Some(Self::MigrationInProgress),
             _ => None,
         }
     }
@@ -158,6 +162,14 @@ impl RpcError {
             E::Crypto(m) => Self::new(RpcErrorCode::Internal, format!("crypto: {m}")),
             E::Internal(m) => Self::new(RpcErrorCode::Internal, m.clone()),
             E::Other(e) => Self::new(RpcErrorCode::Internal, e.to_string()),
+            E::MigrationInProgress => Self::new(RpcErrorCode::MigrationInProgress, err.to_string()),
+            E::MigrationKeyInvalid
+            | E::MigrationKeyRequired
+            | E::MigrationKeyFileInsecure
+            | E::UnsupportedPackage
+            | E::LegacyPackageRequiresConversion
+            | E::UnsafeMigrationArchive
+            | E::ImportTargetNotEmpty => Self::invalid_params(err.to_string()),
         }
     }
 

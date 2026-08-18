@@ -222,7 +222,11 @@ mod unix {
 
         fn atomic_write_private(&self, path: &Path, bytes: &[u8]) -> Result<()> {
             if let Some(parent) = path.parent() {
-                self.ensure_private_dir(parent)?;
+                if fs::symlink_metadata(parent).is_err() {
+                    self.ensure_private_dir(parent)?;
+                } else {
+                    self.validate_private_child_parent(parent)?;
+                }
             }
             let mut temp =
                 self.create_private_temp(path.parent().unwrap_or_else(|| Path::new(".")), "write")?;
@@ -249,7 +253,11 @@ mod unix {
             prefix: &str,
             suffix: &str,
         ) -> Result<PrivateTemp> {
-            self.ensure_private_dir(parent)?;
+            if fs::symlink_metadata(parent).is_err() {
+                self.ensure_private_dir(parent)?;
+            } else {
+                self.validate_private_child_parent(parent)?;
+            }
             for _ in 0..16 {
                 let name = format!("{prefix}-{}{suffix}", Uuid::new_v4());
                 let path = parent.join(name);
