@@ -2,10 +2,22 @@
 
 **Version: 0.1.0 (macOS MVP)**
 
+> A local-first secret manager in Rust: humans can retrieve plaintext; agents can only
+> use secrets by reference — plaintext never enters an LLM context.
+
 本地 Rust CLI + daemon：统一保管密码、Token、SSH 私钥等敏感数据。  
 规格见 [`docs/SPEC.md`](docs/SPEC.md)。验收记录见 [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md)。
 
 人可以按需 `get` 明文；**Agent / LLM 默认只能 list + `use.*` 代执行，不能 `get`，RPC/MCP 不回传 secret。**
+
+## 特性一览
+
+- 🔐 加密 vault：口令 + base32 恢复密钥，Argon2id + XChaCha20-Poly1305
+- 🧑‍💻 人用 CLI：`set` / `get` / `list` / `rm`，值走 stdin 不进 argv
+- 🤖 Agent 安全通道：human / agent 双 principal，agent 端 `secret.get` 恒为 `permission_denied`
+- ▶️ 代执行：`run`（env 注入 + 脱敏 + 审计）、`ssh`（密码 / 私钥 / 跳板链）、`http`（`{{secret:name}}` 展开）
+- 📦 安全迁移：独立迁移密钥的 `.smpkg` 加密包，跨机器原子导入
+- 🔌 MCP 适配：`sm mcp` 直接接入 Claude Code / Claude Desktop 等 MCP 客户端
 
 ## MVP 范围（0.1.0）
 
@@ -268,3 +280,7 @@ docs/SPEC.md
 
 阶段规划见 [`docs/IMPLEMENTATION-PLAN.md`](docs/IMPLEMENTATION-PLAN.md)。  
 安全原则与验收对照：[`docs/SPEC.md`](docs/SPEC.md) §7–§8、[`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md)。
+
+## License
+
+[MIT](LICENSE)

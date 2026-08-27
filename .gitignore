@@ -28,3 +28,7 @@ sm-backup*
 
 # Claude 本地
 .claude/
+
+# 其他本地工具配置（含本机路径，不入库）
+.codex/
+.mcp.json

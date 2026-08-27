@@ -12,6 +12,8 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["sm contributors"]
+description = "sm — local secret manager: humans get plaintext, agents only use secrets by reference"
+repository = "https://github.com/formero009/secret-manager"
 
 [workspace.dependencies]
 sm-core = { path = "crates/sm-core" }
