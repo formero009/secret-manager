@@ -7,9 +7,6 @@ on:
 jobs:
   platform-pm2:
     runs-on: windows-latest
-    env:
-      SM_HOME: ${{ runner.temp }}\sm-pm2-cargo-home
-      SM_KNOWN_HOSTS: ${{ runner.temp }}\sm-pm2-known_hosts
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -18,8 +15,19 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: rustfmt --check scripts/windows-fake-openssh.rs
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --all-targets
-      - run: cargo build
+      - name: Cargo tests (temporary home)
+        env:
+          SM_HOME: ${{ runner.temp }}\sm-pm2-cargo-home
+          SM_KNOWN_HOSTS: ${{ runner.temp }}\sm-pm2-known_hosts
+        run: cargo test --all-targets
+      - name: Build (temporary home)
+        env:
+          SM_HOME: ${{ runner.temp }}\sm-pm2-cargo-home
+          SM_KNOWN_HOSTS: ${{ runner.temp }}\sm-pm2-known_hosts
+        run: cargo build
       - name: Windows temporary-home acceptance
         shell: pwsh
+        env:
+          SM_HOME: ${{ runner.temp }}\sm-pm2-cargo-home
+          SM_KNOWN_HOSTS: ${{ runner.temp }}\sm-pm2-known_hosts
         run: ./scripts/windows-acceptance.ps1

@@ -144,7 +144,7 @@ fn use_http_expands_template_and_redacts_response() {
             "method": "GET",
             "url": url,
             "headers": {
-                "Authorization": format!("Bearer {{{{secret:api/github}}}}")
+                "Authorization": "Bearer {{secret:api/github}}"
             },
             "timeout_ms": 5000
         }),
