@@ -225,7 +225,12 @@ pub fn probe_compatible_daemon(
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         tokio::task::block_in_place(|| handle.block_on(probe))
     } else {
-        tokio::runtime::Runtime::new()?.block_on(probe)
+        // Use a single-threaded runtime for the probe: avoids spawning num_cpus
+        // worker threads on every probe attempt (which we call in tight loops).
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(probe)
     }
 }
 

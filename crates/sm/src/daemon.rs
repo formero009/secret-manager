@@ -1348,20 +1348,33 @@ pub fn ensure_daemon_running(paths: &SmPaths) -> anyhow::Result<()> {
     private_fs().ensure_private_dir(&paths.runtime_dir())?;
     let agent_token = crate::auth_tokens::read_agent_token(paths)?;
     if sock.exists() {
-        match crate::rpc_client::probe_compatible_daemon(
-            &sock,
-            Principal::Agent,
-            agent_token.as_str(),
-        ) {
-            Ok(_) => return Ok(()),
-            Err(error) if crate::rpc_client::socket_alive(&sock) => {
-                anyhow::bail!(
-                    "refusing to use the daemon at {}: {error:#}",
-                    sock.display()
-                );
+        // Existing socket: attempt probing repeatedly (like the spawn loop) before giving up.
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(8) {
+            match crate::rpc_client::probe_compatible_daemon(
+                &sock,
+                Principal::Agent,
+                agent_token.as_str(),
+            ) {
+                Ok(_) => return Ok(()),
+                Err(_error) if crate::rpc_client::socket_alive(&sock) => {
+                    // Socket alive but probe failed; continue retrying.
+                }
+                Err(_) => {
+                    // Stale socket – break to recreate.
+                    break;
+                }
             }
-            Err(_) => {}
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        // If we exit the loop and the socket is still alive, we consider it unusable.
+        if crate::rpc_client::socket_alive(&sock) {
+            anyhow::bail!(
+                "refusing to use the daemon at {}: probe failed after retries",
+                sock.display()
+            );
+        }
+        // Otherwise, stale socket – will be removed below.
     }
 
     let executable = process_control().current_executable_identity()?;
@@ -1371,17 +1384,30 @@ pub fn ensure_daemon_running(paths: &SmPaths) -> anyhow::Result<()> {
         .context("spawn sm daemon run")?;
 
     let start = std::time::Instant::now();
+    let mut last_probe_error: Option<anyhow::Error> = None;
     while start.elapsed() < std::time::Duration::from_secs(8) {
-        if crate::rpc_client::probe_compatible_daemon(&sock, Principal::Agent, agent_token.as_str())
-            .is_ok()
-        {
-            return Ok(());
+        match crate::rpc_client::probe_compatible_daemon(
+            &sock,
+            Principal::Agent,
+            agent_token.as_str(),
+        ) {
+            Ok(_) => return Ok(()),
+            Err(error) => last_probe_error = Some(error),
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let log_tail = fs::read_to_string(&log).unwrap_or_default();
+    let probe_detail = last_probe_error
+        .as_ref()
+        .map(|error| format!("last probe error: {error:#}\n"))
+        .unwrap_or_default();
+    let socket_state = if sock.exists() {
+        "socket file exists".to_string()
+    } else {
+        "socket file missing".to_string()
+    };
     Err(anyhow!(
-        "daemon failed to start (no socket at {}). log:\n{log_tail}",
+        "daemon failed to start ({socket_state} at {}). {probe_detail}log:\n{log_tail}",
         sock.display()
     ))
 }
