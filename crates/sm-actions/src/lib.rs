@@ -1,4 +1,4 @@
-//! Action executors for sm (P2: use.run; P3/P4: use.ssh; P5: use.http; P11: transfer; MM2: workspace).
+//! Action executors for sm (P2: use.run; P3/P4: use.ssh; P5: use.http; P11: transfer; MM2: workspace; MM4: sync_git / sync_s3).
 
 pub mod http;
 pub mod platform_ssh;
@@ -6,6 +6,8 @@ pub mod redact;
 pub mod run;
 pub mod sandbox;
 pub mod ssh;
+pub mod sync_git;
+pub mod sync_s3;
 pub mod workspace_fs;
 
 pub use http::{
@@ -29,6 +31,15 @@ pub use ssh::{
     lookup_password_for_prompt, password_map_keys, plan_scp_argv, plan_ssh_argv, proxy_jump_string,
     render_remote_command, run_scp, run_ssh, write_temp_key, ScpArgvPlan, ScpDirection, ScpOutput,
     ScpSpec, SshArgvPlan, SshAuthMaterial, SshHop, SshSpec,
+};
+pub use sync_git::{
+    sync_via_git, GitSyncReport, SyncStoreError, SyncStoreResult, DEFAULT_GIT_BRANCH,
+    DEFAULT_GIT_TIMEOUT_MS, MAX_GIT_PUSH_RETRIES, SYNC_BUNDLES_DIR, SYNC_BUNDLE_EXT,
+};
+pub use sync_s3::{
+    build_canonical_query_string, hex_encode, hmac_sha256, normalize_s3_prefix, sha256_digest,
+    sha256_hex, sign_s3_request, sign_s3_request_at, sync_via_s3, uri_encode, S3Credentials,
+    S3SyncReport, SigV4SignedRequest, DEFAULT_S3_REGION, DEFAULT_S3_TIMEOUT_MS, S3_SIGV4_SERVICE,
 };
 pub use workspace_fs::{
     canonicalize_workspace_root, collect_sensitive_dirs, is_sensitive_filename, workspace_edit,
