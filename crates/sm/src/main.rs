@@ -4,23 +4,31 @@ mod auth_tokens;
 mod daemon;
 mod mcp;
 mod migration_cli;
+mod peer;
 mod platform;
 mod rpc_client;
 
 use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use sm_core::platform::private_fs;
 use sm_core::{
-    audit_tail, convert_legacy_v1, export_package, import_package, Error, ExportOptions, JumpHop,
-    Profile, ProfileAuth, SecretKind, SmPaths, Vault,
+    audit_tail, convert_legacy_v1, decode_cluster_key, export_package, generate_cluster_key,
+    import_package, Error, ExportOptions, JumpHop, LocalMachineIdentity, MachineSshEndpoint,
+    MachineStore, Profile, ProfileAuth, SecretKind, SmPaths, SyncConfig, Vault, WorkspaceMode,
+    WorkspaceStore,
 };
 use sm_rpc::{
-    NameParams, OkResult, Principal, ProfileCloneParams, ProfileGetResult, ProfileListResult,
-    ProfileSetParams, ProfileSetResult, SecretDescribeResult, SecretEnvBinding, SecretGetResult,
-    SecretListResult, SecretSetParams, SecretSetResult, SessionStatusResult, TransferDirection,
-    UnlockParams, UseHttpParams, UseHttpResult, UseRunParams, UseRunResult, UseSshAuth,
-    UseSshParams, UseSshResult, UseTransferParams, UseTransferResult,
+    MachineDeleteParams, MachineInitParams, MachineInitResult, MachineListResult, MachineSetParams,
+    MachineSetResult, NameParams, OkResult, Principal, ProfileCloneParams, ProfileGetResult,
+    ProfileListResult, ProfileSetParams, ProfileSetResult, SecretDescribeResult, SecretEnvBinding,
+    SecretGetResult, SecretListResult, SecretSetParams, SecretSetResult, SessionStatusResult,
+    SyncRunParams, SyncRunResult, SyncStatusResult, TransferDirection, UnlockParams, UseHttpParams,
+    UseHttpResult, UseRunParams, UseRunResult, UseSshAuth, UseSshParams, UseSshResult,
+    UseTransferParams, UseTransferResult, WorkspaceAddParams, WorkspaceAddResult,
+    WorkspaceListParams, WorkspaceListResult, WorkspaceRemoveParams,
 };
 use zeroize::Zeroizing;
 
@@ -60,6 +68,9 @@ enum Commands {
         name: String,
         #[arg(long, value_enum)]
         kind: KindArg,
+        /// Optional non-secret description (never store plaintext credentials here)
+        #[arg(long = "desc", alias = "description")]
+        desc: Option<String>,
     },
     /// Get secret plaintext (human only)
     Get { name: String },
@@ -119,6 +130,9 @@ enum Commands {
         /// Timeout milliseconds (default 120000)
         #[arg(long)]
         timeout_ms: Option<u64>,
+        /// Optional managed machine name or ID to relay this SSH command through
+        #[arg(long)]
+        via: Option<String>,
         /// Emit JSON result
         #[arg(long)]
         json: bool,
@@ -146,6 +160,9 @@ enum Commands {
         /// Optional profile name (host allowlist)
         #[arg(long, short = 'p')]
         profile: Option<String>,
+        /// Optional managed machine name or ID to relay this HTTP request through
+        #[arg(long)]
+        via: Option<String>,
         /// Emit JSON result
         #[arg(long)]
         json: bool,
@@ -185,10 +202,37 @@ enum Commands {
         /// Timeout milliseconds (default 120000)
         #[arg(long)]
         timeout_ms: Option<u64>,
+        /// Optional managed machine name or ID to relay this file transfer through
+        #[arg(long)]
+        via: Option<String>,
         /// Emit JSON result
         #[arg(long)]
         json: bool,
     },
+    /// Manage local authorized code workspaces (human only for mutations)
+    Workspace {
+        #[command(subcommand)]
+        cmd: WorkspaceCmd,
+    },
+    /// Manage cluster identity and registered managed machines
+    Machine {
+        #[command(subcommand)]
+        cmd: MachineCmd,
+    },
+    /// Synchronize encrypted vault state across managed machines
+    Sync {
+        /// Optional peer machine name or ID for direct sync
+        #[arg(long)]
+        peer: Option<String>,
+        /// Emit JSON result
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        cmd: Option<SyncCmd>,
+    },
+    /// Internal SSH peer-rpc bridge (invoked by remote peers over SSH)
+    #[command(name = "peer-rpc", hide = true)]
+    PeerRpc,
     /// Daemon lifecycle
     Daemon {
         #[command(subcommand)]
@@ -308,6 +352,12 @@ enum ProfileCmd {
         /// Comma-separated labels for config profiles
         #[arg(long)]
         labels: Option<String>,
+        /// Optional non-secret description (never store plaintext credentials here)
+        #[arg(long = "desc", alias = "description")]
+        desc: Option<String>,
+        /// Optional default managed machine to relay requests through
+        #[arg(long = "via", alias = "via-machine")]
+        via: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -343,6 +393,227 @@ enum DaemonCmd {
     Stop,
     /// Show daemon status
     Status,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum WorkspaceModeArg {
+    Readonly,
+    #[value(name = "workspace-dev")]
+    WorkspaceDev,
+    Full,
+}
+
+impl From<WorkspaceModeArg> for WorkspaceMode {
+    fn from(m: WorkspaceModeArg) -> Self {
+        match m {
+            WorkspaceModeArg::Readonly => WorkspaceMode::Readonly,
+            WorkspaceModeArg::WorkspaceDev => WorkspaceMode::WorkspaceDev,
+            WorkspaceModeArg::Full => WorkspaceMode::Full,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum WorkspaceCmd {
+    /// Authorize a local directory as a code workspace
+    Add {
+        /// Local directory path to authorize
+        path: PathBuf,
+        /// Workspace alias (defaults to directory basename)
+        #[arg(long)]
+        name: Option<String>,
+        /// Sandbox tier: readonly | workspace-dev | full
+        #[arg(long, value_enum, default_value_t = WorkspaceModeArg::WorkspaceDev)]
+        mode: WorkspaceModeArg,
+        /// Optional non-secret description
+        #[arg(long = "desc", alias = "description")]
+        desc: Option<String>,
+        /// Update existing workspace if name already exists
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List authorized workspaces (local or on a remote managed machine)
+    List {
+        /// Optional managed machine name or ID
+        #[arg(long)]
+        machine: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an authorized local workspace
+    Rm { name: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum MachineCmd {
+    /// Initialize this host as a new managed machine cluster
+    Init {
+        /// Human-friendly name for this machine
+        #[arg(long)]
+        name: String,
+        /// Optional reachable SSH host for peers to contact this machine
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long, default_value_t = 22)]
+        port: u16,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long, value_enum)]
+        auth_type: Option<AuthTypeArg>,
+        #[arg(long)]
+        secret: Option<String>,
+        #[arg(long = "jump")]
+        jumps: Vec<String>,
+        #[arg(long)]
+        remote_sm_bin: Option<String>,
+        #[arg(long)]
+        hub_enabled: bool,
+        #[arg(long = "desc", alias = "description")]
+        desc: Option<String>,
+        /// Optionally write the newly generated cluster key to a 0600 file
+        #[arg(long)]
+        cluster_key_out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate a standalone 256-bit cluster key file (0600, never overwrites)
+    KeygenCluster {
+        /// Destination key file path
+        key_file: PathBuf,
+    },
+    /// Export this machine's existing cluster key to a private 0600 file
+    ExportClusterKey {
+        /// Destination key file path
+        key_file: PathBuf,
+    },
+    /// Join an existing cluster using a private cluster key file (never argv plaintext)
+    JoinInit {
+        /// Human-friendly name for this machine
+        #[arg(long)]
+        name: String,
+        /// Private 0600 file containing the shared cluster key (or interactive hidden prompt)
+        #[arg(long)]
+        cluster_key_file: Option<PathBuf>,
+        /// Optional package-v2 migration archive to bootstrap the vault before joining
+        #[arg(long)]
+        migrate_package: Option<PathBuf>,
+        /// Optional migration key file for --migrate-package
+        #[arg(long)]
+        migration_key_file: Option<PathBuf>,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long, default_value_t = 22)]
+        port: u16,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long, value_enum)]
+        auth_type: Option<AuthTypeArg>,
+        #[arg(long)]
+        secret: Option<String>,
+        #[arg(long = "jump")]
+        jumps: Vec<String>,
+        #[arg(long)]
+        remote_sm_bin: Option<String>,
+        #[arg(long)]
+        hub_enabled: bool,
+        #[arg(long = "desc", alias = "description")]
+        desc: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create or update a managed machine record in the cluster roster
+    Set {
+        /// Machine name
+        name: String,
+        #[arg(long)]
+        machine_id: Option<String>,
+        #[arg(long)]
+        platform: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long, default_value_t = 22)]
+        port: u16,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long, value_enum)]
+        auth_type: Option<AuthTypeArg>,
+        #[arg(long)]
+        secret: Option<String>,
+        #[arg(long = "jump")]
+        jumps: Vec<String>,
+        #[arg(long)]
+        remote_sm_bin: Option<String>,
+        /// Remove the SSH endpoint from the machine record
+        #[arg(long)]
+        clear_ssh: bool,
+        #[arg(long)]
+        hub_enabled: Option<bool>,
+        #[arg(long = "desc", alias = "description")]
+        desc: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List registered managed machines in the cluster
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a managed machine from the cluster roster (writes tombstone)
+    Rm { selector: String },
+}
+
+#[derive(clap::Args, Debug)]
+struct SyncConfigArgs {
+    #[arg(long)]
+    direct_enabled: Option<bool>,
+    /// Comma-separated peer names/IDs for direct sync (empty string clears filter)
+    #[arg(long)]
+    direct_peers: Option<String>,
+    #[arg(long)]
+    git_enabled: Option<bool>,
+    #[arg(long)]
+    git_repo_path: Option<String>,
+    #[arg(long)]
+    git_remote: Option<String>,
+    #[arg(long)]
+    git_branch: Option<String>,
+    #[arg(long)]
+    s3_enabled: Option<bool>,
+    #[arg(long)]
+    s3_endpoint: Option<String>,
+    #[arg(long)]
+    s3_region: Option<String>,
+    #[arg(long)]
+    s3_bucket: Option<String>,
+    #[arg(long)]
+    s3_prefix: Option<String>,
+    #[arg(long)]
+    s3_access_key_secret: Option<String>,
+    #[arg(long)]
+    s3_secret_key_secret: Option<String>,
+    #[arg(long)]
+    s3_path_style: Option<bool>,
+    #[arg(long)]
+    hub_enabled: Option<bool>,
+    #[arg(long)]
+    hub_url: Option<String>,
+    #[arg(long)]
+    hub_auth_token_secret: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum SyncCmd {
+    /// Show sync backend configuration and peer summary
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// View or update local $SM_HOME/sync.json backend configuration
+    Config(Box<SyncConfigArgs>),
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -471,6 +742,7 @@ fn run() -> anyhow::Result<()> {
     match cli.command {
         Commands::Daemon { cmd } => return run_daemon_cmd(paths, cmd),
         Commands::Mcp => return run_mcp(paths),
+        Commands::PeerRpc => return run_peer_rpc(paths),
         Commands::Init { password } => {
             let password = resolve_password(password, "New vault password: ", true)?;
             let vault = Vault::new(paths.clone());
@@ -491,6 +763,58 @@ fn run() -> anyhow::Result<()> {
             new_password,
         } => return run_passwd(paths, password, new_password),
         Commands::Audit { limit, json } => return run_audit(paths, limit, json),
+        Commands::Machine {
+            cmd: MachineCmd::KeygenCluster { key_file },
+        } => return run_machine_keygen_cluster(&key_file),
+        Commands::Machine {
+            cmd: MachineCmd::ExportClusterKey { key_file },
+        } => return run_machine_export_cluster_key(&paths, &key_file),
+        Commands::Machine {
+            cmd:
+                MachineCmd::JoinInit {
+                    name,
+                    cluster_key_file,
+                    migrate_package,
+                    migration_key_file,
+                    host,
+                    port,
+                    user,
+                    auth_type,
+                    secret,
+                    jumps,
+                    remote_sm_bin,
+                    hub_enabled,
+                    desc,
+                    json,
+                },
+        } => {
+            let ssh = build_machine_ssh_endpoint(
+                host,
+                port,
+                user,
+                auth_type,
+                secret,
+                &jumps,
+                remote_sm_bin,
+            )?;
+            return run_machine_join_init(
+                &paths,
+                name,
+                cluster_key_file.as_deref(),
+                migrate_package.as_deref(),
+                migration_key_file.as_deref(),
+                ssh,
+                hub_enabled,
+                desc,
+                json,
+            );
+        }
+        Commands::Sync {
+            cmd: Some(SyncCmd::Config(args)),
+            ..
+        } => {
+            return run_sync_config(&paths, *args);
+        }
         _ => {}
     }
 
@@ -682,6 +1006,315 @@ fn run_mcp(paths: SmPaths) -> anyhow::Result<()> {
     rt.block_on(mcp::run_mcp_stdio(paths))
 }
 
+fn run_peer_rpc(paths: SmPaths) -> anyhow::Result<()> {
+    // peer-rpc speaks single-frame JSON on stdout; keep logs on stderr only.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::from_default_env()
+                .add_directive("sm=warn".parse().unwrap()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(peer::run_peer_rpc_stdio(paths))
+}
+
+fn build_machine_ssh_endpoint(
+    host: Option<String>,
+    port: u16,
+    user: Option<String>,
+    auth_type: Option<AuthTypeArg>,
+    secret: Option<String>,
+    jumps: &[String],
+    remote_sm_bin: Option<String>,
+) -> anyhow::Result<Option<MachineSshEndpoint>> {
+    let auth = match (auth_type, secret) {
+        (Some(t), Some(s)) => Some(t.to_profile_auth(s)),
+        (None, None) => None,
+        _ => {
+            anyhow::bail!(Error::InvalidInput(
+                "--auth-type and --secret must be provided together".into()
+            ))
+        }
+    };
+    let parsed_jumps: Vec<JumpHop> = jumps
+        .iter()
+        .map(|s| parse_jump(s))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow::anyhow!(Error::InvalidInput(format!("--jump parse error: {e}"))))?;
+
+    let Some(host) = host.filter(|s| !s.trim().is_empty()) else {
+        if user.is_some() || auth.is_some() || !parsed_jumps.is_empty() || remote_sm_bin.is_some() {
+            anyhow::bail!(Error::InvalidInput(
+                "--host is required when configuring machine SSH options".into()
+            ));
+        }
+        return Ok(None);
+    };
+    let user = user.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        anyhow::anyhow!(Error::InvalidInput("--user is required with --host".into()))
+    })?;
+    let endpoint = MachineSshEndpoint {
+        host,
+        port,
+        user,
+        auth,
+        jumps: parsed_jumps,
+        remote_sm_bin,
+    };
+    endpoint.validate()?;
+    Ok(Some(endpoint))
+}
+
+fn write_cluster_key_file(key_file: &Path, key: &str) -> anyhow::Result<()> {
+    if fs_err::symlink_metadata(key_file).is_ok() {
+        anyhow::bail!(Error::InvalidInput(format!(
+            "cluster key file already exists: {}",
+            key_file.display()
+        )));
+    }
+    if let Some(parent) = key_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs_err::create_dir_all(parent)?;
+    }
+    let mut content = Zeroizing::new(key.trim().to_string());
+    content.push('\n');
+    private_fs().atomic_write_private(key_file, content.as_bytes())?;
+    private_fs().validate_private_regular_file(key_file)?;
+    Ok(())
+}
+
+fn load_cluster_key_for_join(key_file: Option<&Path>) -> anyhow::Result<Zeroizing<String>> {
+    if let Some(path) = key_file {
+        private_fs().validate_private_regular_file(path)?;
+        let raw = Zeroizing::new(fs_err::read_to_string(path)?);
+        let trimmed = raw.trim();
+        let _ = decode_cluster_key(trimmed)?;
+        return Ok(Zeroizing::new(trimmed.to_string()));
+    }
+    if !io::stdin().is_terminal() {
+        anyhow::bail!(Error::InvalidInput(
+            "join-init requires --cluster-key-file <0600-file> (or an interactive TTY prompt); never pass cluster keys in argv"
+                .into()
+        ));
+    }
+    let entered = Zeroizing::new(rpassword::prompt_password("Cluster key: ")?);
+    let trimmed = entered.trim();
+    let _ = decode_cluster_key(trimmed)?;
+    Ok(Zeroizing::new(trimmed.to_string()))
+}
+
+fn run_machine_keygen_cluster(key_file: &Path) -> anyhow::Result<()> {
+    let key = generate_cluster_key();
+    write_cluster_key_file(key_file, &key)?;
+    println!("cluster key file created at {}", key_file.display());
+    Ok(())
+}
+
+fn run_machine_export_cluster_key(paths: &SmPaths, key_file: &Path) -> anyhow::Result<()> {
+    let identity = LocalMachineIdentity::load(paths)?;
+    write_cluster_key_file(key_file, &identity.cluster_key)?;
+    println!("cluster key exported to {}", key_file.display());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_machine_join_init(
+    paths: &SmPaths,
+    name: String,
+    cluster_key_file: Option<&Path>,
+    migrate_package: Option<&Path>,
+    migration_key_file: Option<&Path>,
+    ssh: Option<MachineSshEndpoint>,
+    hub_enabled: bool,
+    desc: Option<String>,
+    json: bool,
+) -> anyhow::Result<()> {
+    let cluster_key = load_cluster_key_for_join(cluster_key_file)?;
+
+    if let Some(pkg_path) = migrate_package {
+        if paths.is_initialized() {
+            anyhow::bail!(Error::AlreadyInitialized);
+        }
+        let mkey = migration_cli::key_for_import(migration_key_file)?;
+        let summary = import_package(pkg_path, paths, &mkey)?;
+        auth_tokens::ensure_tokens(paths)?;
+        if !json {
+            println!(
+                "imported package-v2 (source platform: {}) into {}",
+                summary.source_platform,
+                paths.root().display()
+            );
+            print_migration_warnings(&summary.warnings);
+        }
+    }
+
+    private_fs().ensure_private_dir(paths.root())?;
+    let identity = LocalMachineIdentity::join_cluster(paths, &name, &cluster_key)?;
+    let rec = identity.to_machine_record(desc, ssh, hub_enabled)?;
+    MachineStore::new(paths.clone()).upsert(rec)?;
+
+    let res = MachineInitResult {
+        machine_id: identity.machine_id.clone(),
+        name: identity.name.clone(),
+        platform: identity.platform.clone(),
+        joined: true,
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        println!(
+            "machine '{}' joined cluster (id={} platform={})",
+            res.name, res.machine_id, res.platform
+        );
+    }
+    Ok(())
+}
+
+fn opt_string_patch(raw: String) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn run_sync_config(paths: &SmPaths, u: SyncConfigArgs) -> anyhow::Result<()> {
+    let json = u.json;
+    let mut cfg = SyncConfig::load(paths)?;
+    let mut mutated = false;
+
+    if let Some(v) = u.direct_enabled {
+        cfg.direct.enabled = v;
+        mutated = true;
+    }
+    if let Some(peers) = u.direct_peers {
+        cfg.direct.peers = peers
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        mutated = true;
+    }
+    if let Some(v) = u.git_enabled {
+        cfg.git.enabled = v;
+        mutated = true;
+    }
+    if let Some(v) = u.git_repo_path {
+        cfg.git.repo_path = opt_string_patch(v);
+        mutated = true;
+    }
+    if let Some(v) = u.git_remote {
+        cfg.git.remote = opt_string_patch(v);
+        mutated = true;
+    }
+    if let Some(v) = u.git_branch {
+        cfg.git.branch = opt_string_patch(v);
+        mutated = true;
+    }
+    if let Some(v) = u.s3_enabled {
+        cfg.s3.enabled = v;
+        mutated = true;
+    }
+    if let Some(v) = u.s3_endpoint {
+        cfg.s3.endpoint = opt_string_patch(v);
+        mutated = true;
+    }
+    if let Some(v) = u.s3_region {
+        cfg.s3.region = opt_string_patch(v);
+        mutated = true;
+    }
+    if let Some(v) = u.s3_bucket {
+        cfg.s3.bucket = opt_string_patch(v);
+        mutated = true;
+    }
+    if let Some(v) = u.s3_prefix {
+        cfg.s3.prefix = opt_string_patch(v);
+        mutated = true;
+    }
+    if let Some(v) = u.s3_access_key_secret {
+        cfg.s3.access_key_secret = opt_string_patch(v);
+        mutated = true;
+    }
+    if let Some(v) = u.s3_secret_key_secret {
+        cfg.s3.secret_key_secret = opt_string_patch(v);
+        mutated = true;
+    }
+    if let Some(v) = u.s3_path_style {
+        cfg.s3.path_style = v;
+        mutated = true;
+    }
+    if let Some(v) = u.hub_enabled {
+        cfg.hub.enabled = v;
+        mutated = true;
+    }
+    if let Some(v) = u.hub_url {
+        cfg.hub.url = opt_string_patch(v);
+        mutated = true;
+    }
+    if let Some(v) = u.hub_auth_token_secret {
+        cfg.hub.auth_token_secret = opt_string_patch(v);
+        mutated = true;
+    }
+
+    if mutated {
+        cfg.save(paths)?;
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&cfg)?);
+    } else {
+        println!(
+            "direct: enabled={} peers={}",
+            cfg.direct.enabled,
+            if cfg.direct.peers.is_empty() {
+                "*".to_string()
+            } else {
+                cfg.direct.peers.join(",")
+            }
+        );
+        println!(
+            "git:    enabled={} repo={}",
+            cfg.git.enabled,
+            cfg.git.repo_path.as_deref().unwrap_or("-")
+        );
+        println!(
+            "s3:     enabled={} endpoint={} bucket={}",
+            cfg.s3.enabled,
+            cfg.s3.endpoint.as_deref().unwrap_or("-"),
+            cfg.s3.bucket.as_deref().unwrap_or("-")
+        );
+        println!(
+            "hub:    enabled={} url={}",
+            cfg.hub.enabled,
+            cfg.hub.url.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
+fn resolve_workspace_add_path(raw: &Path) -> anyhow::Result<PathBuf> {
+    if raw.is_absolute() {
+        return Ok(fs_err::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf()));
+    }
+    let abs = std::env::current_dir()?.join(raw);
+    Ok(fs_err::canonicalize(&abs).unwrap_or(abs))
+}
+
+fn default_workspace_alias(path: &Path) -> anyhow::Result<String> {
+    let base = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(Error::InvalidInput(
+                "unable to infer workspace name from path; pass --name".into()
+            ))
+        })?;
+    Ok(base.to_string())
+}
+
 fn parse_header_arg(spec: &str) -> anyhow::Result<(String, String)> {
     let (name, value) = spec
         .split_once(':')
@@ -768,7 +1401,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     println!("principal:   {}", st.principal.as_str());
                 }
             }
-            Commands::Set { name, kind } => {
+            Commands::Set { name, kind, desc } => {
                 let mut value = read_secret_value(kind.into())?;
                 let res: SecretSetResult = client
                     .call(
@@ -777,6 +1410,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                             name: name.clone(),
                             kind: kind.into(),
                             value: std::mem::take(&mut *value),
+                            description: desc,
                         })?,
                     )
                     .await?;
@@ -799,9 +1433,14 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 } else if res.entries.is_empty() {
                     println!("(no secrets)");
                 } else {
-                    println!("{:<32} {:<12}", "NAME", "KIND");
+                    println!("{:<32} {:<12} DESCRIPTION", "NAME", "KIND");
                     for e in res.entries {
-                        println!("{:<32} {:<12}", e.name, e.kind);
+                        println!(
+                            "{:<32} {:<12} {}",
+                            e.name,
+                            e.kind,
+                            e.description.as_deref().unwrap_or("-")
+                        );
                     }
                 }
             }
@@ -884,10 +1523,12 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         println!("(no profiles)");
                     } else {
                         println!(
-                            "{:<20} {:<8} {:<18} {:<6} {:<12} {:<12} SECRET/REFS",
-                            "NAME", "ACTION", "HOST", "PORT", "USER", "AUTH"
+                            "{:<20} {:<8} {:<18} {:<6} {:<12} {:<12} {:<16} {:<14} DESCRIPTION",
+                            "NAME", "ACTION", "HOST", "PORT", "USER", "AUTH", "SECRET/REFS", "VIA"
                         );
                         for p in res.profiles {
+                            let via = p.via_machine.as_deref().unwrap_or("-");
+                            let desc = p.description.as_deref().unwrap_or("-");
                             if p.action == "config" {
                                 let refs = if p.secret_refs.is_empty() {
                                     "-".to_string()
@@ -895,19 +1536,21 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                     p.secret_refs.join(",")
                                 };
                                 println!(
-                                    "{:<20} {:<8} {:<18} {:<6} {:<12} {:<12} {}",
-                                    p.name, p.action, "-", "-", "-", "-", refs
+                                    "{:<20} {:<8} {:<18} {:<6} {:<12} {:<12} {:<16} {:<14} {}",
+                                    p.name, p.action, "-", "-", "-", "-", refs, via, desc
                                 );
                             } else {
                                 println!(
-                                    "{:<20} {:<8} {:<18} {:<6} {:<12} {:<12} {}",
+                                    "{:<20} {:<8} {:<18} {:<6} {:<12} {:<12} {:<16} {:<14} {}",
                                     p.name,
                                     p.action,
                                     p.host,
                                     p.port,
                                     p.user,
                                     p.auth_type,
-                                    p.secret_ref
+                                    p.secret_ref,
+                                    via,
+                                    desc
                                 );
                             }
                         }
@@ -930,6 +1573,12 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                 println!("user:       {}", p.user);
                                 println!("auth.type:  {}", p.auth.auth_type());
                                 println!("auth.secret:{}", p.auth.secret_ref());
+                                if let Some(via) = &p.via_machine {
+                                    println!("via_machine:{via}");
+                                }
+                                if let Some(desc) = &p.description {
+                                    println!("description:{desc}");
+                                }
                                 println!("jumps:      {}", p.jumps.len());
                                 for (i, j) in p.jumps.iter().enumerate() {
                                     println!(
@@ -949,6 +1598,12 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                 println!("action:     {}", p.action.as_str());
                                 if !p.labels.is_empty() {
                                     println!("labels:     {}", p.labels.join(", "));
+                                }
+                                if let Some(via) = &p.via_machine {
+                                    println!("via_machine:{via}");
+                                }
+                                if let Some(desc) = &p.description {
+                                    println!("description:{desc}");
                                 }
                                 let refs = p.all_secret_refs();
                                 if !refs.is_empty() {
@@ -972,6 +1627,8 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     data,
                     jumps,
                     labels,
+                    desc,
+                    via,
                     json,
                 } => {
                     let params = if let Some(path) = file {
@@ -983,6 +1640,12 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         }
                         if let Some(a) = action {
                             v["action"] = serde_json::Value::String(a);
+                        }
+                        if let Some(d) = desc {
+                            v["description"] = serde_json::Value::String(d);
+                        }
+                        if let Some(vm) = via {
+                            v["via_machine"] = serde_json::Value::String(vm);
                         }
                         // Legacy SSH files omit action — default stays ssh via Option.
                         let p: ProfileSetParams = serde_json::from_value(v)?;
@@ -1034,6 +1697,8 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                 options: Default::default(),
                                 data: Some(data_val),
                                 labels: labels_v,
+                                description: desc,
+                                via_machine: via,
                             }
                         } else {
                             let host = host.ok_or_else(|| {
@@ -1059,6 +1724,8 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                 options: Default::default(),
                                 data: None,
                                 labels: vec![],
+                                description: desc,
+                                via_machine: via,
                             }
                         }
                     };
@@ -1122,6 +1789,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 auth_type,
                 secret,
                 timeout_ms,
+                via,
                 json,
                 cmd,
             } => {
@@ -1157,6 +1825,8 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         script: None,
                         allocate_tty: Some(false),
                         timeout_ms,
+                        via,
+                        forwarded_via: false,
                     }
                 } else {
                     let host = host.ok_or_else(|| {
@@ -1190,6 +1860,8 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         script: None,
                         allocate_tty: Some(false),
                         timeout_ms,
+                        via,
+                        forwarded_via: false,
                     }
                 };
                 let res: UseSshResult = client
@@ -1237,6 +1909,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 remote,
                 recursive,
                 timeout_ms,
+                via,
                 json,
             } => {
                 let auth = match (auth_type, secret) {
@@ -1258,6 +1931,8 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     remote_path: remote,
                     recursive,
                     timeout_ms,
+                    via,
+                    forwarded_via: false,
                 };
                 let res: UseTransferResult = client
                     .call("use.transfer", serde_json::to_value(params)?)
@@ -1299,6 +1974,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 body,
                 timeout_ms,
                 profile,
+                via,
                 json,
             } => {
                 let mut header_map = std::collections::HashMap::new();
@@ -1313,6 +1989,8 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     body,
                     timeout_ms,
                     profile,
+                    via,
+                    forwarded_via: false,
                 };
                 let res: UseHttpResult = client
                     .call("use.http", serde_json::to_value(params)?)
@@ -1353,9 +2031,288 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     }
                 }
             }
+            Commands::Workspace { cmd } => match cmd {
+                WorkspaceCmd::Add {
+                    path,
+                    name,
+                    mode,
+                    desc,
+                    overwrite,
+                    json,
+                } => {
+                    let abs_path = resolve_workspace_add_path(&path)?;
+                    let alias = match name {
+                        Some(n) => n,
+                        None => default_workspace_alias(&abs_path)?,
+                    };
+                    let res: WorkspaceAddResult = client
+                        .call(
+                            "workspace.add",
+                            serde_json::to_value(WorkspaceAddParams {
+                                name: alias,
+                                path: abs_path.to_string_lossy().into_owned(),
+                                mode: mode.into(),
+                                description: desc,
+                                overwrite,
+                            })?,
+                        )
+                        .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res.workspace)?);
+                    } else {
+                        println!(
+                            "workspace {} registered ({}) path={}",
+                            res.workspace.name, res.workspace.mode, res.workspace.path
+                        );
+                    }
+                }
+                WorkspaceCmd::List { machine, json } => {
+                    let res: WorkspaceListResult = client
+                        .call(
+                            "workspace.list",
+                            serde_json::to_value(WorkspaceListParams { machine })?,
+                        )
+                        .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else if res.workspaces.is_empty() {
+                        println!("(no workspaces)");
+                    } else {
+                        println!("{:<20} {:<15} {:<36} DESCRIPTION", "NAME", "MODE", "PATH");
+                        for w in res.workspaces {
+                            println!(
+                                "{:<20} {:<15} {:<36} {}",
+                                w.name,
+                                w.mode,
+                                w.path,
+                                w.description.as_deref().unwrap_or("-")
+                            );
+                        }
+                    }
+                }
+                WorkspaceCmd::Rm { name } => {
+                    let _: OkResult = client
+                        .call(
+                            "workspace.remove",
+                            serde_json::to_value(WorkspaceRemoveParams { name: name.clone() })?,
+                        )
+                        .await?;
+                    println!("removed workspace {name}");
+                }
+            },
+            Commands::Machine { cmd } => match cmd {
+                MachineCmd::Init {
+                    name,
+                    host,
+                    port,
+                    user,
+                    auth_type,
+                    secret,
+                    jumps,
+                    remote_sm_bin,
+                    hub_enabled,
+                    desc,
+                    cluster_key_out,
+                    json,
+                } => {
+                    if let Some(ref out_file) = cluster_key_out {
+                        if fs_err::symlink_metadata(out_file).is_ok() {
+                            anyhow::bail!(Error::InvalidInput(format!(
+                                "cluster key file already exists: {}",
+                                out_file.display()
+                            )));
+                        }
+                    }
+                    let ssh = build_machine_ssh_endpoint(
+                        host,
+                        port,
+                        user,
+                        auth_type,
+                        secret,
+                        &jumps,
+                        remote_sm_bin,
+                    )?;
+                    let res: MachineInitResult = client
+                        .call(
+                            "machine.init",
+                            serde_json::to_value(MachineInitParams {
+                                name,
+                                cluster_key: None,
+                                description: desc,
+                                ssh,
+                                hub_enabled,
+                            })?,
+                        )
+                        .await?;
+                    if let Some(out_file) = cluster_key_out {
+                        let identity = LocalMachineIdentity::load(&paths)?;
+                        write_cluster_key_file(&out_file, &identity.cluster_key)?;
+                    }
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "machine '{}' initialized (id={} platform={})",
+                            res.name, res.machine_id, res.platform
+                        );
+                    }
+                }
+                MachineCmd::Set {
+                    name,
+                    machine_id,
+                    platform,
+                    host,
+                    port,
+                    user,
+                    auth_type,
+                    secret,
+                    jumps,
+                    remote_sm_bin,
+                    clear_ssh,
+                    hub_enabled,
+                    desc,
+                    json,
+                } => {
+                    let ssh = build_machine_ssh_endpoint(
+                        host,
+                        port,
+                        user,
+                        auth_type,
+                        secret,
+                        &jumps,
+                        remote_sm_bin,
+                    )?;
+                    let res: MachineSetResult = client
+                        .call(
+                            "machine.set",
+                            serde_json::to_value(MachineSetParams {
+                                name,
+                                machine_id,
+                                platform,
+                                description: desc,
+                                ssh,
+                                clear_ssh,
+                                hub_enabled,
+                            })?,
+                        )
+                        .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res.machine)?);
+                    } else {
+                        println!(
+                            "machine '{}' saved (id={} rev={})",
+                            res.machine.name, res.machine.machine_id, res.machine.revision
+                        );
+                    }
+                }
+                MachineCmd::List { json } => {
+                    let res: MachineListResult =
+                        client.call("machine.list", serde_json::json!({})).await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else if res.machines.is_empty() {
+                        println!("(no managed machines)");
+                    } else {
+                        println!(
+                            "{:<20} {:<10} {:<6} {:<24} DESCRIPTION",
+                            "NAME", "PLATFORM", "LOCAL", "SSH"
+                        );
+                        for m in res.machines {
+                            let ssh_summary = match (&m.ssh_user, &m.ssh_host, m.ssh_port) {
+                                (Some(u), Some(h), Some(p)) => format!("{u}@{h}:{p}"),
+                                _ => "-".to_string(),
+                            };
+                            println!(
+                                "{:<20} {:<10} {:<6} {:<24} {}",
+                                m.name,
+                                m.platform,
+                                if m.is_local { "yes" } else { "no" },
+                                ssh_summary,
+                                m.description.as_deref().unwrap_or("-")
+                            );
+                        }
+                    }
+                }
+                MachineCmd::Rm { selector } => {
+                    let _: OkResult = client
+                        .call(
+                            "machine.delete",
+                            serde_json::to_value(MachineDeleteParams {
+                                selector: selector.clone(),
+                            })?,
+                        )
+                        .await?;
+                    println!("removed machine {selector}");
+                }
+                MachineCmd::KeygenCluster { .. }
+                | MachineCmd::ExportClusterKey { .. }
+                | MachineCmd::JoinInit { .. } => unreachable!(),
+            },
+            Commands::Sync { peer, json, cmd } => match cmd {
+                Some(SyncCmd::Status { json: sub_json }) => {
+                    let use_json = json || sub_json;
+                    let res: SyncStatusResult =
+                        client.call("sync.status", serde_json::json!({})).await?;
+                    if use_json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "machine:  {} ({})",
+                            res.local_machine_name.as_deref().unwrap_or("-"),
+                            res.local_machine_id.as_deref().unwrap_or("uninitialized")
+                        );
+                        println!("peers:    {}", res.peer_count);
+                        println!("direct:   {}", res.direct_enabled);
+                        println!("git:      {}", res.git_enabled);
+                        println!("s3:       {}", res.s3_enabled);
+                        println!("hub:      {}", res.hub_enabled);
+                    }
+                }
+                Some(SyncCmd::Config(_)) => unreachable!(),
+                None => {
+                    let res: SyncRunResult = client
+                        .call("sync.run", serde_json::to_value(SyncRunParams { peer })?)
+                        .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else if res.reports.is_empty() {
+                        println!("(no sync peers configured)");
+                    } else {
+                        for r in &res.reports {
+                            if r.ok {
+                                let local_n = r
+                                    .local_merged
+                                    .as_ref()
+                                    .map(|s| s.total_changes())
+                                    .unwrap_or(0);
+                                let remote_n = r
+                                    .remote_merged
+                                    .as_ref()
+                                    .map(|s| s.total_changes())
+                                    .unwrap_or(0);
+                                println!(
+                                    "[{}] {} ok (local_changes={} remote_changes={})",
+                                    r.backend, r.target, local_n, remote_n
+                                );
+                            } else {
+                                eprintln!(
+                                    "[{}] {} failed: {}",
+                                    r.backend,
+                                    r.target,
+                                    r.error.as_deref().unwrap_or("unknown error")
+                                );
+                            }
+                        }
+                    }
+                    if !res.ok {
+                        std::process::exit(1);
+                    }
+                }
+            },
             Commands::Init { .. }
             | Commands::Daemon { .. }
             | Commands::Mcp
+            | Commands::PeerRpc
             | Commands::Migrate { .. }
             | Commands::Passwd { .. }
             | Commands::Audit { .. } => unreachable!(),
@@ -1365,7 +2322,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
 }
 
 fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
-    let vault = Vault::new(paths);
+    let vault = Vault::new(paths.clone());
     match command {
         Commands::Unlock { password } => {
             let secret = resolve_password(password, "Password or recovery key: ", false)?;
@@ -1387,9 +2344,14 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 println!("entries:     {}", st.entry_count);
             }
         }
-        Commands::Set { name, kind } => {
+        Commands::Set { name, kind, desc } => {
             let mut value = read_secret_value(kind.into())?;
-            let meta = vault.set(&name, kind.into(), std::mem::take(&mut *value))?;
+            let meta = vault.set_with_description(
+                &name,
+                kind.into(),
+                std::mem::take(&mut *value),
+                desc,
+            )?;
             println!("stored {} ({}) id={}", meta.name, meta.kind, meta.id);
         }
         Commands::Get { name } => {
@@ -1406,15 +2368,165 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
             } else if entries.is_empty() {
                 println!("(no secrets)");
             } else {
-                println!("{:<32} {:<12} ID", "NAME", "KIND");
+                println!("{:<32} {:<12} {:<36} DESCRIPTION", "NAME", "KIND", "ID");
                 for e in entries {
-                    println!("{:<32} {:<12} {}", e.name, e.kind, e.id);
+                    println!(
+                        "{:<32} {:<12} {:<36} {}",
+                        e.name,
+                        e.kind,
+                        e.id,
+                        e.description.as_deref().unwrap_or("-")
+                    );
                 }
             }
         }
         Commands::Rm { name } => {
             vault.rm(&name)?;
             println!("removed {name}");
+        }
+        Commands::Workspace { cmd } => {
+            let store = WorkspaceStore::new(paths);
+            match cmd {
+                WorkspaceCmd::Add {
+                    path,
+                    name,
+                    mode,
+                    desc,
+                    overwrite,
+                    json,
+                } => {
+                    let abs_path = resolve_workspace_add_path(&path)?;
+                    let alias = match name {
+                        Some(n) => n,
+                        None => default_workspace_alias(&abs_path)?,
+                    };
+                    let entry = if overwrite {
+                        store.upsert(&alias, &abs_path, mode.into(), desc)?
+                    } else {
+                        store.add(&alias, &abs_path, mode.into(), desc)?
+                    };
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&entry)?);
+                    } else {
+                        println!(
+                            "workspace {} registered ({}) path={}",
+                            entry.name, entry.mode, entry.path
+                        );
+                    }
+                }
+                WorkspaceCmd::List { machine, json } => {
+                    if machine
+                        .as_deref()
+                        .is_some_and(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("local"))
+                    {
+                        anyhow::bail!(
+                            "remote workspace list requires the daemon; unset SM_NO_DAEMON"
+                        );
+                    }
+                    let entries = store.list()?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&entries)?);
+                    } else if entries.is_empty() {
+                        println!("(no workspaces)");
+                    } else {
+                        println!("{:<20} {:<15} {:<36} DESCRIPTION", "NAME", "MODE", "PATH");
+                        for w in entries {
+                            println!(
+                                "{:<20} {:<15} {:<36} {}",
+                                w.name,
+                                w.mode,
+                                w.path,
+                                w.description.as_deref().unwrap_or("-")
+                            );
+                        }
+                    }
+                }
+                WorkspaceCmd::Rm { name } => {
+                    store.remove(&name)?;
+                    println!("removed workspace {name}");
+                }
+            }
+        }
+        Commands::Machine { cmd } => match cmd {
+            MachineCmd::Init {
+                name,
+                host,
+                port,
+                user,
+                auth_type,
+                secret,
+                jumps,
+                remote_sm_bin,
+                hub_enabled,
+                desc,
+                cluster_key_out,
+                json,
+            } => {
+                if let Some(ref out_file) = cluster_key_out {
+                    if fs_err::symlink_metadata(out_file).is_ok() {
+                        anyhow::bail!(Error::InvalidInput(format!(
+                            "cluster key file already exists: {}",
+                            out_file.display()
+                        )));
+                    }
+                }
+                let ssh = build_machine_ssh_endpoint(
+                    host,
+                    port,
+                    user,
+                    auth_type,
+                    secret,
+                    &jumps,
+                    remote_sm_bin,
+                )?;
+                let identity = LocalMachineIdentity::init_cluster(&paths, &name)?;
+                let rec = identity.to_machine_record(desc, ssh, hub_enabled)?;
+                MachineStore::new(paths.clone()).upsert(rec)?;
+                if let Some(out_file) = cluster_key_out {
+                    write_cluster_key_file(&out_file, &identity.cluster_key)?;
+                }
+                let res = MachineInitResult {
+                    machine_id: identity.machine_id.clone(),
+                    name: identity.name.clone(),
+                    platform: identity.platform.clone(),
+                    joined: false,
+                };
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "machine '{}' initialized (id={} platform={})",
+                        res.name, res.machine_id, res.platform
+                    );
+                }
+            }
+            MachineCmd::List { json } => {
+                let records = MachineStore::new(paths).list()?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&records)?);
+                } else if records.is_empty() {
+                    println!("(no managed machines)");
+                } else {
+                    for m in records {
+                        println!("{} ({}) platform={}", m.name, m.machine_id, m.platform);
+                    }
+                }
+            }
+            MachineCmd::Rm { selector } => {
+                MachineStore::new(paths).remove(&selector)?;
+                println!("removed machine {selector}");
+            }
+            MachineCmd::Set { .. } => {
+                anyhow::bail!("sm machine set requires the daemon; unset SM_NO_DAEMON");
+            }
+            MachineCmd::KeygenCluster { .. }
+            | MachineCmd::ExportClusterKey { .. }
+            | MachineCmd::JoinInit { .. } => unreachable!(),
+        },
+        Commands::Sync { .. } => {
+            anyhow::bail!(
+                "sm sync requires the daemon; unset SM_NO_DAEMON or use default RPC path"
+            );
         }
         Commands::Run { .. } => {
             anyhow::bail!("sm run requires the daemon; unset SM_NO_DAEMON or use default RPC path");
@@ -1430,6 +2542,7 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
         Commands::Init { .. }
         | Commands::Daemon { .. }
         | Commands::Mcp
+        | Commands::PeerRpc
         | Commands::Migrate { .. }
         | Commands::Passwd { .. }
         | Commands::Audit { .. } => unreachable!(),

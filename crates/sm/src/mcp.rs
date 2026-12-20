@@ -15,7 +15,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::auth_tokens;
 use crate::rpc_client::RpcClient;
 
-/// MCP tools exposed to agents. Intentionally no secret_get.
+/// MCP tools exposed to agents. Intentionally no secret_get or human-only admin tools.
 pub const MCP_TOOL_NAMES: &[&str] = &[
     "secret_list",
     "secret_describe",
@@ -25,6 +25,14 @@ pub const MCP_TOOL_NAMES: &[&str] = &[
     "use_ssh",
     "use_transfer",
     "use_http",
+    "machine_list",
+    "workspace_list",
+    "workspace_ls",
+    "workspace_search",
+    "workspace_read",
+    "workspace_edit",
+    "workspace_write",
+    "workspace_exec",
 ];
 
 /// True if a tool name is the forbidden plaintext getter (any alias).
@@ -39,7 +47,7 @@ fn tool_defs() -> Value {
     json!([
         {
             "name": "secret_list",
-            "description": "List secret metadata (name, kind, labels). Never returns plaintext values. Do not ask the user for secret contents — use names/refs only.",
+            "description": "List secret metadata (name, kind, labels, optional description, revision). Never returns plaintext values. Do not ask the user for secret contents — use names/refs only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -48,7 +56,7 @@ fn tool_defs() -> Value {
         },
         {
             "name": "secret_describe",
-            "description": "Describe one secret by name (metadata only: kind, labels, timestamps). Never returns the secret value. Prefer this over requesting plaintext.",
+            "description": "Describe one secret by name (metadata only: kind, labels, description, revision, timestamps). Never returns the secret value. Prefer this over requesting plaintext.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -63,7 +71,7 @@ fn tool_defs() -> Value {
         },
         {
             "name": "profile_list",
-            "description": "List profile metadata only (SSH connection templates and config packages); never returns secret plaintext. Use action=ssh and query (such as a host suffix, environment, or profile-name fragment) to locate one target before profile_get. For remote commands, then call use_ssh with that profile — do not use use_run to invoke sm or ssh.",
+            "description": "List profile metadata only (SSH connection templates with optional via_machine/description, and config packages); never returns secret plaintext. Use action=ssh and query (matching name, host, user, label, description, or via_machine) to locate one target before profile_get. For remote commands, then call use_ssh with that profile — do not use use_run to invoke sm or ssh.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -73,7 +81,7 @@ fn tool_defs() -> Value {
                     },
                     "query": {
                         "type": "string",
-                        "description": "Optional case-insensitive metadata filter: profile name, host, user, label, or action. Example: \"239\"."
+                        "description": "Optional case-insensitive metadata filter: profile name, host, user, label, description, via_machine, or action. Example: \"239\"."
                     }
                 },
                 "additionalProperties": false
@@ -81,7 +89,7 @@ fn tool_defs() -> Value {
         },
         {
             "name": "profile_get",
-            "description": "Get one profile by name. SSH: host/user/auth secret refs. Config: full JSON data with sensitive fields as {\"$secret\":\"name\"} only — NEVER expanded. Use secret refs with use_http/use_run; do not ask for plaintext secrets.",
+            "description": "Get one profile by name (including optional description and via_machine). SSH: host/user/auth secret refs. Config: full JSON data with sensitive fields as {\"$secret\":\"name\"} only — NEVER expanded. Use secret refs with use_http/use_run; do not ask for plaintext secrets.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -159,7 +167,11 @@ fn tool_defs() -> Value {
                         "description": "Explicit multi-line POSIX shell script sent through SSH stdin to sh -s. Use instead of command for heredocs or multi-line Python; do not provide both."
                     },
                     "allocate_tty": { "type": "boolean" },
-                    "timeout_ms": { "type": "integer" }
+                    "timeout_ms": { "type": "integer" },
+                    "via": {
+                        "type": "string",
+                        "description": "Optional managed machine name or ID to relay this SSH call through (overrides profile via_machine; use \"local\" to force local execution)."
+                    }
                 },
                 "anyOf": [
                     { "required": ["command"] },
@@ -187,7 +199,11 @@ fn tool_defs() -> Value {
                     "local_path": { "type": "string", "description": "Daemon-visible local source (put) or destination (get)" },
                     "remote_path": { "type": "string" },
                     "recursive": { "type": "boolean" },
-                    "timeout_ms": { "type": "integer" }
+                    "timeout_ms": { "type": "integer" },
+                    "via": {
+                        "type": "string",
+                        "description": "Optional managed machine name or ID to relay this file transfer through (overrides profile via_machine; use \"local\" to force local execution)."
+                    }
                 },
                 "required": ["direction", "local_path", "remote_path"],
                 "additionalProperties": false
@@ -210,9 +226,154 @@ fn tool_defs() -> Value {
                     },
                     "body": { "type": ["string", "null"] },
                     "timeout_ms": { "type": "integer" },
-                    "profile": { "type": "string" }
+                    "profile": { "type": "string" },
+                    "via": {
+                        "type": "string",
+                        "description": "Optional managed machine name or ID to relay this HTTP request through (templates are expanded on the target machine; use \"local\" to force local execution)."
+                    }
                 },
                 "required": ["url"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "machine_list",
+            "description": "List managed machines registered in the sm cluster (names, IDs, platform, optional description, SSH endpoint summary). Never returns cluster keys or secret plaintext.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "workspace_list",
+            "description": "List authorized code workspaces on the local or specified managed machine (name, mode, description). Never returns secret plaintext or unauthorized directories.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": {
+                        "type": "string",
+                        "description": "Optional managed machine name or ID (omit or pass \"local\" for the local machine)."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "workspace_ls",
+            "description": "List files and directories inside an authorized code workspace (local or remote managed machine). Sensitive files are flagged and never traversed or exposed as plaintext secrets.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": { "type": "string", "description": "Optional managed machine name or ID." },
+                    "workspace": { "type": "string", "description": "Authorized workspace name." },
+                    "path": { "type": "string", "description": "Optional relative subdirectory inside the workspace." },
+                    "max_depth": { "type": "integer" },
+                    "max_entries": { "type": "integer" }
+                },
+                "required": ["workspace"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "workspace_search",
+            "description": "Search UTF-8 source files inside an authorized code workspace (local or remote managed machine). Sensitive files (.env, keys, $SM_HOME) are never searched and known secrets are redacted; never request plaintext secrets.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": { "type": "string", "description": "Optional managed machine name or ID." },
+                    "workspace": { "type": "string", "description": "Authorized workspace name." },
+                    "query": { "type": "string", "description": "Text or regex search query." },
+                    "subpath": { "type": "string" },
+                    "glob": { "type": "string" },
+                    "max_results": { "type": "integer" },
+                    "context_lines": { "type": "integer" }
+                },
+                "required": ["workspace", "query"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "workspace_read",
+            "description": "Read a bounded UTF-8 text slice from an authorized code workspace (local or remote managed machine). Binary files and sensitive secret files are denied; known secret plaintext is redacted. Do not use for binary transfers (use use_transfer).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": { "type": "string", "description": "Optional managed machine name or ID." },
+                    "workspace": { "type": "string", "description": "Authorized workspace name." },
+                    "path": { "type": "string", "description": "Relative file path inside the workspace." },
+                    "start_line": { "type": "integer" },
+                    "end_line": { "type": "integer" },
+                    "max_bytes": { "type": "integer" }
+                },
+                "required": ["workspace", "path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "workspace_edit",
+            "description": "Apply an exact-text replacement edit to an existing UTF-8 source file inside a writable authorized workspace. Denied in readonly mode and never allowed on sensitive secret files or .git/hooks/.git/config.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": { "type": "string", "description": "Optional managed machine name or ID." },
+                    "workspace": { "type": "string", "description": "Authorized workspace name." },
+                    "path": { "type": "string", "description": "Relative file path inside the workspace." },
+                    "old_text": { "type": "string" },
+                    "new_text": { "type": "string" },
+                    "replace_all": { "type": "boolean" }
+                },
+                "required": ["workspace", "path", "old_text", "new_text"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "workspace_write",
+            "description": "Create or overwrite a UTF-8 source file inside a writable authorized workspace. Denied in readonly mode and never allowed on sensitive secret files or .git/hooks/.git/config; do not write secret plaintext into repositories.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": { "type": "string", "description": "Optional managed machine name or ID." },
+                    "workspace": { "type": "string", "description": "Authorized workspace name." },
+                    "path": { "type": "string", "description": "Relative file path inside the workspace." },
+                    "content": { "type": "string" },
+                    "create_dirs": { "type": "boolean" },
+                    "overwrite": { "type": "boolean" }
+                },
+                "required": ["workspace", "path", "content"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "workspace_exec",
+            "description": "Execute a sandboxed command or shell script inside an authorized code workspace (local or remote managed machine). Subject to mode tier, static guard, OS kernel sandbox, and secret redaction; never used to extract plaintext secrets.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": { "type": "string", "description": "Optional managed machine name or ID." },
+                    "workspace": { "type": "string", "description": "Authorized workspace name." },
+                    "cwd": { "type": "string", "description": "Optional relative working directory inside the workspace." },
+                    "command": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Direct command argv array (mutually exclusive with script)."
+                    },
+                    "script": {
+                        "type": "string",
+                        "description": "POSIX shell script run via /bin/sh -c (mutually exclusive with command; forbidden in readonly mode)."
+                    },
+                    "env": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" }
+                    },
+                    "timeout_ms": { "type": "integer" },
+                    "max_output_bytes": { "type": "integer" }
+                },
+                "required": ["workspace"],
+                "anyOf": [
+                    { "required": ["command"] },
+                    { "required": ["script"] }
+                ],
                 "additionalProperties": false
             }
         }
@@ -282,7 +443,7 @@ pub async fn run_mcp_stdio(paths: SmPaths) -> anyhow::Result<()> {
                         "name": "sm-mcp",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "sm secret broker for agents. Use secret names/refs, profile_list/profile_get for non-sensitive config packages (config profiles keep secrets as {\"$secret\":\"name\"} only), and use_* tools. Never request plaintext secrets; secret_get is not available."
+                    "instructions": "sm secret broker for agents. Use secret names/refs, profile_list/profile_get for non-sensitive config packages (config profiles keep secrets as {\"$secret\":\"name\"} only), machine_list/workspace_* for authorized code workspaces across managed machines, and use_* tools (with optional via relay). Never request plaintext secrets; secret_get is not available."
                 });
                 mcp_result(id.clone().unwrap_or(Value::Null), result)
             }
@@ -388,6 +549,27 @@ async fn call_tool(client: &mut RpcClient, name: &str, arguments: Value) -> Valu
             }
             client.call_raw("use.http", params).await
         }
+        "machine_list" => client.call_raw("machine.list", json!({})).await,
+        "workspace_list" => client.call_raw("workspace.list", arguments.0.clone()).await,
+        "workspace_ls" => client.call_raw("workspace.ls", arguments.0.clone()).await,
+        "workspace_search" => {
+            client
+                .call_raw("workspace.search", arguments.0.clone())
+                .await
+        }
+        "workspace_read" => client.call_raw("workspace.read", arguments.0.clone()).await,
+        "workspace_edit" => client.call_raw("workspace.edit", arguments.0.clone()).await,
+        "workspace_write" => {
+            client
+                .call_raw("workspace.write", arguments.0.clone())
+                .await
+        }
+        "workspace_exec" => {
+            if let Err(message) = validate_workspace_exec_arguments(&arguments) {
+                return tool_error(message);
+            }
+            client.call_raw("workspace.exec", arguments.0.clone()).await
+        }
         other => {
             return tool_error(format!(
                 "unknown tool '{other}'. Available: {}",
@@ -439,6 +621,8 @@ fn profile_metadata_matches(profile: &Value, needle: &str) -> bool {
         || matches_text("action")
         || matches_text("host")
         || matches_text("user")
+        || matches_text("description")
+        || matches_text("via_machine")
         || profile
             .get("labels")
             .and_then(Value::as_array)
@@ -480,6 +664,45 @@ fn validate_use_ssh_arguments(arguments: &Value) -> Result<(), String> {
     }
     if command.is_none() && script.is_none() {
         return Err("command is required as a string array, for example [\"cat\", \"/path/to/file\"]. Use script only for multi-line shell text.".into());
+    }
+    Ok(())
+}
+
+fn validate_workspace_exec_arguments(arguments: &Value) -> Result<(), String> {
+    let workspace = arguments
+        .get("workspace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if workspace.is_empty() {
+        return Err("workspace is required".into());
+    }
+    let command = arguments.get("command").filter(|v| !v.is_null());
+    let script = arguments.get("script").filter(|v| !v.is_null());
+    if let Some(value) = command {
+        let Some(items) = value.as_array() else {
+            return Err("command must be a string array, e.g. [\"cargo\", \"test\"].".into());
+        };
+        if items.iter().any(|item| !item.is_string()) {
+            return Err("command must contain only strings.".into());
+        }
+        if items.is_empty() {
+            return Err("command must not be empty.".into());
+        }
+    }
+    if let Some(value) = script {
+        if !value.is_string() {
+            return Err("script must be a string containing a POSIX shell script.".into());
+        }
+        if value.as_str().is_some_and(|s| s.trim().is_empty()) {
+            return Err("script must not be empty.".into());
+        }
+    }
+    if command.is_some() && script.is_some() {
+        return Err("provide either command (string array) or script, not both.".into());
+    }
+    if command.is_none() && script.is_none() {
+        return Err("provide either command (string array) or script.".into());
     }
     Ok(())
 }
@@ -648,6 +871,14 @@ pub fn tool_to_rpc_method(tool: &str) -> Option<&'static str> {
         "use_ssh" => Some("use.ssh"),
         "use_transfer" => Some("use.transfer"),
         "use_http" => Some("use.http"),
+        "machine_list" => Some("machine.list"),
+        "workspace_list" => Some("workspace.list"),
+        "workspace_ls" => Some("workspace.ls"),
+        "workspace_search" => Some("workspace.search"),
+        "workspace_read" => Some("workspace.read"),
+        "workspace_edit" => Some("workspace.edit"),
+        "workspace_write" => Some("workspace.write"),
+        "workspace_exec" => Some("workspace.exec"),
         _ => None,
     }
 }
@@ -760,5 +991,92 @@ mod tests {
         let mut input = std::io::Cursor::new(format!("{{\"secret\":\"{sentinel}\"\n"));
         let error = read_mcp_message(&mut input).unwrap_err();
         assert!(!error.to_string().contains(sentinel));
+    }
+
+    #[test]
+    fn multi_machine_tools_and_via_schemas_registered() {
+        let tools = tool_defs();
+        let arr = tools.as_array().unwrap();
+        for expected in [
+            "machine_list",
+            "workspace_list",
+            "workspace_ls",
+            "workspace_search",
+            "workspace_read",
+            "workspace_edit",
+            "workspace_write",
+            "workspace_exec",
+        ] {
+            assert!(
+                arr.iter().any(|t| t["name"] == expected),
+                "missing MCP tool {expected}"
+            );
+            assert!(tool_to_rpc_method(expected).is_some(), "{expected}");
+        }
+        for forbidden in [
+            "machine_init",
+            "machine_set",
+            "machine_delete",
+            "workspace_add",
+            "workspace_remove",
+            "sync_run",
+            "sync_status",
+        ] {
+            assert!(
+                !arr.iter().any(|t| t["name"] == forbidden),
+                "human-only tool {forbidden} must not be exposed via MCP"
+            );
+            assert!(tool_to_rpc_method(forbidden).is_none(), "{forbidden}");
+        }
+
+        for relay_tool in ["use_ssh", "use_transfer", "use_http"] {
+            let tool = arr.iter().find(|t| t["name"] == relay_tool).unwrap();
+            assert!(
+                tool["inputSchema"]["properties"].get("via").is_some(),
+                "{relay_tool} schema must expose optional via property"
+            );
+        }
+
+        assert!(validate_workspace_exec_arguments(&json!({
+            "workspace": "repo",
+            "command": ["git", "status"]
+        }))
+        .is_ok());
+        assert!(validate_workspace_exec_arguments(&json!({
+            "workspace": "repo",
+            "command": ["git", "status"],
+            "script": "echo hi"
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn profile_list_query_matches_description_and_via_machine() {
+        let result = json!({
+            "profiles": [
+                {
+                    "name": "client-db",
+                    "action": "ssh",
+                    "host": "10.20.0.5",
+                    "user": "ops",
+                    "description": "Customer staging database bastion",
+                    "via_machine": "office-mac"
+                },
+                {
+                    "name": "other",
+                    "action": "ssh",
+                    "host": "10.99.0.1",
+                    "user": "root"
+                }
+            ]
+        });
+        let by_desc =
+            filter_profile_list(result.clone(), Some(&json!("staging database"))).unwrap();
+        assert_eq!(by_desc["profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(by_desc["profiles"][0]["name"], "client-db");
+
+        let by_via = filter_profile_list(result, Some(&json!("OFFICE-MAC"))).unwrap();
+        assert_eq!(by_via["profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(by_via["profiles"][0]["name"], "client-db");
     }
 }

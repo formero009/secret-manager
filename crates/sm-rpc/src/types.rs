@@ -79,6 +79,10 @@ pub struct SecretListEntry {
     pub kind: SecretKind,
     #[serde(default)]
     pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default = "sm_core::default_revision")]
+    pub revision: u64,
 }
 
 impl From<&EntryMeta> for SecretListEntry {
@@ -87,6 +91,8 @@ impl From<&EntryMeta> for SecretListEntry {
             name: m.name.clone(),
             kind: m.kind,
             labels: m.labels.clone(),
+            description: m.description.clone(),
+            revision: m.revision,
         }
     }
 }
@@ -102,6 +108,10 @@ pub struct SecretDescribeResult {
     pub kind: SecretKind,
     #[serde(default)]
     pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default = "sm_core::default_revision")]
+    pub revision: u64,
     pub id: String,
     pub created_at: String,
     pub updated_at: String,
@@ -113,6 +123,8 @@ impl From<&EntryMeta> for SecretDescribeResult {
             name: m.name.clone(),
             kind: m.kind,
             labels: m.labels.clone(),
+            description: m.description.clone(),
+            revision: m.revision,
             id: m.id.clone(),
             created_at: m.created_at.to_rfc3339(),
             updated_at: m.updated_at.to_rfc3339(),
@@ -131,6 +143,8 @@ pub struct SecretSetParams {
     pub name: String,
     pub kind: SecretKind,
     pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 impl Drop for SecretSetParams {
@@ -310,6 +324,10 @@ pub struct ProfileListItem {
     pub secret_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_machine: Option<String>,
 }
 
 impl From<&sm_core::SshProfile> for ProfileListItem {
@@ -325,6 +343,8 @@ impl From<&sm_core::SshProfile> for ProfileListItem {
             jump_count: p.jumps.len(),
             secret_refs: p.all_secret_refs(),
             labels: vec![],
+            description: p.description.clone(),
+            via_machine: p.via_machine.clone(),
         }
     }
 }
@@ -344,6 +364,8 @@ impl From<&sm_core::ConfigProfile> for ProfileListItem {
             jump_count: 0,
             secret_refs: refs,
             labels: p.labels.clone(),
+            description: p.description.clone(),
+            via_machine: p.via_machine.clone(),
         }
     }
 }
@@ -392,6 +414,10 @@ pub struct ProfileSetParams {
     pub data: Option<serde_json::Value>,
     #[serde(default)]
     pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_machine: Option<String>,
 }
 
 fn default_ssh_port() -> u16 {
@@ -468,6 +494,12 @@ pub struct UseSshParams {
     pub allocate_tty: Option<bool>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Optional managed machine selector (name or machine_id) to relay through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// Internal hop guard set by peer forwarding to prevent recursive/cyclic hops (max_hops = 1).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forwarded_via: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -498,6 +530,12 @@ pub struct UseHttpParams {
     /// Optional saved HTTP profile name (host allowlist / defaults). MVP may ignore extras.
     #[serde(default)]
     pub profile: Option<String>,
+    /// Optional managed machine selector (name or machine_id) to relay through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// Internal hop guard set by peer forwarding to prevent recursive/cyclic hops (max_hops = 1).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forwarded_via: bool,
 }
 
 fn default_http_method() -> String {
@@ -562,6 +600,12 @@ pub struct UseTransferParams {
     pub recursive: bool,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Optional managed machine selector (name or machine_id) to relay through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// Internal hop guard set by peer forwarding to prevent recursive/cyclic hops (max_hops = 1).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forwarded_via: bool,
 }
 
 /// Path-level transfer summary — **never** includes file body or secrets.
@@ -581,4 +625,427 @@ pub struct UseTransferResult {
     pub timed_out: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub redacted: bool,
+}
+
+// --- machine.* (MM1/MM3) ---
+
+/// Safe machine metadata view (never includes cluster_key or plaintext credentials).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineListItem {
+    pub machine_id: String,
+    pub name: String,
+    pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub has_ssh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_user: Option<String>,
+    #[serde(default)]
+    pub hub_enabled: bool,
+    #[serde(default)]
+    pub is_local: bool,
+    #[serde(default = "sm_core::default_revision")]
+    pub revision: u64,
+}
+
+impl MachineListItem {
+    pub fn from_record(r: &sm_core::MachineRecord, is_local: bool) -> Self {
+        Self {
+            machine_id: r.machine_id.clone(),
+            name: r.name.clone(),
+            platform: r.platform.clone(),
+            description: r.description.clone(),
+            has_ssh: r.ssh.is_some(),
+            ssh_host: r.ssh.as_ref().map(|s| s.host.clone()),
+            ssh_port: r.ssh.as_ref().map(|s| s.port),
+            ssh_user: r.ssh.as_ref().map(|s| s.user.clone()),
+            hub_enabled: r.hub_enabled,
+            is_local,
+            revision: r.revision,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineListResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_machine_name: Option<String>,
+    pub machines: Vec<MachineListItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineInitParams {
+    pub name: String,
+    /// Optional existing cluster key when joining an existing cluster (zeroized on drop).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<sm_core::MachineSshEndpoint>,
+    #[serde(default)]
+    pub hub_enabled: bool,
+}
+
+impl Drop for MachineInitParams {
+    fn drop(&mut self) {
+        self.cluster_key.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineInitResult {
+    pub machine_id: String,
+    pub name: String,
+    pub platform: String,
+    pub joined: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineSetParams {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<sm_core::MachineSshEndpoint>,
+    #[serde(default)]
+    pub clear_ssh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineSetResult {
+    pub machine: sm_core::MachineRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineDeleteParams {
+    #[serde(alias = "name")]
+    pub selector: String,
+}
+
+// --- workspace.* (MM2/MM3) ---
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceItem {
+    pub name: String,
+    pub path: String,
+    pub mode: sm_core::WorkspaceMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl From<&sm_core::WorkspaceEntry> for WorkspaceItem {
+    fn from(w: &sm_core::WorkspaceEntry) -> Self {
+        Self {
+            name: w.name.clone(),
+            path: w.path.clone(),
+            mode: w.mode,
+            description: w.description.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceListResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    pub workspaces: Vec<WorkspaceItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceAddParams {
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub mode: sm_core::WorkspaceMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceAddResult {
+    pub workspace: WorkspaceItem,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceRemoveParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceLsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    pub workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_entries: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceLsEntry {
+    pub path: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub blocked_sensitive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceLsResult {
+    pub path: String,
+    pub entries: Vec<WorkspaceLsEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceSearchParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    pub workspace: String,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpath: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glob: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_results: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_lines: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceSearchMatch {
+    pub path: String,
+    pub line: usize,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_before: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_after: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceSearchResult {
+    pub query: String,
+    pub backend: String,
+    pub matches: Vec<WorkspaceSearchMatch>,
+    pub truncated: bool,
+    pub redacted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceReadParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    pub workspace: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceReadResult {
+    pub path: String,
+    pub content: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub total_lines: usize,
+    pub truncated: bool,
+    pub redacted: bool,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceEditParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    pub workspace: String,
+    pub path: String,
+    pub old_text: String,
+    pub new_text: String,
+    #[serde(default)]
+    pub replace_all: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceEditResult {
+    pub path: String,
+    pub replacements: usize,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceWriteParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    pub workspace: String,
+    pub path: String,
+    pub content: String,
+    #[serde(default)]
+    pub create_dirs: bool,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceWriteResult {
+    pub path: String,
+    pub bytes_written: usize,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceExecParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    pub workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    #[serde(default)]
+    pub env: std::collections::HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceExecResult {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub truncated: bool,
+    pub redacted: bool,
+    pub sandbox_backend: String,
+}
+
+// --- sync.* (MM1/MM3) ---
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncRunParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncPeerReport {
+    pub backend: String,
+    pub target: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_merged: Option<sm_core::SyncMergeSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_merged: Option<sm_core::SyncMergeSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncRunResult {
+    pub ok: bool,
+    pub reports: Vec<SyncPeerReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncStatusResult {
+    pub machine_initialized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_machine_name: Option<String>,
+    pub direct_enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_peers: Vec<String>,
+    pub git_enabled: bool,
+    pub s3_enabled: bool,
+    pub hub_enabled: bool,
+    pub peer_count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_json_deserializes_with_defaults() {
+        let s: SecretSetParams =
+            serde_json::from_str(r#"{"name":"a","kind":"token","value":"v"}"#).unwrap();
+        assert!(s.description.is_none());
+
+        let p: ProfileSetParams = serde_json::from_str(
+            r#"{"name":"p","host":"10.0.0.1","user":"root","auth":{"type":"password","secret":"s"}}"#,
+        )
+        .unwrap();
+        assert!(p.description.is_none());
+        assert!(p.via_machine.is_none());
+
+        let u: UseSshParams = serde_json::from_str(r#"{"command":["id"]}"#).unwrap();
+        assert!(u.via.is_none());
+        assert!(!u.forwarded_via);
+
+        let t: UseTransferParams = serde_json::from_str(
+            r#"{"direction":"put","local_path":"/tmp/a","remote_path":"/tmp/b"}"#,
+        )
+        .unwrap();
+        assert!(t.via.is_none());
+        assert!(!t.forwarded_via);
+
+        let h: UseHttpParams = serde_json::from_str(r#"{"url":"https://example.com"}"#).unwrap();
+        assert!(h.via.is_none());
+        assert!(!h.forwarded_via);
+    }
+
+    #[test]
+    fn use_ssh_params_omits_default_via_and_forwarded_via() {
+        let u = UseSshParams {
+            profile: Some("p".into()),
+            host: None,
+            port: None,
+            user: None,
+            auth: None,
+            jumps: vec![],
+            command: vec!["id".into()],
+            script: None,
+            allocate_tty: None,
+            timeout_ms: None,
+            via: None,
+            forwarded_via: false,
+        };
+        let v = serde_json::to_value(&u).unwrap();
+        assert!(v.get("via").is_none());
+        assert!(v.get("forwarded_via").is_none());
+    }
 }

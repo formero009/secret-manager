@@ -19,4 +19,4 @@ pub use types::*;
 /// This is intentionally independent from the package version so an installed
 /// old daemon cannot silently serve a newer CLI/MCP adapter with incompatible
 /// request semantics.
-pub const DAEMON_API_ID: &str = "sm-daemon-api/2";
+pub const DAEMON_API_ID: &str = "sm-daemon-api/3";

@@ -19,6 +19,9 @@ pub enum RpcErrorCode {
     Internal,
     MethodNotFound,
     MigrationInProgress,
+    PeerUnreachable,
+    SyncAuthFailed,
+    SyncConflict,
 }
 
 impl RpcErrorCode {
@@ -38,6 +41,9 @@ impl RpcErrorCode {
             Self::Internal => "internal",
             Self::MethodNotFound => "method_not_found",
             Self::MigrationInProgress => "migration_in_progress",
+            Self::PeerUnreachable => "peer_unreachable",
+            Self::SyncAuthFailed => "sync_auth_failed",
+            Self::SyncConflict => "sync_conflict",
         }
     }
 
@@ -58,6 +64,9 @@ impl RpcErrorCode {
             Self::AlreadyExists => -32009,
             Self::Unauthorized => -32010,
             Self::MigrationInProgress => -32011,
+            Self::PeerUnreachable => -32012,
+            Self::SyncAuthFailed => -32013,
+            Self::SyncConflict => -32014,
         }
     }
 
@@ -77,6 +86,9 @@ impl RpcErrorCode {
             "internal" => Some(Self::Internal),
             "method_not_found" => Some(Self::MethodNotFound),
             "migration_in_progress" => Some(Self::MigrationInProgress),
+            "peer_unreachable" => Some(Self::PeerUnreachable),
+            "sync_auth_failed" => Some(Self::SyncAuthFailed),
+            "sync_conflict" => Some(Self::SyncConflict),
             _ => None,
         }
     }
@@ -137,6 +149,18 @@ impl RpcError {
 
     pub fn unauthorized(msg: impl Into<String>) -> Self {
         Self::new(RpcErrorCode::Unauthorized, msg)
+    }
+
+    pub fn peer_unreachable(msg: impl Into<String>) -> Self {
+        Self::new(RpcErrorCode::PeerUnreachable, msg)
+    }
+
+    pub fn sync_auth_failed(msg: impl Into<String>) -> Self {
+        Self::new(RpcErrorCode::SyncAuthFailed, msg)
+    }
+
+    pub fn sync_conflict(msg: impl Into<String>) -> Self {
+        Self::new(RpcErrorCode::SyncConflict, msg)
     }
 
     pub fn method_not_found(method: &str) -> Self {

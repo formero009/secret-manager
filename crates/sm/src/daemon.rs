@@ -9,23 +9,31 @@ use anyhow::{anyhow, Context};
 use fs_err as fs;
 use sm_actions::{
     classify_ssh_failure, collect_all_refs, expand_request, hop_label, host_from_url, redact_bytes,
-    redact_str, run_command, run_http, run_scp, run_ssh, HttpSpec, RunSpec, ScpDirection, ScpSpec,
-    SecretText, SshAuthMaterial, SshHop, SshSpec, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_OUTPUT_BYTES,
+    redact_str, run_command, run_http, run_scp, run_ssh, workspace_edit, workspace_exec,
+    workspace_ls, workspace_read, workspace_search, workspace_write, HttpSpec, RunSpec,
+    SandboxExecSpec, SandboxMode, ScpDirection, ScpSpec, SecretText, SshAuthMaterial, SshHop,
+    SshSpec, WorkspaceContext, WorkspaceError, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_TIMEOUT_MS,
 };
 use sm_core::platform::private_fs;
 use sm_core::{
-    audit_append, AuditEvent, ConfigProfileInput, Policy, ProfileAction, ProfileAuth, ProfileStore,
-    SecretKind, SmPaths, SshProfileInput, Vault,
+    audit_append, current_platform, AuditEvent, ConfigProfileInput, LocalMachineIdentity,
+    MachineRecord, MachineStore, Policy, Profile, ProfileAction, ProfileAuth, ProfileStore,
+    SecretKind, SmPaths, SshProfileInput, SyncConfig, Vault, WorkspaceMode, WorkspaceStore,
 };
 use sm_rpc::{
-    allowed, AuthParams, HelloResult, JsonRpcRequest, JsonRpcResponse, Method, NameParams,
-    OkResult, Principal, ProfileCloneParams, ProfileGetResult, ProfileListItem, ProfileListParams,
-    ProfileListResult, ProfileSetParams, ProfileSetResult, RpcError, SecretDescribeResult,
-    SecretGetResult, SecretListEntry, SecretListResult, SecretSetParams, SecretSetResult,
-    SessionStatusResult, TransferDirection, UnlockParams, UseHttpParams, UseHttpResult,
-    UseRunParams, UseRunResult, UseSshAuth, UseSshParams, UseSshResult, UseTransferParams,
-    UseTransferResult, DAEMON_API_ID,
+    allowed, AuthParams, HelloResult, JsonRpcRequest, JsonRpcResponse, MachineDeleteParams,
+    MachineInitParams, MachineInitResult, MachineListItem, MachineListResult, MachineSetParams,
+    MachineSetResult, Method, NameParams, OkResult, Principal, ProfileCloneParams,
+    ProfileGetResult, ProfileListItem, ProfileListParams, ProfileListResult, ProfileSetParams,
+    ProfileSetResult, RpcError, SecretDescribeResult, SecretGetResult, SecretListEntry,
+    SecretListResult, SecretSetParams, SecretSetResult, SessionStatusResult, SyncPeerReport,
+    SyncRunParams, SyncRunResult, SyncStatusResult, TransferDirection, UnlockParams, UseHttpParams,
+    UseHttpResult, UseRunParams, UseRunResult, UseSshAuth, UseSshParams, UseSshResult,
+    UseTransferParams, UseTransferResult, WorkspaceAddParams, WorkspaceAddResult,
+    WorkspaceEditParams, WorkspaceExecParams, WorkspaceItem, WorkspaceListParams,
+    WorkspaceListResult, WorkspaceLsParams, WorkspaceReadParams, WorkspaceRemoveParams,
+    WorkspaceSearchParams, WorkspaceWriteParams, DAEMON_API_ID,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
@@ -248,8 +256,18 @@ async fn handle_method(
         Method::SecretList => {
             let st = state.lock().await;
             let entries = st.vault.list().map_err(|e| RpcError::from_core(&e))?;
+            let known_secrets = collect_known_secrets(&st.vault);
+            let list_entries = entries
+                .iter()
+                .map(|m| {
+                    let mut item = SecretListEntry::from(m);
+                    item.description = redact_optional_str(item.description, &known_secrets);
+                    item
+                })
+                .collect();
+            drop(known_secrets);
             let result = SecretListResult {
-                entries: entries.iter().map(SecretListEntry::from).collect(),
+                entries: list_entries,
             };
             Ok(serde_json::to_value(result).unwrap())
         }
@@ -262,7 +280,11 @@ async fn handle_method(
                 .iter()
                 .find(|e| e.name == p.name)
                 .ok_or_else(|| RpcError::not_found(format!("secret not found: {}", p.name)))?;
-            Ok(serde_json::to_value(SecretDescribeResult::from(meta)).unwrap())
+            let known_secrets = collect_known_secrets(&st.vault);
+            let mut res = SecretDescribeResult::from(meta);
+            res.description = redact_optional_str(res.description, &known_secrets);
+            drop(known_secrets);
+            Ok(serde_json::to_value(res).unwrap())
         }
         Method::SecretGet => {
             let st = state.lock().await;
@@ -282,7 +304,7 @@ async fn handle_method(
             let value = std::mem::take(&mut p.value);
             let meta = st
                 .vault
-                .set(&p.name, p.kind, value)
+                .set_with_description(&p.name, p.kind, value, p.description.clone())
                 .map_err(|e| RpcError::from_core(&e))?;
             let result = SecretSetResult {
                 name: meta.name,
@@ -311,9 +333,17 @@ async fn handle_method(
             };
             let store = ProfileStore::new(st.paths.clone());
             let profiles = store.list(filter).map_err(|e| RpcError::from_core(&e))?;
-            let result = ProfileListResult {
-                profiles: profiles.iter().map(ProfileListItem::from).collect(),
-            };
+            let known_secrets = collect_known_secrets(&st.vault);
+            let items = profiles
+                .iter()
+                .map(|prof| {
+                    let mut item = ProfileListItem::from(prof);
+                    item.description = redact_optional_str(item.description, &known_secrets);
+                    item
+                })
+                .collect();
+            drop(known_secrets);
+            let result = ProfileListResult { profiles: items };
             Ok(serde_json::to_value(result).unwrap())
         }
         Method::ProfileGet => {
@@ -321,10 +351,13 @@ async fn handle_method(
             let p: NameParams = serde_json::from_value(params)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             let store = ProfileStore::new(st.paths.clone());
-            let profile = store.get(&p.name).map_err(|e| match e {
+            let mut profile = store.get(&p.name).map_err(|e| match e {
                 sm_core::Error::NotFound(n) => RpcError::not_found(n),
                 other => RpcError::from_core(&other),
             })?;
+            let known_secrets = collect_known_secrets(&st.vault);
+            redact_profile_description(&mut profile, &known_secrets);
+            drop(known_secrets);
             // Never expands $secret refs — agent-safe package of non-sensitive config + refs.
             Ok(serde_json::to_value(ProfileGetResult { profile }).unwrap())
         }
@@ -359,8 +392,8 @@ async fn handle_method(
                             auth,
                             jumps: p.jumps,
                             options: p.options,
-                            description: None,
-                            via_machine: None,
+                            description: p.description,
+                            via_machine: p.via_machine,
                         })
                         .map_err(|e| RpcError::from_core(&e))?;
                     ProfileSetResult {
@@ -380,8 +413,8 @@ async fn handle_method(
                             name: p.name,
                             data,
                             labels: p.labels,
-                            description: None,
-                            via_machine: None,
+                            description: p.description,
+                            via_machine: p.via_machine,
                         })
                         .map_err(|e| RpcError::from_core(&e))?;
                     ProfileSetResult {
@@ -442,6 +475,21 @@ async fn handle_method(
         Method::UseSsh => handle_use_ssh(state, principal, params).await,
         Method::UseHttp => handle_use_http(state, principal, params).await,
         Method::UseTransfer => handle_use_transfer(state, principal, params).await,
+        Method::MachineList => handle_machine_list(state).await,
+        Method::MachineInit => handle_machine_init(state, params).await,
+        Method::MachineSet => handle_machine_set(state, params).await,
+        Method::MachineDelete => handle_machine_delete(state, params).await,
+        Method::WorkspaceList => handle_workspace_list(state, principal, params).await,
+        Method::WorkspaceAdd => handle_workspace_add(state, principal, params).await,
+        Method::WorkspaceRemove => handle_workspace_remove(state, principal, params).await,
+        Method::WorkspaceLs => handle_workspace_ls(state, principal, params).await,
+        Method::WorkspaceSearch => handle_workspace_search(state, principal, params).await,
+        Method::WorkspaceRead => handle_workspace_read(state, principal, params).await,
+        Method::WorkspaceEdit => handle_workspace_edit(state, principal, params).await,
+        Method::WorkspaceWrite => handle_workspace_write(state, principal, params).await,
+        Method::WorkspaceExec => handle_workspace_exec(state, principal, params).await,
+        Method::SyncRun => handle_sync_run(state, params).await,
+        Method::SyncStatus => handle_sync_status(state).await,
     }
 }
 
@@ -636,6 +684,54 @@ async fn handle_use_ssh(
         }
     };
 
+    // Check via_machine relay before resolving local credentials.
+    let via_relay = {
+        let st = state.lock().await;
+        let profile_via = p
+            .profile
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|name| ProfileStore::new(st.paths.clone()).get_ssh(name).ok())
+            .and_then(|prof| prof.via_machine);
+        let target_machine = resolve_via_target(
+            &st.paths,
+            p.via.as_deref(),
+            profile_via.as_deref(),
+            p.forwarded_via,
+        )?;
+        target_machine.map(|m| (m, st.paths.clone()))
+    };
+    if let Some((target_machine, paths)) = via_relay {
+        let mut forwarded = p.clone();
+        forwarded.via = None;
+        forwarded.forwarded_via = true;
+        let timeout_ms = p.timeout_ms.unwrap_or(120_000).saturating_add(10_000);
+        let vault_copy = Vault::new(paths.clone());
+        let forward_res = crate::peer::call_remote_rpc(
+            &paths,
+            &vault_copy,
+            &target_machine,
+            "use.ssh",
+            serde_json::to_value(&forwarded).unwrap(),
+            timeout_ms,
+        )
+        .await;
+        let mut ev = AuditEvent::new(principal.as_str(), "use.ssh")
+            .with_jumps([format!("via:{}", target_machine.name)]);
+        if let Some(pn) = p.profile.as_deref().filter(|s| !s.is_empty()) {
+            ev = ev.with_profile(pn);
+        }
+        if let Some(h) = p.host.as_deref().filter(|s| !s.is_empty()) {
+            ev = ev.with_host(h);
+        }
+        match &forward_res {
+            Ok(_) => ev = ev.with_result("ok"),
+            Err(err) => ev = ev.with_result("error").with_error_code(err.code.as_str()),
+        }
+        let _ = audit_append(&paths, &ev);
+        return forward_res;
+    }
+
     let (
         target_hop,
         jump_hops,
@@ -763,11 +859,7 @@ async fn handle_use_ssh(
         };
 
         let timeout_ms = p.timeout_ms.unwrap_or(120_000);
-        let tmp_dir = st.paths.runtime_dir().join("tmp");
-        private_fs()
-            .ensure_private_dir(&tmp_dir)
-            .map_err(|e| RpcError::exec_failed(e.to_string()))?;
-        let environment = sm_actions::open_ssh_environment(tmp_dir, st.paths.known_hosts_path());
+        let environment = crate::peer::resolve_ssh_environment(&st.paths)?;
 
         (
             target_hop,
@@ -924,6 +1016,44 @@ async fn handle_use_transfer(
         ));
     }
 
+    // Check via_machine relay for transfer (path-level secure staging, no file body in RPC).
+    let via_relay = {
+        let st = state.lock().await;
+        let profile_via = p
+            .profile
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|name| ProfileStore::new(st.paths.clone()).get_ssh(name).ok())
+            .and_then(|prof| prof.via_machine);
+        let target_machine = resolve_via_target(
+            &st.paths,
+            p.via.as_deref(),
+            profile_via.as_deref(),
+            p.forwarded_via,
+        )?;
+        if let Some(machine) = target_machine {
+            let policy = Policy::load(&st.paths).unwrap_or_default();
+            let local_path = policy
+                .check_transfer_local_path(&p.local_path)
+                .map_err(RpcError::policy_denied)?;
+            let max_bytes = policy.transfer_max_bytes(principal.to_policy());
+            Some((machine, st.paths.clone(), local_path, max_bytes))
+        } else {
+            None
+        }
+    };
+    if let Some((target_machine, paths, local_path, max_bytes)) = via_relay {
+        return handle_use_transfer_via_machine(
+            &paths,
+            principal,
+            &p,
+            &target_machine,
+            &local_path,
+            max_bytes,
+        )
+        .await;
+    }
+
     let (
         target_hop,
         jump_hops,
@@ -946,9 +1076,15 @@ async fn handle_use_transfer(
                 return Err(RpcError::locked());
             }
             let policy = Policy::load(&st.paths).unwrap_or_default();
-            let local_path = policy
-                .check_transfer_local_path(&p.local_path)
-                .map_err(RpcError::policy_denied)?;
+            let local_path = if p.forwarded_via
+                && crate::peer::is_inside_transfer_stage(&st.paths, Path::new(&p.local_path))
+            {
+                PathBuf::from(p.local_path.trim())
+            } else {
+                policy
+                    .check_transfer_local_path(&p.local_path)
+                    .map_err(RpcError::policy_denied)?
+            };
             let max_bytes = policy.transfer_max_bytes(principal.to_policy());
 
             let (host, port, user, auth, jump_auths, profile_name, strict) =
@@ -1050,11 +1186,7 @@ async fn handle_use_transfer(
                 auth: material,
             };
             let tmp_dir = st.paths.runtime_dir().join("tmp");
-            private_fs()
-                .ensure_private_dir(&tmp_dir)
-                .map_err(|e| RpcError::exec_failed(e.to_string()))?;
-            let environment =
-                sm_actions::open_ssh_environment(tmp_dir.clone(), st.paths.known_hosts_path());
+            let environment = crate::peer::resolve_ssh_environment(&st.paths)?;
             (
                 target_hop,
                 jump_hops,
@@ -1189,6 +1321,51 @@ async fn handle_use_http(
     } else {
         p.method.trim().to_ascii_uppercase()
     };
+
+    // Check via_machine relay BEFORE expanding any `{{secret:name}}` placeholders on this host.
+    let via_relay = {
+        let st = state.lock().await;
+        let profile_via = p
+            .profile
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|name| ProfileStore::new(st.paths.clone()).get(name).ok())
+            .and_then(|prof| prof.via_machine().map(str::to_string));
+        let target_machine = resolve_via_target(
+            &st.paths,
+            p.via.as_deref(),
+            profile_via.as_deref(),
+            p.forwarded_via,
+        )?;
+        target_machine.map(|m| (m, st.paths.clone()))
+    };
+    if let Some((target_machine, paths)) = via_relay {
+        let mut forwarded = p.clone();
+        forwarded.via = None;
+        forwarded.forwarded_via = true;
+        let timeout_ms = p.timeout_ms.unwrap_or(60_000).saturating_add(10_000);
+        let vault_copy = Vault::new(paths.clone());
+        let forward_res = crate::peer::call_remote_rpc(
+            &paths,
+            &vault_copy,
+            &target_machine,
+            "use.http",
+            serde_json::to_value(&forwarded).unwrap(),
+            timeout_ms,
+        )
+        .await;
+        let mut ev = AuditEvent::new(principal.as_str(), "use.http")
+            .with_jumps([format!("via:{}", target_machine.name)]);
+        if let Some(pn) = p.profile.as_deref().filter(|s| !s.is_empty()) {
+            ev = ev.with_profile(pn);
+        }
+        match &forward_res {
+            Ok(_) => ev = ev.with_result("ok"),
+            Err(err) => ev = ev.with_result("error").with_error_code(err.code.as_str()),
+        }
+        let _ = audit_append(&paths, &ev);
+        return forward_res;
+    }
 
     let (
         expanded_url,
@@ -1345,6 +1522,1047 @@ async fn handle_use_http(
         timed_out: output.timed_out,
     };
     Ok(serde_json::to_value(result).unwrap())
+}
+
+// --- Multi-machine helpers: redaction, via_machine routing, machine.*, workspace.*, sync.* ---
+
+fn collect_known_secrets(vault: &Vault) -> Vec<SecretText> {
+    if !vault.is_unlocked() {
+        return Vec::new();
+    }
+    let Ok(entries) = vault.list() else {
+        return Vec::new();
+    };
+    let mut secrets = Vec::with_capacity(entries.len());
+    for meta in entries {
+        if let Ok(payload) = vault.get(&meta.name) {
+            let val = payload.value();
+            if !val.is_empty() {
+                secrets.push(SecretText::from(val));
+            }
+        }
+    }
+    secrets
+}
+
+fn redact_optional_str(opt: Option<String>, secrets: &[SecretText]) -> Option<String> {
+    opt.map(|s| {
+        if secrets.is_empty() {
+            s
+        } else {
+            redact_str(&s, secrets).0
+        }
+    })
+}
+
+fn redact_profile_description(profile: &mut Profile, secrets: &[SecretText]) {
+    if secrets.is_empty() {
+        return;
+    }
+    match profile {
+        Profile::Ssh(p) => {
+            p.description = redact_optional_str(p.description.take(), secrets);
+        }
+        Profile::Config(p) => {
+            p.description = redact_optional_str(p.description.take(), secrets);
+        }
+    }
+}
+
+fn current_user_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+fn workspace_mode_to_sandbox(mode: WorkspaceMode) -> SandboxMode {
+    match mode {
+        WorkspaceMode::Readonly => SandboxMode::Readonly,
+        WorkspaceMode::WorkspaceDev => SandboxMode::WorkspaceDev,
+        WorkspaceMode::Full => SandboxMode::Full,
+    }
+}
+
+fn map_workspace_error(err: WorkspaceError) -> RpcError {
+    match err {
+        WorkspaceError::PolicyDenied(msg) => RpcError::policy_denied(msg),
+        WorkspaceError::InvalidParams(msg) => RpcError::invalid_params(msg),
+        WorkspaceError::NotFound(msg) => RpcError::not_found(msg),
+        WorkspaceError::Conflict(msg) => RpcError::exec_failed(msg),
+        WorkspaceError::Io(msg) => RpcError::exec_failed(msg),
+    }
+}
+
+/// Resolve whether a `use.*` call must be forwarded to another managed machine.
+///
+/// Enforces `max_hops = 1`: when `forwarded_via` is already true, targeting any non-local
+/// machine (either explicitly via `via` or via `profile.via_machine`) is rejected with
+/// `policy_denied` to prevent routing loops.
+fn resolve_via_target(
+    paths: &SmPaths,
+    explicit_via: Option<&str>,
+    profile_via: Option<&str>,
+    forwarded_via: bool,
+) -> Result<Option<MachineRecord>, RpcError> {
+    let local_identity = LocalMachineIdentity::load_optional(paths).ok().flatten();
+    let explicit = explicit_via.map(str::trim).filter(|s| !s.is_empty());
+    let prof_via = profile_via.map(str::trim).filter(|s| !s.is_empty());
+
+    if forwarded_via {
+        if let Some(target) = explicit {
+            if !crate::peer::is_local_machine(local_identity.as_ref(), target) {
+                return Err(RpcError::policy_denied(
+                    "multi-hop via forwarding is forbidden (max_hops = 1)",
+                ));
+            }
+        }
+        if let Some(target) = prof_via {
+            if local_identity.is_some()
+                && !crate::peer::is_local_machine(local_identity.as_ref(), target)
+            {
+                return Err(RpcError::policy_denied(
+                    "multi-hop via_machine forwarding is forbidden (max_hops = 1)",
+                ));
+            }
+        }
+        return Ok(None);
+    }
+
+    let effective = explicit.or(prof_via);
+    let Some(target) = effective else {
+        return Ok(None);
+    };
+    if crate::peer::is_local_machine(local_identity.as_ref(), target) {
+        return Ok(None);
+    }
+
+    let store = MachineStore::new(paths.clone());
+    let machine = store.get(target).map_err(|e| match e {
+        sm_core::Error::NotFound(_) => {
+            RpcError::not_found(format!("managed machine not found: {target}"))
+        }
+        other => RpcError::from_core(&other),
+    })?;
+    Ok(Some(machine))
+}
+
+/// Resolve whether a `workspace.*` request runs locally (`Ok(None)`) or forwards to a peer (`Ok(Some)`).
+fn resolve_workspace_target(
+    paths: &SmPaths,
+    machine: Option<&str>,
+) -> Result<Option<MachineRecord>, RpcError> {
+    let Some(selector) = machine.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let local_identity = LocalMachineIdentity::load_optional(paths).ok().flatten();
+    if crate::peer::is_local_machine(local_identity.as_ref(), selector) {
+        return Ok(None);
+    }
+    let store = MachineStore::new(paths.clone());
+    let rec = store.get(selector).map_err(|e| match e {
+        sm_core::Error::NotFound(_) => {
+            RpcError::not_found(format!("managed machine not found: {selector}"))
+        }
+        other => RpcError::from_core(&other),
+    })?;
+    Ok(Some(rec))
+}
+
+async fn handle_use_transfer_via_machine(
+    paths: &SmPaths,
+    principal: Principal,
+    p: &UseTransferParams,
+    target_machine: &MachineRecord,
+    local_path: &Path,
+    max_bytes: u64,
+) -> Result<serde_json::Value, RpcError> {
+    if matches!(p.direction, TransferDirection::Put) {
+        let source_meta = fs::metadata(local_path)
+            .map_err(|e| RpcError::invalid_params(format!("local_path is not accessible: {e}")))?;
+        if source_meta.is_dir() && !p.recursive {
+            return Err(RpcError::invalid_params(
+                "recursive=true is required when local_path is a directory",
+            ));
+        }
+        let bytes = local_path_size(local_path)?;
+        if bytes > max_bytes {
+            return Err(RpcError::policy_denied(format!(
+                "transfer size {bytes} exceeds allowed maximum {max_bytes}"
+            )));
+        }
+    } else if let Some(parent) = local_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| {
+            RpcError::invalid_params(format!("cannot create local destination: {e}"))
+        })?;
+    }
+
+    let started = Instant::now();
+    let timeout_ms = p.timeout_ms.unwrap_or(120_000);
+    let vault_copy = Vault::new(paths.clone());
+    let file_name = local_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string);
+
+    let stage = crate::peer::prepare_remote_stage(
+        paths,
+        &vault_copy,
+        target_machine,
+        p.recursive,
+        file_name,
+        timeout_ms.min(30_000),
+    )
+    .await?;
+
+    let relay_outcome: Result<UseTransferResult, RpcError> = async {
+        let mut forwarded = p.clone();
+        forwarded.local_path = stage.stage_path.clone();
+        forwarded.via = None;
+        forwarded.forwarded_via = true;
+
+        match p.direction {
+            TransferDirection::Put => {
+                let (scp_out, scp_stderr, scp_redacted) = crate::peer::scp_with_machine(
+                    paths,
+                    &vault_copy,
+                    target_machine,
+                    ScpDirection::Put,
+                    local_path,
+                    &stage.stage_path,
+                    p.recursive,
+                    timeout_ms,
+                )
+                .await?;
+                if scp_out.timed_out {
+                    return Ok(UseTransferResult {
+                        exit_code: None,
+                        bytes: local_path_size(local_path).unwrap_or(0),
+                        sha256: None,
+                        stderr_redacted: scp_stderr,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        timed_out: true,
+                        redacted: scp_redacted,
+                    });
+                }
+                if scp_out.exit_code != Some(0) {
+                    return Ok(UseTransferResult {
+                        exit_code: scp_out.exit_code,
+                        bytes: local_path_size(local_path).unwrap_or(0),
+                        sha256: None,
+                        stderr_redacted: scp_stderr,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        timed_out: false,
+                        redacted: scp_redacted,
+                    });
+                }
+
+                let remote_val = crate::peer::call_remote_rpc(
+                    paths,
+                    &vault_copy,
+                    target_machine,
+                    "use.transfer",
+                    serde_json::to_value(&forwarded).unwrap(),
+                    timeout_ms.saturating_add(10_000),
+                )
+                .await?;
+                let mut res: UseTransferResult = serde_json::from_value(remote_val)
+                    .map_err(|e| RpcError::exec_failed(format!("invalid relay result: {e}")))?;
+                res.bytes = local_path_size(local_path).unwrap_or(res.bytes);
+                res.duration_ms = started.elapsed().as_millis() as u64;
+                res.redacted |= scp_redacted;
+                Ok(res)
+            }
+            TransferDirection::Get => {
+                let remote_val = crate::peer::call_remote_rpc(
+                    paths,
+                    &vault_copy,
+                    target_machine,
+                    "use.transfer",
+                    serde_json::to_value(&forwarded).unwrap(),
+                    timeout_ms.saturating_add(10_000),
+                )
+                .await?;
+                let remote_res: UseTransferResult = serde_json::from_value(remote_val)
+                    .map_err(|e| RpcError::exec_failed(format!("invalid relay result: {e}")))?;
+                if remote_res.timed_out || remote_res.exit_code != Some(0) {
+                    return Ok(UseTransferResult {
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        ..remote_res
+                    });
+                }
+
+                let (scp_out, scp_stderr, scp_redacted) = crate::peer::scp_with_machine(
+                    paths,
+                    &vault_copy,
+                    target_machine,
+                    ScpDirection::Get,
+                    local_path,
+                    &stage.stage_path,
+                    p.recursive,
+                    timeout_ms,
+                )
+                .await?;
+                let bytes = if local_path.exists() {
+                    local_path_size(local_path)?
+                } else {
+                    0
+                };
+                if scp_out.exit_code == Some(0) && bytes > max_bytes {
+                    return Err(RpcError::policy_denied(format!(
+                        "received transfer size {bytes} exceeds allowed maximum {max_bytes}"
+                    )));
+                }
+                let combined_stderr = match (
+                    remote_res.stderr_redacted.trim().is_empty(),
+                    scp_stderr.trim().is_empty(),
+                ) {
+                    (true, _) => scp_stderr,
+                    (false, true) => remote_res.stderr_redacted,
+                    (false, false) => format!("{}\n{}", remote_res.stderr_redacted, scp_stderr),
+                };
+                Ok(UseTransferResult {
+                    exit_code: scp_out.exit_code,
+                    bytes,
+                    sha256: None,
+                    stderr_redacted: combined_stderr,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    timed_out: scp_out.timed_out,
+                    redacted: remote_res.redacted || scp_redacted,
+                })
+            }
+        }
+    }
+    .await;
+
+    // Unconditionally clean up staging directory on the relay peer regardless of success or error.
+    let _ = crate::peer::cleanup_remote_stage(paths, &vault_copy, target_machine, &stage.stage_id)
+        .await;
+
+    let mut ev = AuditEvent::new(principal.as_str(), "use.transfer")
+        .with_jumps([format!("via:{}", target_machine.name)])
+        .with_direction(p.direction.as_str())
+        .with_local_path(&p.local_path)
+        .with_remote_path(&p.remote_path);
+    if let Some(pn) = p.profile.as_deref().filter(|s| !s.is_empty()) {
+        ev = ev.with_profile(pn);
+    }
+    if let Some(h) = p.host.as_deref().filter(|s| !s.is_empty()) {
+        ev = ev.with_host(h);
+    }
+    match &relay_outcome {
+        Ok(res) => {
+            let tag = if res.timed_out {
+                "timeout"
+            } else if res.exit_code == Some(0) {
+                "ok"
+            } else {
+                "error"
+            };
+            ev = ev
+                .with_bytes(res.bytes)
+                .with_exit_code(res.exit_code)
+                .with_result(tag);
+        }
+        Err(err) => {
+            ev = ev.with_result("error").with_error_code(err.code.as_str());
+        }
+    }
+    let _ = audit_append(paths, &ev);
+
+    let res = relay_outcome?;
+    Ok(serde_json::to_value(res).unwrap())
+}
+
+// --- machine.* handlers ---
+
+async fn handle_machine_list(
+    state: &Arc<Mutex<DaemonState>>,
+) -> Result<serde_json::Value, RpcError> {
+    let st = state.lock().await;
+    let local =
+        LocalMachineIdentity::load_optional(&st.paths).map_err(|e| RpcError::from_core(&e))?;
+    let local_id = local.as_ref().map(|l| l.machine_id.clone());
+    let local_name = local.as_ref().map(|l| l.name.clone());
+    let records = MachineStore::new(st.paths.clone())
+        .list()
+        .map_err(|e| RpcError::from_core(&e))?;
+    let known_secrets = collect_known_secrets(&st.vault);
+    let machines = records
+        .iter()
+        .map(|r| {
+            let is_local = local_id.as_deref() == Some(r.machine_id.as_str());
+            let mut item = MachineListItem::from_record(r, is_local);
+            item.description = redact_optional_str(item.description, &known_secrets);
+            item
+        })
+        .collect();
+    drop(known_secrets);
+    let result = MachineListResult {
+        local_machine_id: local_id,
+        local_machine_name: local_name,
+        machines,
+    };
+    Ok(serde_json::to_value(result).unwrap())
+}
+
+async fn handle_machine_init(
+    state: &Arc<Mutex<DaemonState>>,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let p: MachineInitParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let st = state.lock().await;
+    let (identity, joined) = if let Some(key) = p.cluster_key.as_deref().filter(|s| !s.is_empty()) {
+        (
+            LocalMachineIdentity::join_cluster(&st.paths, &p.name, key)
+                .map_err(|e| RpcError::from_core(&e))?,
+            true,
+        )
+    } else {
+        (
+            LocalMachineIdentity::init_cluster(&st.paths, &p.name)
+                .map_err(|e| RpcError::from_core(&e))?,
+            false,
+        )
+    };
+    let rec = identity
+        .to_machine_record(p.description.clone(), p.ssh.clone(), p.hub_enabled)
+        .map_err(|e| RpcError::from_core(&e))?;
+    let store = MachineStore::new(st.paths.clone());
+    store.upsert(rec).map_err(|e| RpcError::from_core(&e))?;
+    let _ = audit_append(
+        &st.paths,
+        &AuditEvent::new("human", "machine.init")
+            .with_host(&identity.name)
+            .with_result("ok"),
+    );
+    Ok(serde_json::to_value(MachineInitResult {
+        machine_id: identity.machine_id.clone(),
+        name: identity.name.clone(),
+        platform: identity.platform.clone(),
+        joined,
+    })
+    .unwrap())
+}
+
+fn generate_machine_id() -> String {
+    let mut bytes = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("m_{hex}")
+}
+
+async fn handle_machine_set(
+    state: &Arc<Mutex<DaemonState>>,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let p: MachineSetParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let st = state.lock().await;
+    let store = MachineStore::new(st.paths.clone());
+
+    let existing = if let Some(id) = p.machine_id.as_deref().filter(|s| !s.is_empty()) {
+        store.get_by_id(id).ok().or_else(|| store.get(&p.name).ok())
+    } else {
+        store.get(&p.name).ok()
+    };
+
+    let record = if let Some(mut rec) = existing {
+        rec.name = p.name.clone();
+        if let Some(platform) = p.platform.filter(|s| !s.trim().is_empty()) {
+            rec.platform = platform;
+        }
+        if p.description.is_some() {
+            rec.description = p.description;
+        }
+        if p.clear_ssh {
+            rec.ssh = None;
+        } else if p.ssh.is_some() {
+            rec.ssh = p.ssh;
+        }
+        if let Some(hub) = p.hub_enabled {
+            rec.hub_enabled = hub;
+        }
+        rec
+    } else {
+        let machine_id = p
+            .machine_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(generate_machine_id);
+        let platform = p
+            .platform
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(current_platform);
+        // MachineStore::upsert refreshes updated_at to Utc::now().
+        let epoch = serde_json::from_str("\"1970-01-01T00:00:00Z\"").expect("valid rfc3339 epoch");
+        MachineRecord {
+            machine_id,
+            name: p.name,
+            platform,
+            description: p.description,
+            ssh: if p.clear_ssh { None } else { p.ssh },
+            hub_enabled: p.hub_enabled.unwrap_or(false),
+            revision: sm_core::default_revision(),
+            updated_at: epoch,
+            updated_by: None,
+        }
+    };
+
+    let saved = store.upsert(record).map_err(|e| RpcError::from_core(&e))?;
+    let _ = audit_append(
+        &st.paths,
+        &AuditEvent::new("human", "machine.set")
+            .with_host(&saved.name)
+            .with_result("ok"),
+    );
+    Ok(serde_json::to_value(MachineSetResult { machine: saved }).unwrap())
+}
+
+async fn handle_machine_delete(
+    state: &Arc<Mutex<DaemonState>>,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let p: MachineDeleteParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let st = state.lock().await;
+    let store = MachineStore::new(st.paths.clone());
+    let removed = store.remove(&p.selector).map_err(|e| match e {
+        sm_core::Error::NotFound(m) => RpcError::not_found(m),
+        other => RpcError::from_core(&other),
+    })?;
+    let _ = audit_append(
+        &st.paths,
+        &AuditEvent::new("human", "machine.delete")
+            .with_host(&removed.name)
+            .with_result("ok"),
+    );
+    Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
+}
+
+// --- workspace.* handlers ---
+
+async fn forward_workspace_if_remote(
+    state: &Arc<Mutex<DaemonState>>,
+    principal: Principal,
+    method: &str,
+    machine: Option<&str>,
+    raw_params: &serde_json::Value,
+    timeout_ms: u64,
+) -> Result<Option<serde_json::Value>, RpcError> {
+    let remote = {
+        let st = state.lock().await;
+        resolve_workspace_target(&st.paths, machine)?.map(|m| (m, st.paths.clone()))
+    };
+    let Some((target_machine, paths)) = remote else {
+        return Ok(None);
+    };
+    let mut forwarded = raw_params.clone();
+    if let Some(obj) = forwarded.as_object_mut() {
+        obj.remove("machine");
+    }
+    let vault_copy = Vault::new(paths.clone());
+    let res = crate::peer::call_remote_rpc(
+        &paths,
+        &vault_copy,
+        &target_machine,
+        method,
+        forwarded,
+        timeout_ms,
+    )
+    .await;
+    let mut ev = AuditEvent::new(principal.as_str(), method).with_host(&target_machine.name);
+    match &res {
+        Ok(_) => ev = ev.with_result("ok"),
+        Err(err) => ev = ev.with_result("error").with_error_code(err.code.as_str()),
+    }
+    let _ = audit_append(&paths, &ev);
+    Ok(Some(res?))
+}
+
+async fn load_local_workspace_context(
+    state: &Arc<Mutex<DaemonState>>,
+    workspace_selector: &str,
+) -> Result<(SmPaths, String, WorkspaceContext), RpcError> {
+    let st = state.lock().await;
+    let store = WorkspaceStore::new(st.paths.clone());
+    let entry = store.resolve(workspace_selector).map_err(|e| match e {
+        sm_core::Error::NotFound(m) => RpcError::not_found(m),
+        other => RpcError::from_core(&other),
+    })?;
+    let known_secrets = collect_known_secrets(&st.vault);
+    let ctx = WorkspaceContext {
+        root: PathBuf::from(&entry.path),
+        sm_home: Some(st.paths.root().to_path_buf()),
+        user_home: current_user_home(),
+        mode: workspace_mode_to_sandbox(entry.mode),
+        secrets_to_redact: known_secrets,
+    };
+    Ok((st.paths.clone(), entry.name, ctx))
+}
+
+async fn handle_workspace_list(
+    state: &Arc<Mutex<DaemonState>>,
+    principal: Principal,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let p: WorkspaceListParams =
+        serde_json::from_value(params.clone()).unwrap_or(WorkspaceListParams { machine: None });
+    if let Some(remote) = forward_workspace_if_remote(
+        state,
+        principal,
+        "workspace.list",
+        p.machine.as_deref(),
+        &params,
+        crate::peer::DEFAULT_PEER_TIMEOUT_MS,
+    )
+    .await?
+    {
+        return Ok(remote);
+    }
+
+    let st = state.lock().await;
+    let entries = WorkspaceStore::new(st.paths.clone())
+        .list()
+        .map_err(|e| RpcError::from_core(&e))?;
+    let known_secrets = collect_known_secrets(&st.vault);
+    let local_name = LocalMachineIdentity::load_optional(&st.paths)
+        .ok()
+        .flatten()
+        .map(|id| id.name.clone());
+    let workspaces = entries
+        .iter()
+        .map(|w| {
+            let mut item = WorkspaceItem::from(w);
+            item.description = redact_optional_str(item.description, &known_secrets);
+            item
+        })
+        .collect();
+    drop(known_secrets);
+    Ok(serde_json::to_value(WorkspaceListResult {
+        machine: local_name,
+        workspaces,
+    })
+    .unwrap())
+}
+
+async fn handle_workspace_add(
+    state: &Arc<Mutex<DaemonState>>,
+    principal: Principal,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let p: WorkspaceAddParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let st = state.lock().await;
+    let store = WorkspaceStore::new(st.paths.clone());
+    let entry = if p.overwrite {
+        store.upsert(&p.name, &p.path, p.mode, p.description)
+    } else {
+        store.add(&p.name, &p.path, p.mode, p.description)
+    }
+    .map_err(|e| RpcError::from_core(&e))?;
+    let _ = audit_append(
+        &st.paths,
+        &AuditEvent::new(principal.as_str(), "workspace.add")
+            .with_local_path(&entry.name)
+            .with_result("ok"),
+    );
+    Ok(serde_json::to_value(WorkspaceAddResult {
+        workspace: WorkspaceItem::from(&entry),
+    })
+    .unwrap())
+}
+
+async fn handle_workspace_remove(
+    state: &Arc<Mutex<DaemonState>>,
+    principal: Principal,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let p: WorkspaceRemoveParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let st = state.lock().await;
+    let store = WorkspaceStore::new(st.paths.clone());
+    let removed = store.remove(&p.name).map_err(|e| match e {
+        sm_core::Error::NotFound(m) => RpcError::not_found(m),
+        other => RpcError::from_core(&other),
+    })?;
+    let _ = audit_append(
+        &st.paths,
+        &AuditEvent::new(principal.as_str(), "workspace.remove")
+            .with_local_path(&removed.name)
+            .with_result("ok"),
+    );
+    Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
+}
+
+async fn handle_workspace_ls(
+    state: &Arc<Mutex<DaemonState>>,
+    principal: Principal,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let p: WorkspaceLsParams = serde_json::from_value(params.clone())
+        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    if let Some(remote) = forward_workspace_if_remote(
+        state,
+        principal,
+        "workspace.ls",
+        p.machine.as_deref(),
+        &params,
+        crate::peer::DEFAULT_PEER_TIMEOUT_MS,
+    )
+    .await?
+    {
+        return Ok(remote);
+    }
+
+    let (paths, ws_name, ctx) = load_local_workspace_context(state, &p.workspace).await?;
+    let res = workspace_ls(&ctx, p.path.as_deref(), p.max_depth, p.max_entries)
+        .map_err(map_workspace_error);
+    drop(ctx);
+
+    let audit_target = format!("{}:{}", ws_name, p.path.as_deref().unwrap_or("."));
+    let mut ev = AuditEvent::new(principal.as_str(), "workspace.ls").with_local_path(audit_target);
+    match &res {
+        Ok(_) => ev = ev.with_result("ok"),
+        Err(err) => ev = ev.with_result("error").with_error_code(err.code.as_str()),
+    }
+    let _ = audit_append(&paths, &ev);
+    Ok(serde_json::to_value(res?).unwrap())
+}
+
+async fn handle_workspace_search(
+    state: &Arc<Mutex<DaemonState>>,
+    principal: Principal,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let p: WorkspaceSearchParams = serde_json::from_value(params.clone())
+        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    if let Some(remote) = forward_workspace_if_remote(
+        state,
+        principal,
+        "workspace.search",
+        p.machine.as_deref(),
+        &params,
+        crate::peer::DEFAULT_PEER_TIMEOUT_MS,
+    )
+    .await?
+    {
+        return Ok(remote);
+    }
+
+    let (paths, ws_name, ctx) = load_local_workspace_context(state, &p.workspace).await?;
+    let res = workspace_search(
+        &ctx,
+        &p.query,
+        p.subpath.as_deref(),
+        p.glob.as_deref(),
+        p.max_results,
+        p.context_lines,
+    )
+    .await
+    .map_err(map_workspace_error);
+    drop(ctx);
+
+    let audit_target = format!("{}:{}", ws_name, p.subpath.as_deref().unwrap_or("."));
+    let mut ev =
+        AuditEvent::new(principal.as_str(), "workspace.search").with_local_path(audit_target);
+    match &res {
+        Ok(_) => ev = ev.with_result("ok"),
+        Err(err) => ev = ev.with_result("error").with_error_code(err.code.as_str()),
+    }
+    let _ = audit_append(&paths, &ev);
+    Ok(serde_json::to_value(res?).unwrap())
+}
+
+async fn handle_workspace_read(
+    state: &Arc<Mutex<DaemonState>>,
+    principal: Principal,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let p: WorkspaceReadParams = serde_json::from_value(params.clone())
+        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    if let Some(remote) = forward_workspace_if_remote(
+        state,
+        principal,
+        "workspace.read",
+        p.machine.as_deref(),
+        &params,
+        crate::peer::DEFAULT_PEER_TIMEOUT_MS,
+    )
+    .await?
+    {
+        return Ok(remote);
+    }
+
+    let (paths, ws_name, ctx) = load_local_workspace_context(state, &p.workspace).await?;
+    let res = workspace_read(&ctx, &p.path, p.start_line, p.end_line, p.max_bytes)
+        .map_err(map_workspace_error);
+    drop(ctx);
+
+    let audit_target = format!("{}:{}", ws_name, p.path);
+    let mut ev =
+        AuditEvent::new(principal.as_str(), "workspace.read").with_local_path(audit_target);
+    match &res {
+        Ok(_) => ev = ev.with_result("ok"),
+        Err(err) => ev = ev.with_result("error").with_error_code(err.code.as_str()),
+    }
+    let _ = audit_append(&paths, &ev);
+    Ok(serde_json::to_value(res?).unwrap())
+}
+
+async fn handle_workspace_edit(
+    state: &Arc<Mutex<DaemonState>>,
+    principal: Principal,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let p: WorkspaceEditParams = serde_json::from_value(params.clone())
+        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    if let Some(remote) = forward_workspace_if_remote(
+        state,
+        principal,
+        "workspace.edit",
+        p.machine.as_deref(),
+        &params,
+        crate::peer::DEFAULT_PEER_TIMEOUT_MS,
+    )
+    .await?
+    {
+        return Ok(remote);
+    }
+
+    let (paths, ws_name, ctx) = load_local_workspace_context(state, &p.workspace).await?;
+    let res = workspace_edit(&ctx, &p.path, &p.old_text, &p.new_text, p.replace_all)
+        .map_err(map_workspace_error);
+    drop(ctx);
+
+    let audit_target = format!("{}:{}", ws_name, p.path);
+    let mut ev =
+        AuditEvent::new(principal.as_str(), "workspace.edit").with_local_path(audit_target);
+    match &res {
+        Ok(_) => ev = ev.with_result("ok"),
+        Err(err) => ev = ev.with_result("error").with_error_code(err.code.as_str()),
+    }
+    let _ = audit_append(&paths, &ev);
+    Ok(serde_json::to_value(res?).unwrap())
+}
+
+async fn handle_workspace_write(
+    state: &Arc<Mutex<DaemonState>>,
+    principal: Principal,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let p: WorkspaceWriteParams = serde_json::from_value(params.clone())
+        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    if let Some(remote) = forward_workspace_if_remote(
+        state,
+        principal,
+        "workspace.write",
+        p.machine.as_deref(),
+        &params,
+        crate::peer::DEFAULT_PEER_TIMEOUT_MS,
+    )
+    .await?
+    {
+        return Ok(remote);
+    }
+
+    let (paths, ws_name, ctx) = load_local_workspace_context(state, &p.workspace).await?;
+    let res = workspace_write(&ctx, &p.path, &p.content, p.create_dirs, p.overwrite)
+        .map_err(map_workspace_error);
+    drop(ctx);
+
+    let audit_target = format!("{}:{}", ws_name, p.path);
+    let mut ev =
+        AuditEvent::new(principal.as_str(), "workspace.write").with_local_path(audit_target);
+    match &res {
+        Ok(w) => ev = ev.with_bytes(w.bytes_written as u64).with_result("ok"),
+        Err(err) => ev = ev.with_result("error").with_error_code(err.code.as_str()),
+    }
+    let _ = audit_append(&paths, &ev);
+    Ok(serde_json::to_value(res?).unwrap())
+}
+
+async fn handle_workspace_exec(
+    state: &Arc<Mutex<DaemonState>>,
+    principal: Principal,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let p: WorkspaceExecParams = serde_json::from_value(params.clone())
+        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let timeout_ms = p.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+    if let Some(remote) = forward_workspace_if_remote(
+        state,
+        principal,
+        "workspace.exec",
+        p.machine.as_deref(),
+        &params,
+        timeout_ms.saturating_add(15_000),
+    )
+    .await?
+    {
+        return Ok(remote);
+    }
+
+    let (paths, ws_name, ctx) = load_local_workspace_context(state, &p.workspace).await?;
+    let env_vec: Vec<(String, String)> = p.env.into_iter().collect();
+    let argv0_label = if let Some(first) = p.command.first() {
+        sm_core::policy::binary_name(first)
+    } else {
+        "sh -c".to_string()
+    };
+
+    let spec = SandboxExecSpec {
+        ctx,
+        cwd: p.cwd.clone(),
+        command: p.command,
+        script: p.script,
+        env: env_vec,
+        timeout_ms,
+        max_output_bytes: p.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES),
+        require_os_sandbox: cfg!(target_os = "macos"),
+        block_git_push: false,
+    };
+
+    let res = workspace_exec(spec).await.map_err(map_workspace_error);
+
+    let mut ev = AuditEvent::new(principal.as_str(), "workspace.exec")
+        .with_local_path(&ws_name)
+        .with_argv0(argv0_label);
+    match &res {
+        Ok(out) => {
+            let tag = if out.timed_out {
+                "timeout"
+            } else if out.exit_code == Some(0) {
+                "ok"
+            } else {
+                "error"
+            };
+            ev = ev.with_exit_code(out.exit_code).with_result(tag);
+        }
+        Err(err) => {
+            ev = ev.with_result("error").with_error_code(err.code.as_str());
+        }
+    }
+    let _ = audit_append(&paths, &ev);
+    Ok(serde_json::to_value(res?).unwrap())
+}
+
+// --- sync.* handlers ---
+
+async fn handle_sync_status(
+    state: &Arc<Mutex<DaemonState>>,
+) -> Result<serde_json::Value, RpcError> {
+    let st = state.lock().await;
+    let local =
+        LocalMachineIdentity::load_optional(&st.paths).map_err(|e| RpcError::from_core(&e))?;
+    let config = SyncConfig::load(&st.paths).map_err(|e| RpcError::from_core(&e))?;
+    let machines = MachineStore::new(st.paths.clone())
+        .list()
+        .map_err(|e| RpcError::from_core(&e))?;
+    let local_id = local.as_ref().map(|l| l.machine_id.clone());
+    let peer_count = machines
+        .iter()
+        .filter(|m| local_id.as_deref() != Some(m.machine_id.as_str()))
+        .count();
+    let result = SyncStatusResult {
+        machine_initialized: local.is_some(),
+        local_machine_id: local_id,
+        local_machine_name: local.as_ref().map(|l| l.name.clone()),
+        direct_enabled: config.direct.enabled,
+        direct_peers: config.direct.peers,
+        git_enabled: config.git.enabled,
+        s3_enabled: config.s3.enabled,
+        hub_enabled: config.hub.enabled,
+        peer_count,
+    };
+    Ok(serde_json::to_value(result).unwrap())
+}
+
+async fn handle_sync_run(
+    state: &Arc<Mutex<DaemonState>>,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let p: SyncRunParams = serde_json::from_value(params).unwrap_or_default();
+    let (paths, local_identity, sync_config, all_machines) = {
+        let st = state.lock().await;
+        let local_identity = LocalMachineIdentity::load(&st.paths).map_err(|e| match e {
+            sm_core::Error::NotFound(_) => RpcError::invalid_params(
+                "local machine identity not initialized; run `sm machine init` or `sm machine join-init` first",
+            ),
+            other => RpcError::from_core(&other),
+        })?;
+        let sync_config = SyncConfig::load(&st.paths).map_err(|e| RpcError::from_core(&e))?;
+        let all_machines = MachineStore::new(st.paths.clone())
+            .list()
+            .map_err(|e| RpcError::from_core(&e))?;
+        (st.paths.clone(), local_identity, sync_config, all_machines)
+    };
+
+    let vault_copy = Vault::new(paths.clone());
+    let mut reports: Vec<SyncPeerReport> = Vec::new();
+
+    // Direct SSH peer sync backend (extensible for git/s3/hub backends).
+    let should_run_direct = p.peer.is_some()
+        || sync_config.direct.enabled
+        || (!sync_config.git.enabled && !sync_config.s3.enabled && !sync_config.hub.enabled);
+
+    if should_run_direct {
+        let direct_reports = run_direct_sync(
+            &paths,
+            &vault_copy,
+            &local_identity,
+            &sync_config,
+            &all_machines,
+            p.peer.as_deref(),
+        )
+        .await?;
+        reports.extend(direct_reports);
+    }
+
+    let ok = reports.iter().all(|r| r.ok);
+    Ok(serde_json::to_value(SyncRunResult { ok, reports }).unwrap())
+}
+
+async fn run_direct_sync(
+    paths: &SmPaths,
+    vault: &Vault,
+    local_identity: &LocalMachineIdentity,
+    sync_config: &SyncConfig,
+    all_machines: &[MachineRecord],
+    peer_filter: Option<&str>,
+) -> Result<Vec<SyncPeerReport>, RpcError> {
+    let targets: Vec<MachineRecord> =
+        if let Some(sel) = peer_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            let found = all_machines
+                .iter()
+                .find(|m| m.machine_id == sel || m.name == sel)
+                .cloned()
+                .ok_or_else(|| RpcError::not_found(format!("managed machine not found: {sel}")))?;
+            if found.machine_id == local_identity.machine_id {
+                return Err(RpcError::invalid_params("cannot sync with local machine"));
+            }
+            vec![found]
+        } else {
+            let configured_peers = &sync_config.direct.peers;
+            all_machines
+                .iter()
+                .filter(|m| m.machine_id != local_identity.machine_id && m.ssh.is_some())
+                .filter(|m| {
+                    configured_peers.is_empty()
+                        || configured_peers
+                            .iter()
+                            .any(|f| f == &m.name || f == &m.machine_id)
+                })
+                .cloned()
+                .collect()
+        };
+
+    let mut reports = Vec::with_capacity(targets.len());
+    for peer in &targets {
+        let report = crate::peer::sync_with_peer_direct(paths, vault, local_identity, peer).await;
+        reports.push(report);
+    }
+    Ok(reports)
 }
 
 /// Spawn `sm daemon run` in background if socket not alive.

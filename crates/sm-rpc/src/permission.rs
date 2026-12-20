@@ -53,7 +53,15 @@ pub fn allowed(principal: Principal, method: Method) -> bool {
         | Method::UseHttp
         | Method::UseTransfer
         | Method::ProfileList
-        | Method::ProfileGet => true,
+        | Method::ProfileGet
+        | Method::MachineList
+        | Method::WorkspaceList
+        | Method::WorkspaceLs
+        | Method::WorkspaceSearch
+        | Method::WorkspaceRead
+        | Method::WorkspaceEdit
+        | Method::WorkspaceWrite
+        | Method::WorkspaceExec => true,
         Method::SessionUnlock | Method::SessionLock => principal == Principal::Human,
         Method::SecretGet | Method::SecretSet | Method::SecretDelete => {
             principal == Principal::Human
@@ -61,6 +69,13 @@ pub fn allowed(principal: Principal, method: Method) -> bool {
         Method::ProfileSet | Method::ProfileClone | Method::ProfileDelete => {
             principal == Principal::Human
         }
+        Method::MachineInit
+        | Method::MachineSet
+        | Method::MachineDelete
+        | Method::WorkspaceAdd
+        | Method::WorkspaceRemove
+        | Method::SyncRun
+        | Method::SyncStatus => principal == Principal::Human,
     }
 }
 
@@ -93,6 +108,13 @@ mod tests {
         assert!(!allowed(Principal::Agent, Method::ProfileSet));
         assert!(!allowed(Principal::Agent, Method::ProfileClone));
         assert!(!allowed(Principal::Agent, Method::ProfileDelete));
+        assert!(!allowed(Principal::Agent, Method::MachineInit));
+        assert!(!allowed(Principal::Agent, Method::MachineSet));
+        assert!(!allowed(Principal::Agent, Method::MachineDelete));
+        assert!(!allowed(Principal::Agent, Method::WorkspaceAdd));
+        assert!(!allowed(Principal::Agent, Method::WorkspaceRemove));
+        assert!(!allowed(Principal::Agent, Method::SyncRun));
+        assert!(!allowed(Principal::Agent, Method::SyncStatus));
     }
 
     #[test]
@@ -107,6 +129,14 @@ mod tests {
         assert!(allowed(Principal::Agent, Method::UseTransfer));
         assert!(allowed(Principal::Agent, Method::ProfileList));
         assert!(allowed(Principal::Agent, Method::ProfileGet));
+        assert!(allowed(Principal::Agent, Method::MachineList));
+        assert!(allowed(Principal::Agent, Method::WorkspaceList));
+        assert!(allowed(Principal::Agent, Method::WorkspaceLs));
+        assert!(allowed(Principal::Agent, Method::WorkspaceSearch));
+        assert!(allowed(Principal::Agent, Method::WorkspaceRead));
+        assert!(allowed(Principal::Agent, Method::WorkspaceEdit));
+        assert!(allowed(Principal::Agent, Method::WorkspaceWrite));
+        assert!(allowed(Principal::Agent, Method::WorkspaceExec));
     }
 
     #[test]
@@ -129,6 +159,21 @@ mod tests {
             Method::UseSsh,
             Method::UseHttp,
             Method::UseTransfer,
+            Method::MachineList,
+            Method::MachineInit,
+            Method::MachineSet,
+            Method::MachineDelete,
+            Method::WorkspaceList,
+            Method::WorkspaceAdd,
+            Method::WorkspaceRemove,
+            Method::WorkspaceLs,
+            Method::WorkspaceSearch,
+            Method::WorkspaceRead,
+            Method::WorkspaceEdit,
+            Method::WorkspaceWrite,
+            Method::WorkspaceExec,
+            Method::SyncRun,
+            Method::SyncStatus,
         ] {
             assert!(allowed(Principal::Human, m), "{m:?}");
         }
@@ -142,5 +187,17 @@ mod tests {
         assert_eq!(err.code, RpcErrorCode::PermissionDenied);
         let err = check(Principal::Agent, Method::ProfileClone).unwrap_err();
         assert_eq!(err.code, RpcErrorCode::PermissionDenied);
+        for m in [
+            Method::MachineInit,
+            Method::MachineSet,
+            Method::MachineDelete,
+            Method::WorkspaceAdd,
+            Method::WorkspaceRemove,
+            Method::SyncRun,
+            Method::SyncStatus,
+        ] {
+            let err = check(Principal::Agent, m).unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::PermissionDenied, "{m:?}");
+        }
     }
 }

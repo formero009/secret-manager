@@ -234,7 +234,7 @@ fn second_daemon_cannot_replace_live_socket() {
     let mut first_hello = String::new();
     BufReader::new(stream).read_line(&mut first_hello).unwrap();
     let first_hello: serde_json::Value = serde_json::from_str(first_hello.trim()).unwrap();
-    assert_eq!(first_hello["result"]["server"], "sm-daemon-api/2");
+    assert_eq!(first_hello["result"]["server"], "sm-daemon-api/3");
     assert!(first_hello["result"]["build_id"]
         .as_str()
         .is_some_and(|value| value.starts_with("fnv1a64:")));
@@ -261,7 +261,7 @@ fn second_daemon_cannot_replace_live_socket() {
     let mut second_hello = String::new();
     BufReader::new(stream).read_line(&mut second_hello).unwrap();
     let second_hello: serde_json::Value = serde_json::from_str(second_hello.trim()).unwrap();
-    assert_eq!(second_hello["result"]["server"], "sm-daemon-api/2");
+    assert_eq!(second_hello["result"]["server"], "sm-daemon-api/3");
     assert_eq!(
         first_hello["result"]["build_id"],
         second_hello["result"]["build_id"]
