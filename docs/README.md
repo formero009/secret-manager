@@ -11,6 +11,8 @@
 | [FEATURE-PLATFORM-MIGRATION.md](./FEATURE-PLATFORM-MIGRATION.md) | 三平台支持、安全边界与迁移 package v2 功能设计 |
 | **[IMPLEMENTATION-PLATFORM-MIGRATION.md](./IMPLEMENTATION-PLATFORM-MIGRATION.md)** | **P9/P10/P12–P14 的 module、interface、实施步骤和测试方案** |
 | [MILESTONES-PLATFORM.md](./MILESTONES-PLATFORM.md) | PM0–PM5 执行看板、依赖与 DoD |
+| [FEATURE-MULTI-MACHINE.md](./FEATURE-MULTI-MACHINE.md) | 多机密文同步、跨机代码工作区沙箱与外部借道触达功能与协议设计 |
+| [MILESTONES-MULTI-MACHINE.md](./MILESTONES-MULTI-MACHINE.md) | MM0–MM6 多机特性执行看板、依赖与 DoD |
 | [WINDOWS-DEFERRED.md](./WINDOWS-DEFERRED.md) | Windows 延期状态、恢复口令、已知问题与真实环境验收顺序 |
 
 ## 分册草案（细节参考；与 SPEC 冲突时以 SPEC 为准）

@@ -2,13 +2,13 @@
 
 **规格状态**：有效对照源（实现与 Code Review 以本文为准）
 **命令名**：`sm`（daemon 可为同一二进制子命令，如 `sm daemon`）  
-**日期**：2026-07-13（**Agent 必备能力修订：2026-07-27；三平台与安全迁移修订：2026-08-17**）
+**日期**：2026-07-13（**Agent 必备能力修订：2026-07-27；三平台与安全迁移修订：2026-08-17；多机同步、跨机工作区沙箱与借道触达修订：2026-12-20**）
 
 本文描述**目标**与**最终效果**。实现细节以能验证效果为准；若实现与本文冲突，以本文为准，除非先修订本文。
 
-**产品主用户**：**Agent / LLM 自动化**（本机 Secret Broker）；人用 CLI 为管理与排障通道。Agent 必备能力见 **§5.4、§5.5a、§5.9、§8.7**；未实现项不得在文档中宣称「Agent 日常可用已闭环」。
+**产品主用户**：**Agent / LLM 自动化**（本机及多机可信边界内的 Secret Broker）；人用 CLI 为管理与排障通道。Agent 必备能力见 **§5.4、§5.5a、§5.5b、§5.9、§5.10、§8.7、§8.8**；未实现项不得在文档中宣称对应闭环已完成。
 
-相关设计与实施文档：`00-decisions.md`、`01-threat-model.md`、`02-vault-layout.md`、`03-rpc-and-cli.md`、`04-ssh-action.md`、`FEATURE-PLATFORM-MIGRATION.md`、`IMPLEMENTATION-PLATFORM-MIGRATION.md`。**冲突时以本 SPEC 为准。**
+相关设计与实施文档：`00-decisions.md`、`01-threat-model.md`、`02-vault-layout.md`、`03-rpc-and-cli.md`、`04-ssh-action.md`、`FEATURE-PLATFORM-MIGRATION.md`、`IMPLEMENTATION-PLATFORM-MIGRATION.md`、`FEATURE-MULTI-MACHINE.md`、`MILESTONES-MULTI-MACHINE.md`。**冲突时以本 SPEC 为准。**
 
 ---
 
@@ -38,17 +38,18 @@
 下列内容**不在**当前目标交付范围；实现时不要为它们扩散架构，除非修订本 SPEC：
 
 - 多用户 / 团队 RBAC、企业 SSO  
-- 云端托管 vault、默认同步盘多端同时写  
+- 云端明文托管 vault、未加密网盘/同步盘裸目录多端同时写（单用户多台受控机器之间的**条目级密文增量同步**与零信任盲存储同步见 §5.10 与 `FEATURE-MULTI-MACHINE.md`）  
 - **完整交互式 SSH 登录壳 / 分配 TTY**（Agent 以非交互动作为主；人需要交互时用系统 `ssh`，不经 agent 通道）
 - 生物识别作为唯一解锁方式（可后做「本机加速解锁」）  
 - 1Password / Bitwarden 等外部库作为主存储（可后做 adapter）  
 - 防止本机 root 或 vault **已解锁**后恶意进程读内存  
 - 防止用户主动 `sm get` 后把明文粘贴给聊天软件  
-- **把文件正文经 RPC/MCP 传给模型**（上传/下载必须路径级由 sm 本机读写；禁止「base64 塞进 command/参数」作为推荐或默认能力）
+- **`use.transfer` 把文件正文经 RPC/MCP 传给模型**（大文件/归档/二进制制品上传下载必须路径级由 sm 读写；禁止「base64 塞进 command/参数」作为推荐或默认能力；仅人显式授权代码工作区的受限 UTF-8 源码片段读写见 §5.5b `workspace.*`，二者严格区分）
 - 通用 SFTP 会话浏览器、FUSE 挂载、任意端口转发产品化（可后置；**put/get 文件传输除外**，见 §5.5a）
 - 远程 IDE / 交互式 debugger 代理
 - 防止与当前用户拥有相同 OS 权限的任意恶意进程直接读取本地文件、复制密文 vault 或读取已解锁进程内存
 - Windows Service、Linux systemd 等系统服务产品化（本地 `sm daemon start|stop|status` 仍属三平台目标）
+- 跨机共享解锁会话或由中控服务器代持 vault 主密钥（每台受控机器必须在本地由人独立 `sm unlock`）
 
 **说明**：macOS 上「人 + Agent 可日常运维」以 §8 为准；其中 **§8.7 Agent 运维闭环** 为 Agent 主路径必达，可与历史 P0–P8 分阶段实现，但**未完成前不得宣称 Agent 部署类场景已闭环**。
 
@@ -59,20 +60,25 @@
 | 能力 | 人（human） | Agent（agent） |
 |------|-------------|----------------|
 | 解锁 / 锁定 vault | ✅ | ❌（不可用口令解锁接口冒充人） |
-| 列出 secret / profile 元数据 | ✅ | ✅（无明文） |
+| 列出 secret / profile 元数据（含可选 `description`、`via_machine`） | ✅ | ✅（无明文，输出受脱敏保护） |
 | `get` 明文 | ✅ | ❌ **必须拒绝** |
-| 创建 / 修改 / 删除 secret、profile | ✅ | ❌ |
+| 创建 / 修改 / 删除 secret、profile（含备注与 `via_machine`） | ✅ | ❌ |
 | `run`（注入 env 执行命令） | ✅ | ✅（策略更严） |
-| `ssh` action（含跳板 + remote command） | ✅ | ✅ |
-| **`transfer` action（SSH 路径级 put/get）** | ✅ | ✅（策略可更严：大小/路径前缀） |
-| `http` action | ✅ | ✅ |
-| `profile.list` / `profile.get`（含 config，**不展开** `$secret`） | ✅ | ✅ |
-| `secret.list` / `secret.describe`（无明文） | ✅ | ✅ |
+| `ssh` action（含跳板 + remote command + 可选 `via` 借道） | ✅ | ✅ |
+| **`transfer` action（SSH 路径级 put/get + 可选 `via` 借道）** | ✅ | ✅（策略可更严：大小/路径前缀） |
+| `http` action（含可选 `via` 借道） | ✅ | ✅ |
+| `profile.list` / `profile.get`（含 config 与 `description`，**不展开** `$secret`） | ✅ | ✅ |
+| `secret.list` / `secret.describe`（含 `description`，无明文） | ✅ | ✅ |
+| **`machine.list`（受控机器名册元数据，无 `cluster_key`/明文）** | ✅ | ✅ |
+| **受控机器管理（`machine.init` / `join` / `rm`）** | ✅ | ❌ |
+| **`workspace.*`（`list` / `ls` / `search` / `read` / `edit` / `write` / `exec`）** | ✅ | ✅（仅限人已授权工作区；硬黑名单 + 脱敏 + 沙箱档位强制生效） |
+| **工作区管理（`workspace.add` / `rm` / 变更沙箱档位）** | ✅ | ❌ |
+| **同步配置变更（`sync` config）与 `hub` 服务管理** | ✅ | ❌ |
 | 导出 / 导入 / 转换迁移包 | ✅ | ❌ |
 | 审计查询 | ✅ | ❌ 或仅无敏感摘要 |
 
 **判定原则**：权限写在 **协议与 daemon 策略**里，不依赖「请模型不要请求密码」类提示词。  
-Agent 通道包括但不限于：MCP 适配器、显式 agent 连接、非人机自动化客户端；**不得**通过自报身份升级为 human。
+Agent 通道包括但不限于：MCP 适配器、显式 agent 连接、非人机自动化客户端、以及经 `PeerTransport` 转发到对端受控机的跨机代理请求；**不得**通过自报身份或跨机转发升级为 human。
 
 ---
 
@@ -101,34 +107,41 @@ Agent 通道包括但不限于：MCP 适配器、显式 agent 连接、非人机
 ```text
 sm init
 sm unlock
-sm set ssh/prod --kind password          # 交互或 stdin，避免进 shell history
+sm set ssh/prod --kind password --description "生产业务机登录口令"   # 交互或 stdin，避免进 shell history
 sm set ssh/jumper-key --kind private_key
 sm list
 sm get ssh/prod                          # 仅 human
-sm profile set ...                       # 配置 SSH/HTTP profile（只含引用）
+sm profile set ... --description "..." [--via office-linux]   # 配置 SSH/Config profile（只含引用）
 sm run --with api/github=GITHUB_TOKEN -- gh api user
 sm ssh prod-jumper -- uptime
 sm transfer put --profile prod-jumper --local ./app.tgz --remote /opt/app/app.tgz
-sm migrate export ./backup.smpkg           # 生成或读取独立迁移密钥
+sm machine init --name mac-work          # 初始化多机集群本机身份
+sm machine join --name gpu-box ...       # 加入同源 vault 集群（由人显式准入）
+sm workspace add repo-a ~/work/repo-a --mode workspace-dev   # 显式授权代码工作区与沙箱档位
+sm sync now                              # 触发条目级密文增量同步（支持 direct/store/hub）
+sm hub serve ...                         # 可选启动内置零信任中控盲存储/转发节点
+sm migrate export ./backup.smpkg         # 生成或读取独立迁移密钥
 sm lock
 ```
 
 ### 5.4 Agent 用日常（最终效果 · 必备能力总表）
 
-Agent **不能**调用等价于 `secret.get` 的接口，**不能**修改 vault（set/delete/profile.set）、**不能** unlock、**不能** migrate export/import/convert。
+Agent **不能**调用等价于 `secret.get` 的接口，**不能**修改 vault（set/delete/profile.set）、**不能** unlock、**不能** migrate export/import/convert、**不能**管理受控机器准入（`machine.init/join/rm`）、**不能**注册或放宽工作区（`workspace.add/rm`）、**不能**变更同步配置或管理 `hub`。
 
 Agent **必须能**完成下列能力（RPC 为内核；MCP 仅为同名语义适配，**不得**另搞一套权限）：
 
 | # | 能力 | 方法（逻辑名） | 最终效果 |
 |---|------|----------------|----------|
-| A1 | 发现凭据与配置 | `secret.list` / `secret.describe`、`profile.list` / `profile.get` | 仅名、kind、标签、SSH 连接参数、config JSON；**无明文**；config 中 `$secret` **不展开** |
+| A1 | 发现凭据与配置 | `secret.list` / `secret.describe`、`profile.list` / `profile.get` | 仅名、kind、标签、**可选非敏感备注 `description`**、SSH 连接参数（含可选 `via_machine`）、config JSON；**无明文**；config 中 `$secret` **不展开**；备注输出受脱敏保护 |
 | A2 | 会话可知 | `session.status`（有限） | 知是否 unlocked / TTL 量级；**不能**用口令 unlock |
-| A3 | 远端命令 | `use.ssh` | 指定 profile（或受控 ad-hoc）+ `command[]`；含 **jumps**；返回 exit + **脱敏** stdout/stderr |
-| A4 | **文件传输** | `use.transfer`（见 §5.5a） | 同一 SSH 认证上下文下 **put/get**；路径级；**文件正文不进** RPC 响应/模型上下文 |
-| A5 | HTTP 调 API | `use.http` | `{{secret:name}}` **仅 daemon 展开**；host 策略；响应可截断并脱敏 |
+| A3 | 远端命令 | `use.ssh` | 指定 profile（或受控 ad-hoc）+ `command[]`/`script`；含 **jumps** 与可选 **`via` 借道受控机**；返回 exit + **脱敏** stdout/stderr |
+| A4 | **文件传输** | `use.transfer`（见 §5.5a） | 同一 SSH 认证上下文下 **put/get**（支持可选 `via` 借道）；路径级；**文件正文不进** RPC 响应/模型上下文 |
+| A5 | HTTP 调 API | `use.http` | `{{secret:name}}` **仅目标执行端 daemon 展开**；支持可选 `via` 借道；host 策略；响应可截断并脱敏 |
 | A6 | 本机代执行 | `use.run` | `--with` 类 env 注入；agent **更严** binary/策略；输出脱敏 |
-| A7 | 可靠失败 | 统一错误码 | `permission_denied` / `policy_denied` / `locked` / `not_found` / `exec_failed` / `invalid_params` 等可区分，便于模型重试或换策略 |
-| A8 | 最小回传 | 所有 `use.*` | **禁止** password、PEM、Authorization 全量、临时 key 路径、本地/远端文件**正文** |
+| A7 | 可靠失败 | 统一错误码 | `permission_denied` / `policy_denied` / `locked` / `not_found` / `exec_failed` / `invalid_params` / `peer_unreachable` 等可区分，便于模型重试或换策略 |
+| A8 | 最小回传 | 所有 `use.*` 与 `workspace.*` | **禁止** password、PEM、Authorization 全量、临时 key 路径、`use.transfer` 文件**正文**、以及敏感黑名单文件内容 |
+| A9 | **发现受控机器** | `machine.list`（见 §5.10） | 列出集群中受控机器元数据（`machine_id`、`name`、`platform`、`description`、可用互联模式）；**无 `cluster_key` 与任何明文秘钥** |
+| A10 | **跨机代码工作区沙箱** | `workspace.list` / `ls` / `search` / `read` / `edit` / `write` / `exec`（见 §5.5b） | 仅针对人显式授权的受控机器代码工作区，提供受限 UTF-8 片段读写、搜索与三级 OS 沙箱 Shell 执行；强制敏感路径硬黑名单、字节/行数上限与全量脱敏 |
 
 示例语义（非最终 JSON 字面量）：
 
@@ -165,12 +178,15 @@ profile_list / profile_get / secret_list
 | Host key | **复用用户 `~/.ssh/known_hosts`**（与系统 OpenSSH 习惯一致） |
 | 与 transfer 共用认证 | ✅，同一 profile / jumps / auth 解析路径 |
 
-Profile 与 secret **分离**：
+Profile 与 secret **分离**，并支持**可选非敏感备注（`description`）**与**借道路由（`via_machine`）**：
 
-- Secret：只存密码、私钥、token 等敏感材料。
+- Secret（`EntryMeta`）：
+  - 密文 payload 只存密码、私钥、token 等敏感材料。
+  - 明文索引元数据支持可选非敏感备注 **`description`**（人写入，Agent 可经 `secret.list` / `secret.describe` 读取），并维护多机同步所需的 `revision` 与 `updated_by` 字段；人仅更新 secret 值且未显式覆盖备注时，保留原有 `description`。
 - Profile：
-  - **SSH**：`user/host/port`、`jumps[]`、`auth.secret` 引用等，**永不存明文密码/私钥**。
-  - **Config**（通用配置包）：任意 JSON `data`（如模型 `base_url`/`model`），敏感字段仅允许 `{"$secret":"<name>"}` 引用节点；`profile.get` **永不展开**，供 agent 直接读取非敏感配置。
+  - **SSH**（`SshProfile`）：`user/host/port`、`jumps[]`、`auth.secret` 引用、可选 **`description`**、可选默认借道受控机 **`via_machine`**，**永不存明文密码/私钥**。
+  - **Config**（`ConfigProfile`，通用配置包）：任意 JSON `data`（如模型 `base_url`/`model`）、可选 **`description`**，敏感字段仅允许 `{"$secret":"<name>"}` 引用节点；`profile.get` **永不展开**，供 agent 直接读取非敏感配置。
+- **备注安全约束**：严禁在 `description` 中存放任何明文密码/Token/私钥；所有向 Agent 返回 `description` 的路径（`secret.list`/`describe`、`profile.list`/`get`、`machine.list`、`workspace.list`）均受已知 secret 脱敏保护。
 - Agent 可 `profile.list` / `profile.get`；不可 `profile.set` / `secret.get`。
 
 同一 secret 引用可被多个 SSH profile 与跳点复用，daemon 只在本机单次执行中解析；
@@ -214,10 +230,56 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 
 **明确不做（本 action 内）**：
 
-- 把远端文件内容作为字符串返回给 agent（应用 get 到**本机路径**，再由人或其他本机工具处理；若 agent 需要「读日志文本」，应 `use.ssh` 跑 `tail` 等**受输出截断与脱敏**的 command，或 get 到工作区由宿主环境注入——**不得**经 sm 把巨文件塞进 tool result）。
+- 把远端文件内容作为字符串返回给 agent（应用 get 到**本机路径**，再由人或其他本机工具处理；若 agent 需要「读日志文本」，应 `use.ssh` 跑 `tail` 等**受输出截断与脱敏**的 command，或对已授权代码工作区使用 §5.5b 的 `workspace.read`——**不得**经 `use.transfer` 把大文件或制品塞进 tool result）。
 - 未授权的跨用户读 `/etc/shadow` 等（依赖远端权限 + 本机路径策略，不额外宣称加固 OS）。
 
-**审计**：记录 principal、profile、direction、target host、local/remote **路径字符串**（可对极端敏感文件名做策略脱敏）、bytes、result；**无**正文、无 secret。
+**借道中转要求**：当 `use.transfer` 指定 `via` 或使用带 `via_machine` 的 Profile 经另一台受控机借道访问外部目标时，中间受控机仅在独占私有临时目录（`0700`）中转文件流并在结束时无条件清理，响应仍仅返回路径级摘要，**文件正文绝不经 RPC/MCP 暴露给模型**（见 §5.10 与 `FEATURE-MULTI-MACHINE.md`）。
+
+**审计**：记录 principal、profile、direction、target host、可选 `via_machine`、local/remote **路径字符串**（可对极端敏感文件名做策略脱敏）、bytes、result；**无**正文、无 secret。
+
+### 5.5b 跨机代码工作区沙箱 `workspace.*`（受控机器专属）
+
+**动机与定位**：用户在多台受控机器（如个人电脑、Linux 研发机、GPU 节点）上协作开发时，Agent 需要直接阅读、检索、修改代码并运行构建/测试；而 `use.transfer` 面向大文件/制品传输且不回传正文。因此引入一等能力 `workspace.*`，仅作用于**受控机器上由人显式 `sm workspace add` 授权的工作区目录**，在严格安全边界内提供受限 UTF-8 源码片段读写与沙箱命令执行。
+
+**与 `use.transfer` 的严格区分**：
+
+| 维度 | `use.transfer` | `workspace.*` |
+|------|----------------|---------------|
+| 目标范围 | 外部服务器与任意 SSH profile | **仅限受控机器上人显式授权的工作区目录** |
+| 数据形态 | 大文件、压缩归档、二进制制品 | 受限 UTF-8 源码/文本片段与受控命令输出 |
+| 内容是否进模型 | **严禁**（纯路径级落盘，仅回传 bytes/sha256） | 受限 UTF-8 片段（上限截断 + 二进制拒绝 + 全量脱敏） |
+| 敏感文件防护 | 路径前缀/大小策略 | **所有档位强制执行敏感路径硬黑名单 + 防软链接逃逸** |
+
+**方法集合**：
+
+| 方法 | 作用 | 核心限制 |
+|------|------|----------|
+| `workspace.list` | 列出本机或指定 `machine` 的已授权工作区 | 返回 `name`、`mode`、`description` 等非敏感元数据（仅人可 `add/rm`） |
+| `workspace.ls` | 列出工作区内目录项 | 不跟随指向工作区外的软链接递归；标记/过滤敏感路径 |
+| `workspace.search` | 在工作区内检索代码文本 | 优先 `rg`、无 `rg` 自动降级纯 Rust 搜索；跳过敏感黑名单与二进制文件；结果经 `redact` 脱敏 |
+| `workspace.read` | 按行范围读取 UTF-8 代码片段 | 默认上限 256 KiB / 400 行（硬上限 1 MiB）；含 NUL 字节二进制文件直接拒绝并提示改用 `use.transfer`；返回脱敏内容、`truncated`、`sha256` |
+| `workspace.edit` | 精确 `old_text` → `new_text` 原子替换 | `readonly` 拒绝；唯一匹配防误改（可设 `replace_all`）；同目录临时文件原子替换并保留权限；不回传全文 |
+| `workspace.write` | 创建或覆盖 UTF-8 文件 | `readonly` 拒绝；支持 `create_dirs` / `overwrite`；逐级防软链接逃逸；原子写入 |
+| `workspace.exec` | 在工作区内执行受控命令 `command[]` 或 `script` | 受三级沙箱档位、高危命令静态拦截、危险环境变量过滤、OS 内核写隔离、独占临时目录、超时强杀与输出脱敏保护 |
+
+**敏感路径硬黑名单（所有档位强制生效，防软链接逃逸）**：
+
+- 所有路径访问前先 `canonicalize` 并断言位于规范化工作区根内（尚未创建的新路径校验最近已存在祖先及沿途无越界软链接，禁止 `..` 与 NUL）。
+- **目录禁区**：`$SM_HOME`、`~/.sm`、`~/.ssh`、`~/.aws`、`~/.kube`、`~/.gnupg`、`~/.config/gcloud`、`~/.docker`；以及工作区内部的 **`.git/hooks` 禁写** 与 **`.git/config` 禁写**（防止通过篡改 git hook 或 remote 配置实现宿主沙箱逃逸）。
+- **文件名禁区（不区分大小写）**：`.env`、`.env.*`（**仅豁免** `.env.example`、`.env.sample`、`.env.template`）、`*.pem`、`*.key`、`*.p12`、`*.pfx`、`*.kdbx`、`*.smpkg`、以及私钥文件 `id_rsa*` / `id_ed25519*` / `id_ecdsa*` / `id_dsa*`（豁免 `.pub` 公钥文件）。
+
+**三级沙箱档位（由人通过 `sm workspace add --mode` 指定）**：
+
+| 档位 | 文件写入 | `workspace.exec` 策略 | OS 内核级隔离 |
+|------|----------|----------------------|---------------|
+| `readonly` | 禁止 `edit`/`write` | 拒绝任意多行 `script`；仅放行只读命令白名单（如 `ls`/`pwd`/`stat`/`wc`/`head`/`tail`/`cat`/`rg`/`grep`/`find`(禁 `-exec`/`-delete`)/`git`(仅只读子命令)）并校验参数不触碰敏感黑名单 | macOS `sandbox-exec` 禁止一切文件写（除独占临时目录/伪设备）并封锁敏感目录读取；Linux `bwrap` 以 `--ro-bind` 挂载工作区并 `--tmpfs` 遮蔽敏感目录 |
+| `workspace-dev`（**默认**） | 仅允许在工作区内读写（排除敏感黑名单与 `.git/hooks`、`.git/config`） | 允许常规开发/构建/测试命令；静态拦截提权与系统破坏（`sudo`/`su`/`doas`/`pkexec`/`chown`/`chroot`/`mount`/`dd`/`shutdown`/`launchctl`/`systemctl`/`crontab` 等）、破坏性 Git（`git push -f`/`--force`/`--force-with-lease`、`git reset --hard`、`git clean -f`）、递归调 `sm get`/`migrate`/`lock`/`unlock`；过滤 `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` 等加载器环境变量 | macOS `sandbox-exec` 仅允许写规范化工作区与独占临时目录、内核拒绝写 `.git/hooks` 与 `.git/config`、内核拒绝读 `$SM_HOME`/`~/.ssh` 等敏感目录；Linux `bwrap` 只读根挂载 + 工作区可写 `--bind` + `--tmpfs` 遮蔽敏感目录 + `--die-with-parent` |
+| `full` | 允许工作区内读写（**仍强制保留**敏感路径硬黑名单） | 放开工作区外写入限制与常规命令拦截，仍过滤 `secret.get` 与执行输出脱敏 | 不启用写隔离，由人显式承担本机权限内脚本副作用 |
+
+**脱敏与降级纪律**：
+
+- 受控机处于 unlocked 状态时，所有 `workspace.read` / `search` / `exec` 输出均执行全量已知 secret `redact` 脱敏。
+- macOS 默认强制要求 `sandbox-exec` 可用；Linux 下若未安装 `bwrap`，默认拒绝降级（`policy_denied`），仅当人在策略中显式关闭强制 OS 沙箱时方可回退至应用层策略并在响应 `sandbox_backend` 中诚实标注 `policy-only`。
 
 ### 5.6 `run` 与专用 action 的分工
 
@@ -265,38 +327,81 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 | 要求 | 说明 |
 |------|------|
 | 内核唯一 | 业务与权限只在 daemon RPC；MCP **只做**方法映射与 schema 描述 |
-| 工具集合（最小） | `secret_list`、`secret_describe`、`profile_list`、`profile_get`、`use_run`、`use_ssh`、`use_http`、**`use_transfer`** |
-| 禁止工具 | **无** `secret_get`；无 unlock/migrate/profile_set 对 agent |
-| 描述文案 | 每个 use 工具说明「传 ref/profile/路径，不要索取明文」；transfer 说明「路径 not 内容」 |
-| 输出上限 | stdout/http body **可截断**；须在结果中标明截断，避免模型以为完整 |
-| 并发与超时 | 每个 use 有 timeout；并行多次 use 不得交叉泄漏临时 key 文件 |
-| 未解锁 | 一律 `locked`，不得降级为「空输出成功」 |
+| 工具集合（最小与多机扩展） | 基础：`secret_list`、`secret_describe`、`profile_list`、`profile_get`、`use_run`、`use_ssh`、`use_http`、**`use_transfer`**；多机与工作区扩展：**`machine_list`**、**`workspace_list`**、**`workspace_ls`**、**`workspace_search`**、**`workspace_read`**、**`workspace_edit`**、**`workspace_write`**、**`workspace_exec`**；`use_ssh` / `use_transfer` / `use_http` 支持可选 `via` 参数 |
+| 禁止工具 | **无** `secret_get`；无 unlock/migrate/profile_set、无 `machine_init/join/rm`、无 `workspace_add/rm`、无 `sync` 配置修改与 `hub` 管理对 agent |
+| 描述文案 | 每个 use 工具说明「传 ref/profile/路径，不要索取明文」；`use_transfer` 说明「路径 not 内容」；`workspace_*` 说明「仅限已授权代码工作区 UTF-8 片段，敏感路径硬禁止」 |
+| 输出上限 | stdout/http body/`workspace.read` **可截断**；须在结果中标明截断，避免模型以为完整 |
+| 并发与超时 | 每个 use / `workspace.exec` 有 timeout；并行调用不得交叉泄漏临时 key 文件或中转临时目录 |
+| 未解锁 | 需要解密的调用一律返回 `locked`，不得降级为「空输出成功」 |
+
+### 5.10 多机互通、密文增量同步与外部借道触达
+
+本节定义单用户跨多台个人/自控机器（如办公 Mac、Linux 研发机、专网跳板机）的协同模型；完整协议、加密信封与冲突处理规范见 [`FEATURE-MULTI-MACHINE.md`](./FEATURE-MULTI-MACHINE.md)。
+
+#### 两层机器模型
+
+1. **受控机器（Managed Machine / 自己的机器）**：
+   - 安装 `sm`，由人显式执行 `sm machine init`（初始化集群）或 `sm machine join`（加入同源 vault 集群）完成准入。
+   - 所有受控机器共享同一份 vault 主密钥加密体系，但**每台机器必须在本地由人独立 `sm unlock`**；主口令、恢复密钥与 daemon 解锁会话**绝不跨网络同步或集中托管**。
+   - **本机专属状态**（不纳入跨机共享覆盖）：`$SM_HOME/machine.json`（本机身份与 `cluster_key`，0600）、`$SM_HOME/workspaces.json`（本机授权工作区列表与沙箱档位）、`$SM_HOME/sync.json`（本机同步与互联通道配置，凭据仅存 secret ref）、`$SM_HOME/runtime/`。
+   - **集群共享状态**（纳入条目级密文增量同步）：`vault/manifest.json`、`vault/entries/<id>.bin`、`vault/profiles/*.json`、`vault/machines/<machine_id>.json`（集群节点名册）、`vault/tombstones.json`（软删除墓碑）。
+2. **外部普通目标（External Target）**：
+   - 未安装 `sm` 的远端服务器或服务（如客户测试机、生产服务器、内网中间件、外部 HTTP API）。
+   - 继续以共享 `SSH profile` / `Config profile` / `use.http` 表示，随 vault 同步到所有受控机器。
+
+#### 外部借道触达（`via_machine`）
+
+- 当当前受控机无法直接访问某外部目标（如目标仅对内网或特定办公受控机开放）时，可通过 `SshProfile.via_machine` 配置默认借道受控机，或在调用 `use.ssh` / `use.transfer` / `use.http` 时显式传入 `via: "<machine>"` 覆盖（未指定时默认本机直连）。
+- 发起机 daemon 将请求透明路由至指定受控机；对端受控机校验自身 unlocked 状态与策略后，使用其本地同步的同源 vault 解析 secret/profile 并向外部目标发起真实操作，仅返回脱敏结果或路径级传输摘要。
+- 跨机借道强制防环（单跳 `max_hops = 1`），且严禁借道未登记在集群名册中的任意主机。
+
+#### 三种可配置同步与互联通道
+
+1. **数据同步平面（`SyncBackend`）**：
+   - 采用**条目级密文增量合并**（基于 `revision` + 时间戳/ID 确定性 LWW 与 `tombstones.json` 软删除墓碑，删除后同名重建 `revision` 必须严格高于历史墓碑防复活），直接搬运 `entries/<id>.bin` 原始密文，**全程无需解密 secret 明文**（vault 处于 locked 状态亦可同步密文）。
+   - 同步包使用魔数 `SMSYNC1\0`、`cluster_key` + HKDF-SHA256 + XChaCha20-Poly1305 封装认证加密，外部存储与网络中继无法获知内容。
+   - 支持三种可插拔后端：
+     - **`direct`**：经 Tailscale / LAN / SSH 直连对端受控机交换同步包。
+     - **`store`**：异步加密存储同步，支持 **Git 仓库**（提交加密 `.smsync` 对象）与 **S3 兼容对象存储**（原生 AWS SigV4，凭据仅引用 vault secret）。
+     - **`hub`**：内置 **`sm hub`** 零信任中控盲存储，仅保存和分发各节点加密 `.smsync` 包，不持有 vault 主密钥与 `cluster_key`。
+2. **实时调用平面（`PeerTransport`）**：
+   - 用于承载跨机 `workspace.*` 与 `via_machine` 借道 `use.*` 实时调用，强制透传并校验调用方 `principal`：
+     - **`direct`**：复用受控机 `MachineSshEndpoint` 借道系统 OpenSSH 调起对端 `sm peer-rpc`，**零暴露新网络端口**。
+     - **`hub`**：受控机主动向 `sm hub` 建立出站 TLS/WSS 长连接实现 NAT 穿透；业务请求与响应采用 `cluster_key` 派生临时密钥做端到端 AEAD 加密转发，`sm hub` 无法解密内容或伪造集群指令。
 
 ---
 
 ## 6. 架构最终形态
 
 ```text
-                 ┌──────────────┐     ┌─────────────────┐
+                 ┌──────────────┐     ┌──────────────────┐
                  │  sm CLI      │     │  MCP / 其他 Agent │
                  │  principal=  │     │  principal=agent │
-                 │  human       │     └────────┬────────┘
+                 │  human       │     └────────┬─────────┘
                  └──────┬───────┘              │
                         │     本地 RPC         │
                         └──────────┬───────────┘
                                    ▼
-                          ┌────────────────┐
-                          │  sm daemon     │
-                          │  会话 / 策略    │
-                          │  use run/ssh/  │
-                          │  transfer/http │
-                          │  脱敏 / 审计    │
-                          └────────┬───────┘
-                                   ▼
-                          ┌────────────────┐
-                          │  ~/.sm/vault   │
-                          │  可导出迁移     │
-                          └────────────────┘
+                     ┌──────────────────────────┐
+                     │  本地 sm daemon (本机 A)  │
+                     │  会话 / 策略 / 脱敏 / 审计│
+                     │  use.* / workspace.*     │
+                     └─────┬──────────┬─────────┘
+                           │          │
+             ┌─────────────▼──┐    ┌──▼─────────────────────────────┐
+             │ ~/.sm (本机 A)  │    │ SyncBackend (direct/git/s3/hub)│
+             │ vault/ + 本机态 │    │ PeerTransport (direct SSH/hub) │
+             └────────────────┘    └──────────────┬─────────────────┘
+                                                  ▼
+                                   ┌──────────────────────────────┐
+                                   │ 对端受控 sm daemon (机器 B)   │
+                                   │ 独立 unlock / 沙箱 / 策略     │
+                                   └──────┬───────────────┬───────┘
+                                          ▼               ▼
+                                 ┌──────────────┐  ┌─────────────┐
+                                 │ 授权代码工作区 │  │ 外部普通目标 │
+                                 │ workspace.*  │  │ via_machine │
+                                 └──────────────┘  └─────────────┘
 ```
 
 **技术选型约束**：
@@ -320,6 +425,9 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 7. **人机分权在服务端强制**：CLI 环境变量伪造不能把 agent 变成 human。  
 8. **迁移安全**：package v2 丢失时，没有独立迁移密钥不能解密 payload；导入后仍需原口令/恢复密钥解锁 vault。错误 key、篡改或不安全归档不得写入目标。
 9. **路径级传输**：secret 只用于建立 SSH 认证；文件字节只在 sm 子进程与本机/远端文件系统之间流动。
+10. **零信任同步与转发**：同步后端（Git/S3/`sm hub`）与实时中继永不持有 vault 主密钥与 `cluster_key`；密文同步全程不解密条目；`hub` 转发载荷全程端到端 AEAD 加密并绑定路由 AAD。
+11. **独立解锁与权限不提权**：每台受控机必须独立由人 `sm unlock`，解锁会话绝不跨机共享；跨机 `peer-rpc` 必须透传并强制校验调用方 `principal`，禁止 Agent 跨机提权或触发对端 `secret.get`。
+12. **工作区纵深沙箱**：仅限人显式授权目录；强制路径规范化防软链接逃逸、敏感路径硬黑名单、高危命令静态拦截、OS 内核级写隔离（macOS Seatbelt / Linux Bubblewrap）及输出全量脱敏，且严格不替代 `use.transfer`。
 
 ### 明确残差风险（可接受，但需在文档/注释中诚实）
 
@@ -327,6 +435,7 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 - 本机已解锁 + 高权限恶意软件可读内存。  
 - 用户 `get` 后自行泄露。  
 - 与当前用户相同 OS 权限的进程可复制原始密文 vault；迁移密钥不是本机 DLP 或防拷贝机制。
+- 将工作区显式设为 `full` 档位或在无 `bwrap` 的 Linux 上显式关闭强制 OS 沙箱时，用户授权执行的开发脚本在同 OS 用户权限内产生的副作用由操作者承担。
 
 ---
 
@@ -391,6 +500,19 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 - [ ] 审计含 transfer 元数据且无明文 secret/正文。
 - [ ] MCP（若启用）暴露 `use_transfer`，与 RPC 权限一致。
 
+### 8.8 多机同步、工作区沙箱与借道触达
+
+- [ ] **元数据备注**：`secret` 与 `profile`（SSH/Config）均支持可选 `description`；`secret.list/describe`、`profile.list/get` 返回备注且对已知秘钥执行脱敏保护；仅更新 secret 值时未覆盖则保留原 `description`。
+- [ ] **受控机器准入与本地隔离**：`sm machine init` / `join` 生成 `0600` 的本机 `$SM_HOME/machine.json`；集群名册 `vault/machines/*.json` 跨机同步，但不覆盖他机 `machine.json`、`workspaces.json` 与 `sync.json`；每台受控机均需本地独立 `sm unlock`，未解锁时跨机需解密操作返回 `locked`。
+- [ ] **人机分权不漂移**：Agent 可调用 `machine.list`、`workspace.*` 及带 `via` 的 `use.*`；Agent 调用 `machine.init/join/rm`、`workspace.add/rm`、`sync` 配置变更或 `hub` 管理恒返回 `permission_denied`；跨机 `peer-rpc` 转发保持 `principal=agent`，对端仍拒绝 `secret.get` 等 human-only 操作。
+- [ ] **条目级密文增量同步与防复活**：双受控机双向同步（secrets/profiles/machines/tombstones）确定性收敛且保持 `name` 唯一；同步全程不解密 `entries/<id>.bin`（locked 态可执行密文同步）；软删除经 `tombstones.json` 传播不复活，删除后同名重建 `revision` 严格递增并胜过旧墓碑；`SMSYNC1\0` 信封错钥、篡改、截断全部拒绝。
+- [ ] **三种同步与互联通道**：`direct`（经 SSH 调对端 `sm peer-rpc`，零新开端口）、`store`（Git 仓库与 S3 兼容 SigV4 异步密文同步，凭据仅引用 vault secret）、`hub`（内置 `sm hub` 零信任盲存储 + E2EE 反向长连接转发，`hub` 侧不可解密载荷且防重放/篡改）均完成对应集成验收。
+- [ ] **迁移包兼容**：包含 `vault/tombstones.json` 与 `vault/machines/*.json` 的 vault 执行 package v2 `export` / `import` 保持兼容通过，且不把源机 `machine.json` / `workspaces.json` / `sync.json` 冒充为目标机本地配置。
+- [ ] **工作区文件原语与硬黑名单**：仅人可 `sm workspace add/rm`，拒绝将 `$SM_HOME` / `~/.ssh` 等敏感目录注册为工作区；`workspace.ls/search/read/edit/write` 正常执行并全量 `redact` 已知秘钥；访问 `.env`（豁免 `.env.example`/`.env.sample`/`.env.template`）、`*.pem`、`*.key`、`id_rsa`、`$SM_HOME`、工作区外路径、指向外部的软链接以及写 `.git/hooks` / `.git/config` 全部返回 `policy_denied`；读取含 NUL 二进制文件拒绝并引导 `use.transfer`；超字节/行数上限正确截断并标明 `truncated`。
+- [ ] **三级沙箱与 OS 内核写隔离**：`readonly` 拒绝 `edit`/`write`、拒绝任意多行 `script` 且仅放行只读命令白名单；`workspace-dev` 静态拦截高危提权、破坏性 Git 与递归 `sm get`，过滤 `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`，且在 macOS 真实 `sandbox-exec`（及 Linux `bwrap`）内核层阻止写入工作区外目录、篡改 `.git/hooks` 与读取 `$SM_HOME` / `~/.ssh`；独占临时目录执行后彻底清理。
+- [ ] **外部借道触达（`via_machine`）**：`use.ssh`、`use.transfer`、`use.http` 均支持 Profile 默认 `via_machine` 与请求级 `via` 参数路由至受控机代为触达外部目标；`use.transfer` 借道中转临时目录无论成功失败一律清理且响应无文件正文；防环机制（`max_hops = 1`）阻断循环或隐式多跳借道；双侧审计完整且无明文泄漏。
+- [ ] **MCP 契约一致**：MCP 暴露 `machine_list`、`workspace_*` 工具及带 `via` 的 `use_*` 工具，权限、脱敏与截断语义与 daemon RPC 内核完全一致。
+
 ---
 
 ## 9. 交付分期（指导实现顺序，不改变最终效果）
@@ -409,18 +531,21 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 | P12 / PM3 | 安全迁移 package v2 | 独立迁移密钥、原子 import、v1 转换 |
 | P13 / PM4 | 三平台互操作 | 九格迁移矩阵 + 完整 §8 |
 | P14 / PM5 | 三平台 0.2.0 发布 | 构建、安装、升级文档 |
-| 增强 | 临时 ssh-agent、连接复用、更严路径策略 | 不挡 transfer 最小可用 |
-| 后置 | 生物识别、**交互 TTY**、通用端口转发、系统服务产品化 | 不挡三平台主路径 |
+| **MM0–MM2** | **多机规格冻结 + 密文同步引擎 + 工作区四层沙箱** | 见 `FEATURE-MULTI-MACHINE.md`、`MILESTONES-MULTI-MACHINE.md` |
+| **MM3–MM5** | **本地 RPC/MCP + Direct SSH 借道 + Git/S3/Hub 通道** | 完整 `workspace.*`、`via_machine` 与三种同步/互联通道 |
+| **MM6** | **多机全链路验收（§8.8）与文档交付** | 不破坏 §8.1–§8.7 回归 |
+| 增强 | 临时 ssh-agent、连接复用、更严路径策略 | 不挡主路径最小可用 |
+| 后置 | 生物识别、**交互 TTY**、通用端口转发、系统服务产品化 | 不挡三平台与多机主路径 |
 
-**最终效果**以第 4、5、7、8 节为准（含 **§5.5a、§5.9、§8.7**）。仅完成 remote command 而未完成 transfer 时，**不得**宣称「Agent 文件类运维已支持」。
+**最终效果**以第 4、5、7、8 节为准（含 **§5.5a、§5.5b、§5.9、§5.10、§8.7、§8.8**）。仅完成 remote command 而未完成 transfer 时，**不得**宣称「Agent 文件类运维已支持」；仅完成单机工作区而未完成 §8.8 多机验收时，**不得**宣称「多机同步与跨机工作区沙箱已闭环」。
 
 ---
 
 ## 10. 给实现者与 Review Agent 的使用方式
 
-1. **实现前**：以本文第 4、5、7、8 节为范围；平台与迁移实现同时对照 `IMPLEMENTATION-PLATFORM-MIGRATION.md`。
-2. **实现中**：SSH/跳板/注入对照 §5.5；传输对照 §5.5a；MCP 对照 §5.9；迁移对照 §5.7/§8.2。
-3. **Code Review**：逐项勾第 8 节（含 **§8.7**）；向 RPC 返回 secret/transfer 正文，或迁移失败后留下已初始化 vault，均视为 **阻断缺陷**。
+1. **实现前**：以本文第 4、5、7、8 节为范围；平台与迁移实现同时对照 `IMPLEMENTATION-PLATFORM-MIGRATION.md`；多机同步、工作区沙箱与借道触达同时对照 `FEATURE-MULTI-MACHINE.md` 与 `MILESTONES-MULTI-MACHINE.md`。
+2. **实现中**：SSH/跳板/注入对照 §5.5；传输对照 §5.5a；工作区沙箱对照 §5.5b；MCP 对照 §5.9；多机同步与借道对照 §5.10；迁移对照 §5.7/§8.2。
+3. **Code Review**：逐项勾第 8 节（含 **§8.7、§8.8**）；向 RPC 返回 secret / `use.transfer` 正文、工作区绕过敏感路径硬黑名单、同步通道暴露明文、跨机转发允许 Agent 提权、或迁移失败后留下已初始化 vault，均视为 **阻断缺陷**。
 4. **改需求**：先改本文修订记录，再改代码；避免文档与行为漂移。
 
 ---
@@ -431,11 +556,19 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 |------|------|
 | secret / 条目 | vault 中一条敏感材料（密码、私钥、token 等） |
 | ref / name | 逻辑名，如 `ssh/prod`，跨边界传递用 |
-| profile | 连接或调用模板 / 配置包；SSH 含 host/jumps；config 含任意 JSON + `$secret` 引用，永不存明文 secret |
+| profile | 连接或调用模板 / 配置包；SSH 含 host/jumps/可选 `via_machine`；config 含任意 JSON + `$secret` 引用，均可附非敏感 `description`，永不存明文 secret |
 | principal | `human` 或 `agent`，决定权限 |
 | use | 在不返回明文的前提下消费 secret 完成动作 |
 | transfer | 在 SSH 认证上下文中做路径级 put/get，正文不经 agent 通道 |
 | broker | sm 作为代持与代执行方，而非「给模型看的密码本」 |
+| 受控机器（Managed Machine） | 安装 `sm` 并经人 `machine init/join` 准入的自控主机，共享同源 vault 加密体系但本地独立解锁 |
+| 外部目标（External Target） | 未安装 `sm` 的远端服务器或服务，通过共享 SSH/Config profile 与 `use.*` 触达 |
+| `via_machine`（借道触达） | 将针对外部目标的 `use.ssh` / `use.transfer` / `use.http` 透明路由至指定受控机器代为发起 |
+| 工作区（Workspace） | 受控机器上由人显式 `sm workspace add` 授权的代码目录，仅支持 `workspace.*` 受限读写与三级沙箱执行 |
+| Tombstone（软删除墓碑） | 记录已删除 secret/profile/machine 版本号的墓碑元数据，防止多机异步同步时旧条目复活 |
+| `SyncBundle` / Sync Envelope | 条目级密文同步载荷及 `SMSYNC1\0` 认证加密封装，使用 `cluster_key` 保护，全程不解 secret 明文 |
+| `PeerTransport` | 受控机器间的实时 RPC 转发平面，支持 `direct`（SSH 调 `sm peer-rpc`）与 `hub`（出站长连接 E2EE 转发） |
+| `sm hub` | 内置轻量零信任中控，仅做盲存储与密文转发，不持有 vault 主密钥与 `cluster_key` |
 
 ---
 
@@ -447,3 +580,4 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 | 2026-07-15 | 增加 **config profile**：通用非敏感配置包 + `{"$secret"}` 引用；agent 可读、永不展开 |
 | 2026-07-27 | **Agent 主用户**：必备能力总表（§5.4）；**`use.transfer` put/get**（§5.5a）；MCP 契约（§5.9）；验收 §8.7；明确禁止经模型传文件正文；交互 TTY 仍非目标 |
 | 2026-08-17 | 三平台与安全迁移：Linux/Windows 同语义目标；独立迁移密钥；package/vault 双版本；Windows Named Pipe 身份安全；v1 显式转换；P9/P10/P12–P14 |
+| 2026-12-20 | **多机同步、跨机工作区沙箱与外部借道触达**：`secret`/`profile` 可选非敏感 `description`；两层机器模型（受控机器 vs 外部目标）与 `via_machine` 借道触达（§5.10）；明确区分 `use.transfer` 与授权代码工作区 `workspace.*` 及三级 OS 沙箱/敏感路径硬黑名单（§3、§5.5b）；三种同步与互联通道（`direct`/`store`/`hub` 零信任）；更新权限矩阵（§4）、MCP 契约（§5.9）与验收标准（§8.8）、分期 `MM0`–`MM6` |
