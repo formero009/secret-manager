@@ -60,6 +60,38 @@ impl SmPaths {
         self.vault_dir().join("profiles")
     }
 
+    /// Cluster-shared managed machine roster (`$SM_HOME/vault/machines/`).
+    pub fn machines_dir(&self) -> PathBuf {
+        self.vault_dir().join("machines")
+    }
+
+    pub fn machine_record_path(&self, machine_id: &str) -> PathBuf {
+        self.machines_dir().join(format!("{machine_id}.json"))
+    }
+
+    /// Cluster-shared soft-delete tombstones (`$SM_HOME/vault/tombstones.json`).
+    pub fn tombstones_file(&self) -> PathBuf {
+        self.vault_dir().join("tombstones.json")
+    }
+
+    /// Local-only managed machine identity (`$SM_HOME/machine.json`).
+    /// Lives outside `vault/` so sync and migration never overwrite peer identity.
+    pub fn machine_file(&self) -> PathBuf {
+        self.root.join("machine.json")
+    }
+
+    /// Local-only authorized workspace registry (`$SM_HOME/workspaces.json`).
+    /// Lives outside `vault/` and is never synced across machines.
+    pub fn workspaces_file(&self) -> PathBuf {
+        self.root.join("workspaces.json")
+    }
+
+    /// Local-only sync backend configuration (`$SM_HOME/sync.json`).
+    /// Lives outside `vault/` and is never synced across machines.
+    pub fn sync_config_file(&self) -> PathBuf {
+        self.root.join("sync.json")
+    }
+
     pub fn policy_json(&self) -> PathBuf {
         self.vault_dir().join("policy.json")
     }

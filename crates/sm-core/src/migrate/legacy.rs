@@ -225,6 +225,8 @@ mod tests {
                     },
                 }],
                 options: SshOptions::default(),
+                description: None,
+                via_machine: None,
             })
             .unwrap();
         profiles
@@ -235,6 +237,8 @@ mod tests {
                     "token": {"$secret": "api/token"}
                 }),
                 labels: vec!["migration".into()],
+                description: None,
+                via_machine: None,
             })
             .unwrap();
 

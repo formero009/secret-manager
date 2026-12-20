@@ -12,9 +12,12 @@ use std::path::Path;
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
+use crate::machine::{current_machine_id, validate_machine_selector};
 use crate::migrate::acquire_mutation_lock;
 use crate::paths::SmPaths;
 use crate::platform::private_fs;
+use crate::tombstone::{SyncItemKind, TombstoneRecord, TombstoneStore};
+use crate::types::{default_revision, normalize_description, validate_description};
 
 /// Profile action kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +125,14 @@ pub struct SshProfile {
     pub jumps: Vec<JumpHop>,
     #[serde(default)]
     pub options: SshOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_machine: Option<String>,
+    #[serde(default = "default_revision")]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
     #[serde(default = "Utc::now")]
     pub created_at: DateTime<Utc>,
     #[serde(default = "Utc::now")]
@@ -150,6 +161,14 @@ pub struct ConfigProfile {
     pub data: Value,
     #[serde(default)]
     pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_machine: Option<String>,
+    #[serde(default = "default_revision")]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
     #[serde(default = "Utc::now")]
     pub created_at: DateTime<Utc>,
     #[serde(default = "Utc::now")]
@@ -182,6 +201,48 @@ impl Profile {
         match self {
             Self::Ssh(p) => p.action,
             Self::Config(p) => p.action,
+        }
+    }
+
+    pub fn description(&self) -> Option<&str> {
+        match self {
+            Self::Ssh(p) => p.description.as_deref(),
+            Self::Config(p) => p.description.as_deref(),
+        }
+    }
+
+    pub fn via_machine(&self) -> Option<&str> {
+        match self {
+            Self::Ssh(p) => p.via_machine.as_deref(),
+            Self::Config(p) => p.via_machine.as_deref(),
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        match self {
+            Self::Ssh(p) => p.revision,
+            Self::Config(p) => p.revision,
+        }
+    }
+
+    pub fn updated_at(&self) -> DateTime<Utc> {
+        match self {
+            Self::Ssh(p) => p.updated_at,
+            Self::Config(p) => p.updated_at,
+        }
+    }
+
+    pub fn updated_by(&self) -> Option<&str> {
+        match self {
+            Self::Ssh(p) => p.updated_by.as_deref(),
+            Self::Config(p) => p.updated_by.as_deref(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Ssh(p) => p.validate(),
+            Self::Config(p) => p.validate(),
         }
     }
 
@@ -270,6 +331,12 @@ pub struct ProfileListEntry {
     pub secret_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_machine: Option<String>,
+    #[serde(default = "default_revision")]
+    pub revision: u64,
 }
 
 impl From<&SshProfile> for ProfileListEntry {
@@ -285,6 +352,9 @@ impl From<&SshProfile> for ProfileListEntry {
             jump_count: p.jumps.len(),
             secret_refs: p.all_secret_refs(),
             labels: vec![],
+            description: p.description.clone(),
+            via_machine: p.via_machine.clone(),
+            revision: p.revision,
         }
     }
 }
@@ -304,6 +374,9 @@ impl From<&ConfigProfile> for ProfileListEntry {
             jump_count: 0,
             secret_refs: refs,
             labels: p.labels.clone(),
+            description: p.description.clone(),
+            via_machine: p.via_machine.clone(),
+            revision: p.revision,
         }
     }
 }
@@ -330,6 +403,10 @@ pub struct SshProfileInput {
     pub jumps: Vec<JumpHop>,
     #[serde(default)]
     pub options: SshOptions,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub via_machine: Option<String>,
 }
 
 /// Input for creating/updating a config profile.
@@ -339,6 +416,10 @@ pub struct ConfigProfileInput {
     pub data: Value,
     #[serde(default)]
     pub labels: Vec<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub via_machine: Option<String>,
 }
 
 impl SshProfile {
@@ -368,6 +449,15 @@ impl SshProfile {
                 )));
             }
         }
+        validate_description(self.description.as_deref())?;
+        if let Some(via) = self.via_machine.as_deref() {
+            validate_machine_selector(via)?;
+        }
+        if self.revision == 0 {
+            return Err(Error::InvalidInput(
+                "profile revision must be at least 1".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -390,6 +480,15 @@ impl ConfigProfile {
             ));
         }
         validate_config_data(&self.data)?;
+        validate_description(self.description.as_deref())?;
+        if let Some(via) = self.via_machine.as_deref() {
+            validate_machine_selector(via)?;
+        }
+        if self.revision == 0 {
+            return Err(Error::InvalidInput(
+                "profile revision must be at least 1".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -534,9 +633,7 @@ impl ProfileStore {
     }
 
     fn profile_path(&self, name: &str) -> PathBufSafe {
-        // Store as sanitized filename; name may contain '/'.
-        let safe = name.replace('/', "__");
-        PathBufSafe(self.paths.profiles_dir().join(format!("{safe}.json")))
+        PathBufSafe(profile_file_path(&self.paths, name))
     }
 
     pub fn list(&self, action_filter: Option<ProfileAction>) -> Result<Vec<Profile>> {
@@ -591,10 +688,41 @@ impl ProfileStore {
         self.ensure_dir()?;
         let now = Utc::now();
         let existing = self.get(&input.name).ok();
-        let (id, created_at) = match existing {
-            Some(Profile::Ssh(e)) => (e.id, e.created_at),
-            Some(Profile::Config(e)) => (e.id, e.created_at),
-            None => (Uuid::new_v4().to_string(), now),
+        let max_tomb_rev = TombstoneStore::max_revision_for_paths(
+            &self.paths,
+            SyncItemKind::Profile,
+            &input.name,
+        )?
+        .unwrap_or(0);
+        let (id, created_at, prev_rev, prev_desc, prev_via) = match existing {
+            Some(Profile::Ssh(e)) => (
+                e.id,
+                e.created_at,
+                Some(e.revision),
+                e.description,
+                e.via_machine,
+            ),
+            Some(Profile::Config(e)) => (
+                e.id,
+                e.created_at,
+                Some(e.revision),
+                e.description,
+                e.via_machine,
+            ),
+            None => (Uuid::new_v4().to_string(), now, None, None, None),
+        };
+        let description = match input.description {
+            Some(raw) => normalize_description(Some(raw))?,
+            None => prev_desc,
+        };
+        let via_machine = match input.via_machine {
+            Some(raw) => normalize_optional_selector(Some(raw))?,
+            None => prev_via,
+        };
+        let revision = match prev_rev {
+            Some(r) => r.max(max_tomb_rev).saturating_add(1),
+            None if max_tomb_rev > 0 => max_tomb_rev.saturating_add(1),
+            None => default_revision(),
         };
         let profile = SshProfile {
             id,
@@ -606,6 +734,10 @@ impl ProfileStore {
             auth: input.auth,
             jumps: input.jumps,
             options: input.options,
+            description,
+            via_machine,
+            revision,
+            updated_by: current_machine_id(&self.paths),
             created_at,
             updated_at: now,
         };
@@ -625,10 +757,41 @@ impl ProfileStore {
         self.ensure_dir()?;
         let now = Utc::now();
         let existing = self.get(&input.name).ok();
-        let (id, created_at) = match existing {
-            Some(Profile::Ssh(e)) => (e.id, e.created_at),
-            Some(Profile::Config(e)) => (e.id, e.created_at),
-            None => (Uuid::new_v4().to_string(), now),
+        let max_tomb_rev = TombstoneStore::max_revision_for_paths(
+            &self.paths,
+            SyncItemKind::Profile,
+            &input.name,
+        )?
+        .unwrap_or(0);
+        let (id, created_at, prev_rev, prev_desc, prev_via) = match existing {
+            Some(Profile::Ssh(e)) => (
+                e.id,
+                e.created_at,
+                Some(e.revision),
+                e.description,
+                e.via_machine,
+            ),
+            Some(Profile::Config(e)) => (
+                e.id,
+                e.created_at,
+                Some(e.revision),
+                e.description,
+                e.via_machine,
+            ),
+            None => (Uuid::new_v4().to_string(), now, None, None, None),
+        };
+        let description = match input.description {
+            Some(raw) => normalize_description(Some(raw))?,
+            None => prev_desc,
+        };
+        let via_machine = match input.via_machine {
+            Some(raw) => normalize_optional_selector(Some(raw))?,
+            None => prev_via,
+        };
+        let revision = match prev_rev {
+            Some(r) => r.max(max_tomb_rev).saturating_add(1),
+            None if max_tomb_rev > 0 => max_tomb_rev.saturating_add(1),
+            None => default_revision(),
         };
         let profile = ConfigProfile {
             id,
@@ -636,11 +799,75 @@ impl ProfileStore {
             action: ProfileAction::Config,
             data: input.data,
             labels: input.labels,
+            description,
+            via_machine,
+            revision,
+            updated_by: current_machine_id(&self.paths),
             created_at,
             updated_at: now,
         };
         profile.validate()?;
         write_json_private(&self.profile_path(&profile.name).0, &profile)?;
+        Ok(profile)
+    }
+
+    /// Update only `description` and/or `via_machine` metadata on an existing profile.
+    ///
+    /// Uses tri-state semantics for each field:
+    /// - `None`: keep existing value
+    /// - `Some(None)`: clear value
+    /// - `Some(Some(val))`: set normalized value
+    pub fn update_metadata(
+        &self,
+        name: &str,
+        description: Option<Option<String>>,
+        via_machine: Option<Option<String>>,
+    ) -> Result<Profile> {
+        validate_profile_name(name)?;
+        let _mutation_lock = acquire_mutation_lock(&self.paths)?;
+        let mut profile = self.get(name)?;
+        let max_tomb_rev =
+            TombstoneStore::max_revision_for_paths(&self.paths, SyncItemKind::Profile, name)?
+                .unwrap_or(0);
+        let now = Utc::now();
+        let actor = current_machine_id(&self.paths);
+
+        let desc_patch = match description {
+            Some(opt) => Some(normalize_description(opt)?),
+            None => None,
+        };
+        let via_patch = match via_machine {
+            Some(opt) => Some(normalize_optional_selector(opt)?),
+            None => None,
+        };
+
+        match &mut profile {
+            Profile::Ssh(p) => {
+                if let Some(d) = desc_patch {
+                    p.description = d;
+                }
+                if let Some(v) = via_patch {
+                    p.via_machine = v;
+                }
+                p.revision = p.revision.max(max_tomb_rev).saturating_add(1);
+                p.updated_at = now;
+                p.updated_by = actor;
+                p.validate()?;
+            }
+            Profile::Config(p) => {
+                if let Some(d) = desc_patch {
+                    p.description = d;
+                }
+                if let Some(v) = via_patch {
+                    p.via_machine = v;
+                }
+                p.revision = p.revision.max(max_tomb_rev).saturating_add(1);
+                p.updated_at = now;
+                p.updated_by = actor;
+                p.validate()?;
+            }
+        }
+        Self::write_profile_locked(&self.paths, &profile)?;
         Ok(profile)
     }
 
@@ -651,8 +878,49 @@ impl ProfileStore {
         if !path.is_file() {
             return Err(Error::NotFound(format!("profile not found: {name}")));
         }
+        let existing = profile_from_value(read_json_value(&path)?)?;
         private_fs().remove_private(&path)?;
+        let tombstone = TombstoneRecord {
+            kind: SyncItemKind::Profile,
+            id: existing.id().to_string(),
+            name: existing.name().to_string(),
+            revision: existing.revision().saturating_add(1),
+            deleted_at: Utc::now(),
+            deleted_by: current_machine_id(&self.paths),
+        };
+        TombstoneStore::record_locked(&self.paths, tombstone)?;
         Ok(())
+    }
+
+    /// Alias for [`Self::delete`].
+    pub fn remove(&self, name: &str) -> Result<()> {
+        self.delete(name)
+    }
+
+    pub(crate) fn write_profile_locked(paths: &SmPaths, profile: &Profile) -> Result<()> {
+        profile.validate()?;
+        private_fs().ensure_private_dir(&paths.profiles_dir())?;
+        write_json_private(&profile_file_path(paths, profile.name()), profile)
+    }
+}
+
+pub(crate) fn profile_file_path(paths: &SmPaths, name: &str) -> std::path::PathBuf {
+    // Store as sanitized filename; name may contain '/'.
+    let safe = name.replace('/', "__");
+    paths.profiles_dir().join(format!("{safe}.json"))
+}
+
+fn normalize_optional_selector(raw: Option<String>) -> Result<Option<String>> {
+    match raw {
+        None => Ok(None),
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            validate_machine_selector(trimmed)?;
+            Ok(Some(trimmed.to_string()))
+        }
     }
 }
 
@@ -697,6 +965,8 @@ mod tests {
                 },
                 jumps: vec![],
                 options: SshOptions::default(),
+                description: None,
+                via_machine: None,
             })
             .unwrap();
         assert_eq!(p.name, "prod");
@@ -738,6 +1008,8 @@ mod tests {
                     },
                 }],
                 options: SshOptions::default(),
+                description: None,
+                via_machine: None,
             })
             .unwrap();
         assert_eq!(p.jumps.len(), 1);
@@ -758,6 +1030,8 @@ mod tests {
                 auth: ProfileAuth::Password { secret: "s".into() },
                 jumps: vec![],
                 options: SshOptions::default(),
+                description: None,
+                via_machine: None,
             })
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
@@ -780,6 +1054,8 @@ mod tests {
                 name: "llm/openai".into(),
                 data,
                 labels: vec!["llm".into(), "openai".into()],
+                description: None,
+                via_machine: None,
             })
             .unwrap();
         assert_eq!(p.action, ProfileAction::Config);
@@ -807,6 +1083,8 @@ mod tests {
                 name: "bad1".into(),
                 data: json!({ "api_key": { "$secret": "a", "extra": 1 } }),
                 labels: vec![],
+                description: None,
+                via_machine: None,
             })
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
@@ -816,6 +1094,8 @@ mod tests {
                 name: "bad2".into(),
                 data: json!({ "api_key": { "$value": "sk-plain" } }),
                 labels: vec![],
+                description: None,
+                via_machine: None,
             })
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
@@ -832,12 +1112,16 @@ mod tests {
             auth: ProfileAuth::Password { secret: "s".into() },
             jumps: vec![],
             options: SshOptions::default(),
+            description: None,
+            via_machine: None,
         })
         .unwrap();
         s.set_config(ConfigProfileInput {
             name: "cfg1".into(),
             data: json!({ "x": 1 }),
             labels: vec![],
+            description: None,
+            via_machine: None,
         })
         .unwrap();
         assert_eq!(s.list(None).unwrap().len(), 2);
@@ -852,8 +1136,118 @@ mod tests {
             name: "only-cfg".into(),
             data: json!({}),
             labels: vec![],
+            description: None,
+            via_machine: None,
         })
         .unwrap();
         assert!(matches!(s.get_ssh("only-cfg"), Err(Error::InvalidInput(_))));
+    }
+
+    #[test]
+    fn profile_description_via_machine_revision_and_tombstone_recreate() {
+        let (_dir, s) = store();
+        let local =
+            crate::machine::LocalMachineIdentity::init_cluster(s.paths(), "work-mac").unwrap();
+
+        let ssh = s
+            .set_ssh(SshProfileInput {
+                name: "customer/prod".into(),
+                host: "10.20.0.5".into(),
+                port: 22,
+                user: "ops".into(),
+                auth: ProfileAuth::Password {
+                    secret: "ssh/cust".into(),
+                },
+                jumps: vec![],
+                options: SshOptions::default(),
+                description: Some("Customer production host".into()),
+                via_machine: Some("office-mac".into()),
+            })
+            .unwrap();
+        assert_eq!(ssh.description.as_deref(), Some("Customer production host"));
+        assert_eq!(ssh.via_machine.as_deref(), Some("office-mac"));
+        assert_eq!(ssh.revision, 1);
+        assert_eq!(ssh.updated_by.as_deref(), Some(local.machine_id.as_str()));
+
+        let list_entry = ProfileListEntry::from(&ssh);
+        assert_eq!(
+            list_entry.description.as_deref(),
+            Some("Customer production host")
+        );
+        assert_eq!(list_entry.via_machine.as_deref(), Some("office-mac"));
+        assert_eq!(list_entry.revision, 1);
+
+        // Updating without description/via preserves both and bumps revision.
+        let ssh2 = s
+            .set_ssh(SshProfileInput {
+                name: "customer/prod".into(),
+                host: "10.20.0.6".into(),
+                port: 2222,
+                user: "ops".into(),
+                auth: ProfileAuth::Password {
+                    secret: "ssh/cust".into(),
+                },
+                jumps: vec![],
+                options: SshOptions::default(),
+                description: None,
+                via_machine: None,
+            })
+            .unwrap();
+        assert_eq!(ssh2.id, ssh.id);
+        assert_eq!(ssh2.revision, 2);
+        assert_eq!(
+            ssh2.description.as_deref(),
+            Some("Customer production host")
+        );
+        assert_eq!(ssh2.via_machine.as_deref(), Some("office-mac"));
+
+        // Explicit tri-state metadata update.
+        let updated = s
+            .update_metadata("customer/prod", Some(Some("New note".into())), Some(None))
+            .unwrap();
+        assert_eq!(updated.description(), Some("New note"));
+        assert_eq!(updated.via_machine(), None);
+        assert_eq!(updated.revision(), 3);
+
+        // Delete records tombstone (revision = 4), recreate starts at revision = 5.
+        s.delete("customer/prod").unwrap();
+        let tombs = TombstoneStore::new(s.paths().clone()).list().unwrap();
+        assert_eq!(tombs.len(), 1);
+        assert_eq!(tombs[0].kind, SyncItemKind::Profile);
+        assert_eq!(tombs[0].revision, 4);
+
+        let recreated = s
+            .set_config(ConfigProfileInput {
+                name: "customer/prod".into(),
+                data: json!({"endpoint": "https://api.example"}),
+                labels: vec!["api".into()],
+                description: Some("Rebuilt as config".into()),
+                via_machine: Some("bastion-linux".into()),
+            })
+            .unwrap();
+        assert_eq!(recreated.revision, 5);
+        assert_eq!(recreated.description.as_deref(), Some("Rebuilt as config"));
+        assert_eq!(recreated.via_machine.as_deref(), Some("bastion-linux"));
+        let cfg_entry = ProfileListEntry::from(&recreated);
+        assert_eq!(cfg_entry.description.as_deref(), Some("Rebuilt as config"));
+        assert_eq!(cfg_entry.via_machine.as_deref(), Some("bastion-linux"));
+    }
+
+    #[test]
+    fn legacy_profile_json_deserializes_with_defaults() {
+        let legacy_ssh = r#"{
+            "id": "p-1",
+            "name": "old-ssh",
+            "action": "ssh",
+            "host": "1.2.3.4",
+            "port": 22,
+            "user": "root",
+            "auth": {"type": "password", "secret": "s1"}
+        }"#;
+        let p: Profile = serde_json::from_str(legacy_ssh).unwrap();
+        assert_eq!(p.description(), None);
+        assert_eq!(p.via_machine(), None);
+        assert_eq!(p.revision(), 1);
+        assert_eq!(p.updated_by(), None);
     }
 }

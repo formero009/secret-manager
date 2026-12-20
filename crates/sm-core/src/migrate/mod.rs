@@ -380,6 +380,8 @@ mod tests {
                     },
                 }],
                 options: SshOptions::default(),
+                description: None,
+                via_machine: None,
             })
             .unwrap();
         profiles
@@ -390,6 +392,8 @@ mod tests {
                     "token": {"$secret": "api/token"}
                 }),
                 labels: vec!["fixture".into()],
+                description: None,
+                via_machine: None,
             })
             .unwrap();
         let source_policy = fs::read(source.policy_json()).unwrap();
@@ -714,10 +718,159 @@ mod tests {
                 name: "blocked".into(),
                 data: json!({"enabled": true}),
                 labels: vec![],
+                description: None,
+                via_machine: None,
             }),
             Err(Error::MigrationInProgress)
         ));
         drop(first);
         assert!(acquire_mutation_lock(&source).is_ok());
+    }
+
+    #[test]
+    fn package_v2_roundtrip_after_removals_preserves_tombstones_and_machines_not_local_files() {
+        use crate::machine::{LocalMachineIdentity, MachineSshEndpoint, MachineStore};
+        use crate::sync::{DirectSyncConfig, SyncConfig};
+        use crate::tombstone::{SyncItemKind, TombstoneStore};
+        use crate::workspace::{WorkspaceMode, WorkspaceStore};
+
+        let source_dir = tempdir().unwrap();
+        let output_dir = tempdir().unwrap();
+        let target_parent = tempdir().unwrap();
+        let repo_dir = tempdir().unwrap();
+        private_fs().ensure_private_dir(source_dir.path()).unwrap();
+        private_fs().ensure_private_dir(output_dir.path()).unwrap();
+        private_fs()
+            .ensure_private_dir(target_parent.path())
+            .unwrap();
+
+        let source = SmPaths::from_root(source_dir.path().join("source"));
+        let target = SmPaths::from_root(target_parent.path().join("target"));
+
+        let vault = Vault::new(source.clone());
+        let recovery = vault.init("migrate-multi-machine-pw").unwrap();
+
+        // Populate local-only files (must NEVER be migrated).
+        let local_id = LocalMachineIdentity::init_cluster(&source, "source-mac").unwrap();
+        WorkspaceStore::new(source.clone())
+            .add(
+                "my-repo",
+                repo_dir.path(),
+                WorkspaceMode::WorkspaceDev,
+                None,
+            )
+            .unwrap();
+        let sync_cfg = SyncConfig {
+            direct: DirectSyncConfig {
+                enabled: true,
+                peers: vec!["peer-a".into()],
+            },
+            ..SyncConfig::default()
+        };
+        sync_cfg.save(&source).unwrap();
+
+        // Populate shared vault state: secrets, profiles, machines, and deletions (tombstones).
+        vault
+            .set_with_description(
+                "keep/secret",
+                SecretKind::Token,
+                "keep-val".into(),
+                Some("Surviving token".into()),
+            )
+            .unwrap();
+        vault
+            .set("delete/secret", SecretKind::Password, "gone-val".into())
+            .unwrap();
+        vault.rm("delete/secret").unwrap();
+
+        let profiles = ProfileStore::new(source.clone());
+        profiles
+            .set_ssh(SshProfileInput {
+                name: "keep-ssh".into(),
+                host: "10.0.0.1".into(),
+                port: 22,
+                user: "ubuntu".into(),
+                auth: ProfileAuth::Password {
+                    secret: "keep/secret".into(),
+                },
+                jumps: vec![],
+                options: SshOptions::default(),
+                description: Some("Via office mac".into()),
+                via_machine: Some("source-mac".into()),
+            })
+            .unwrap();
+        profiles
+            .set_config(ConfigProfileInput {
+                name: "delete-cfg".into(),
+                data: json!({"k": 1}),
+                labels: vec![],
+                description: None,
+                via_machine: None,
+            })
+            .unwrap();
+        profiles.delete("delete-cfg").unwrap();
+
+        let machines = MachineStore::new(source.clone());
+        let rec = local_id
+            .to_machine_record(
+                Some("Source laptop".into()),
+                Some(MachineSshEndpoint {
+                    host: "100.64.0.1".into(),
+                    port: 22,
+                    user: "dev".into(),
+                    auth: Some(ProfileAuth::Password {
+                        secret: "keep/secret".into(),
+                    }),
+                    jumps: vec![],
+                    remote_sm_bin: None,
+                }),
+                false,
+            )
+            .unwrap();
+        machines.upsert(rec).unwrap();
+
+        let key = MigrationKey::generate();
+        let package = output_dir.path().join("with-tombstones.smpkg");
+        export_package(&source, &package, &key, ExportOptions::default()).unwrap();
+        import_package(&package, &target, &key).unwrap();
+
+        // Local-only files were NOT exported into target.
+        assert!(!target.machine_file().exists());
+        assert!(!target.workspaces_file().exists());
+        assert!(!target.sync_config_file().exists());
+
+        // Shared state (entries with description, profiles with via_machine, machines, tombstones) preserved.
+        let imported_vault = Vault::new(target.clone());
+        imported_vault.unlock(&recovery).unwrap();
+        assert_eq!(
+            imported_vault.get("keep/secret").unwrap().value(),
+            "keep-val"
+        );
+        let meta = imported_vault.describe("keep/secret").unwrap();
+        assert_eq!(meta.description.as_deref(), Some("Surviving token"));
+        assert!(matches!(
+            imported_vault.get("delete/secret"),
+            Err(Error::NotFound(_))
+        ));
+
+        let imported_profiles = ProfileStore::new(target.clone());
+        let ssh = imported_profiles.get_ssh("keep-ssh").unwrap();
+        assert_eq!(ssh.description.as_deref(), Some("Via office mac"));
+        assert_eq!(ssh.via_machine.as_deref(), Some("source-mac"));
+
+        let imported_machines = MachineStore::new(target.clone());
+        assert_eq!(
+            imported_machines.get("source-mac").unwrap().machine_id,
+            local_id.machine_id
+        );
+
+        let imported_tombs = TombstoneStore::new(target).list().unwrap();
+        assert_eq!(imported_tombs.len(), 2);
+        assert!(imported_tombs
+            .iter()
+            .any(|t| t.kind == SyncItemKind::Secret && t.name == "delete/secret"));
+        assert!(imported_tombs
+            .iter()
+            .any(|t| t.kind == SyncItemKind::Profile && t.name == "delete-cfg"));
     }
 }

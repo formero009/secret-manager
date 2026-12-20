@@ -8,11 +8,13 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{decrypt_entry, encrypt_entry, MasterKey, MasterWrap, RecoveryKey};
 use crate::error::{Error, Result};
+use crate::machine::current_machine_id;
 use crate::migrate::acquire_mutation_lock;
 use crate::paths::SmPaths;
 use crate::platform::private_fs;
 use crate::session::Session;
-use crate::types::{EntryMeta, SecretKind, SecretPayload};
+use crate::tombstone::{SyncItemKind, TombstoneRecord, TombstoneStore};
+use crate::types::{default_revision, normalize_description, EntryMeta, SecretKind, SecretPayload};
 
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -30,6 +32,17 @@ impl Manifest {
             created_at: Utc::now(),
             entries: Vec::new(),
         }
+    }
+
+    pub(crate) fn load_from(paths: &SmPaths) -> Result<Self> {
+        if !paths.manifest().is_file() {
+            return Err(Error::NotInitialized);
+        }
+        read_json(&paths.manifest())
+    }
+
+    pub(crate) fn save_to(&self, paths: &SmPaths) -> Result<()> {
+        write_json_private(&paths.manifest(), self)
     }
 
     fn find_by_name(&self, name: &str) -> Option<&EntryMeta> {
@@ -169,24 +182,66 @@ impl Vault {
     }
 
     fn load_manifest(&self) -> Result<Manifest> {
-        if !self.paths.manifest().is_file() {
-            return Err(Error::NotInitialized);
-        }
-        read_json(&self.paths.manifest())
+        Manifest::load_from(&self.paths)
     }
 
     fn save_manifest(&self, m: &Manifest) -> Result<()> {
-        write_json_private(&self.paths.manifest(), m)
+        m.save_to(&self.paths)
     }
 
+    /// Create or update a secret value.
+    ///
+    /// Updating an existing entry preserves its `description` so callers that
+    /// only rotate secret values do not accidentally clear human notes.
     pub fn set(&self, name: &str, kind: SecretKind, value: String) -> Result<EntryMeta> {
+        self.set_entry(name, kind, value, None)
+    }
+
+    /// Create or update a secret value along with an optional description.
+    ///
+    /// Passing `description = None` preserves an existing entry's description
+    /// (and leaves a new entry without one). Passing `Some("")` clears the
+    /// description; passing `Some(text)` replaces it.
+    pub fn set_with_description(
+        &self,
+        name: &str,
+        kind: SecretKind,
+        value: String,
+        description: Option<String>,
+    ) -> Result<EntryMeta> {
+        let patch = match description {
+            Some(raw) => Some(normalize_description(Some(raw))?),
+            None => None,
+        };
+        self.set_entry(name, kind, value, patch)
+    }
+
+    /// Create or update a secret entry with explicit tri-state description control:
+    /// - `None`: preserve existing description (or `None` on create)
+    /// - `Some(None)`: explicitly clear description
+    /// - `Some(Some(text))`: set normalized description
+    pub fn set_entry(
+        &self,
+        name: &str,
+        kind: SecretKind,
+        value: String,
+        description: Option<Option<String>>,
+    ) -> Result<EntryMeta> {
         validate_name(name)?;
         if value.is_empty() {
             return Err(Error::InvalidInput("secret value must not be empty".into()));
         }
+        let normalized_desc_patch = match description {
+            Some(opt) => Some(normalize_description(opt)?),
+            None => None,
+        };
         let _mutation_lock = acquire_mutation_lock(&self.paths)?;
         let master = self.require_master()?;
         let mut manifest = self.load_manifest()?;
+        let max_tomb_rev =
+            TombstoneStore::max_revision_for_paths(&self.paths, SyncItemKind::Secret, name)?
+                .unwrap_or(0);
+        let actor = current_machine_id(&self.paths);
 
         let now = Utc::now();
         let payload = SecretPayload::from_kind_and_value(kind, value);
@@ -196,8 +251,13 @@ impl Vault {
         );
 
         let meta = if let Some(existing) = manifest.find_by_name_mut(name) {
-            // Update in place
+            // Update in place; preserve existing description unless explicitly patched.
             existing.kind = kind;
+            if let Some(new_desc) = normalized_desc_patch {
+                existing.description = new_desc;
+            }
+            existing.revision = existing.revision.max(max_tomb_rev).saturating_add(1);
+            existing.updated_by = actor;
             existing.updated_at = now;
             let id = existing.id.clone();
             let blob = encrypt_entry(&master, &id, &payload_bytes)?;
@@ -205,11 +265,19 @@ impl Vault {
             existing.clone()
         } else {
             let id = Uuid::new_v4().to_string();
+            let revision = if max_tomb_rev > 0 {
+                max_tomb_rev.saturating_add(1)
+            } else {
+                default_revision()
+            };
             let meta = EntryMeta {
                 id: id.clone(),
                 name: name.to_string(),
                 kind,
                 labels: labels_from_name(name),
+                description: normalized_desc_patch.flatten(),
+                revision,
+                updated_by: actor,
                 created_at: now,
                 updated_at: now,
             };
@@ -221,6 +289,39 @@ impl Vault {
 
         self.save_manifest(&manifest)?;
         Ok(meta)
+    }
+
+    /// Update or clear only the non-secret description of an existing entry
+    /// without modifying its ciphertext blob.
+    pub fn update_description(&self, name: &str, description: Option<String>) -> Result<EntryMeta> {
+        validate_name(name)?;
+        let normalized = normalize_description(description)?;
+        let _mutation_lock = acquire_mutation_lock(&self.paths)?;
+        let _master = self.require_master()?;
+        let mut manifest = self.load_manifest()?;
+        let max_tomb_rev =
+            TombstoneStore::max_revision_for_paths(&self.paths, SyncItemKind::Secret, name)?
+                .unwrap_or(0);
+        let actor = current_machine_id(&self.paths);
+        let existing = manifest
+            .find_by_name_mut(name)
+            .ok_or_else(|| Error::NotFound(name.to_string()))?;
+        existing.description = normalized;
+        existing.revision = existing.revision.max(max_tomb_rev).saturating_add(1);
+        existing.updated_at = Utc::now();
+        existing.updated_by = actor;
+        let updated = existing.clone();
+        self.save_manifest(&manifest)?;
+        Ok(updated)
+    }
+
+    /// Return metadata for a single secret entry (never returns plaintext).
+    pub fn describe(&self, name: &str) -> Result<EntryMeta> {
+        let manifest = self.load_manifest()?;
+        manifest
+            .find_by_name(name)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(name.to_string()))
     }
 
     pub fn get(&self, name: &str) -> Result<SecretPayload> {
@@ -261,7 +362,21 @@ impl Vault {
             private_fs().remove_private(&path)?;
         }
         self.save_manifest(&manifest)?;
+        let tombstone = TombstoneRecord {
+            kind: SyncItemKind::Secret,
+            id: meta.id,
+            name: meta.name,
+            revision: meta.revision.saturating_add(1),
+            deleted_at: Utc::now(),
+            deleted_by: current_machine_id(&self.paths),
+        };
+        TombstoneStore::record_locked(&self.paths, tombstone)?;
         Ok(())
+    }
+
+    /// Alias for [`Self::rm`].
+    pub fn remove(&self, name: &str) -> Result<()> {
+        self.rm(name)
     }
 }
 
@@ -273,7 +388,7 @@ pub struct VaultStatus {
     pub entry_count: usize,
 }
 
-fn validate_name(name: &str) -> Result<()> {
+pub(crate) fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() {
         return Err(Error::InvalidInput("name must not be empty".into()));
     }
@@ -552,5 +667,110 @@ mod tests {
         assert!(v.set("/bad", SecretKind::Blob, "x".into()).is_err());
         assert!(v.set("has space", SecretKind::Blob, "x".into()).is_err());
         assert!(v.set("ok/name_1.2-3", SecretKind::Blob, "x".into()).is_ok());
+    }
+
+    #[test]
+    fn description_preserved_on_set_and_revision_tracks_updates_and_tombstones() {
+        let (_dir, v) = temp_vault();
+        v.init("pw").unwrap();
+        let local =
+            crate::machine::LocalMachineIdentity::init_cluster(v.paths(), "dev-mac").unwrap();
+
+        let created = v
+            .set_with_description(
+                "db/prod",
+                SecretKind::Password,
+                "v1".into(),
+                Some("  Primary production DB  ".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            created.description.as_deref(),
+            Some("Primary production DB")
+        );
+        assert_eq!(created.revision, 1);
+        assert_eq!(
+            created.updated_by.as_deref(),
+            Some(local.machine_id.as_str())
+        );
+
+        // Plain `Vault::set` preserves existing description and increments revision.
+        let rotated = v.set("db/prod", SecretKind::Password, "v2".into()).unwrap();
+        assert_eq!(rotated.id, created.id);
+        assert_eq!(
+            rotated.description.as_deref(),
+            Some("Primary production DB")
+        );
+        assert_eq!(rotated.revision, 2);
+        assert_eq!(v.get("db/prod").unwrap().value(), "v2");
+
+        // `set_with_description(..., None)` also preserves description.
+        let rotated2 = v
+            .set_with_description("db/prod", SecretKind::Password, "v3".into(), None)
+            .unwrap();
+        assert_eq!(
+            rotated2.description.as_deref(),
+            Some("Primary production DB")
+        );
+        assert_eq!(rotated2.revision, 3);
+
+        // `update_description` changes metadata without altering ciphertext value.
+        let updated_desc = v
+            .update_description("db/prod", Some("Updated DB note".into()))
+            .unwrap();
+        assert_eq!(updated_desc.description.as_deref(), Some("Updated DB note"));
+        assert_eq!(updated_desc.revision, 4);
+        assert_eq!(v.get("db/prod").unwrap().value(), "v3");
+        assert_eq!(
+            v.describe("db/prod").unwrap().description.as_deref(),
+            Some("Updated DB note")
+        );
+
+        // Explicitly clear description via `update_description(..., None)`.
+        let cleared = v.update_description("db/prod", None).unwrap();
+        assert_eq!(cleared.description, None);
+        assert_eq!(cleared.revision, 5);
+
+        // Remove writes tombstone with revision = 6.
+        v.rm("db/prod").unwrap();
+        let tombs = TombstoneStore::new(v.paths().clone()).list().unwrap();
+        assert_eq!(tombs.len(), 1);
+        assert_eq!(tombs[0].kind, SyncItemKind::Secret);
+        assert_eq!(tombs[0].id, created.id);
+        assert_eq!(tombs[0].name, "db/prod");
+        assert_eq!(tombs[0].revision, 6);
+        assert_eq!(
+            tombs[0].deleted_by.as_deref(),
+            Some(local.machine_id.as_str())
+        );
+
+        // Recreating same-name secret gets revision > tombstone revision (7).
+        let recreated = v
+            .set_with_description(
+                "db/prod",
+                SecretKind::Password,
+                "v4".into(),
+                Some("Fresh secret".into()),
+            )
+            .unwrap();
+        assert_ne!(recreated.id, created.id);
+        assert_eq!(recreated.revision, 7);
+        assert_eq!(recreated.description.as_deref(), Some("Fresh secret"));
+    }
+
+    #[test]
+    fn legacy_entry_meta_json_deserializes_with_defaults() {
+        let legacy_json = r#"{
+            "id": "11111111-1111-4111-8111-111111111111",
+            "name": "legacy/key",
+            "kind": "token",
+            "labels": ["legacy", "key"],
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }"#;
+        let meta: EntryMeta = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(meta.description, None);
+        assert_eq!(meta.revision, 1);
+        assert_eq!(meta.updated_by, None);
     }
 }

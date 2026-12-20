@@ -359,6 +359,8 @@ async fn handle_method(
                             auth,
                             jumps: p.jumps,
                             options: p.options,
+                            description: None,
+                            via_machine: None,
                         })
                         .map_err(|e| RpcError::from_core(&e))?;
                     ProfileSetResult {
@@ -378,6 +380,8 @@ async fn handle_method(
                             name: p.name,
                             data,
                             labels: p.labels,
+                            description: None,
+                            via_machine: None,
                         })
                         .map_err(|e| RpcError::from_core(&e))?;
                     ProfileSetResult {
@@ -412,6 +416,8 @@ async fn handle_method(
                     auth: source.auth,
                     jumps: source.jumps,
                     options: source.options,
+                    description: source.description,
+                    via_machine: source.via_machine,
                 })
                 .map_err(|e| RpcError::from_core(&e))?;
             Ok(serde_json::to_value(ProfileSetResult {

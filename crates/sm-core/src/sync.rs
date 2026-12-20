@@ -1,0 +1,1447 @@
+//! Local sync backend configuration (`$SM_HOME/sync.json`), deterministic
+//! entry-level ciphertext incremental sync (`SyncBundle`, `export_sync_bundle`,
+//! `merge_sync_bundle`), and zero-trust AEAD envelope framing
+//! (`seal_sync_bundle`, `open_sync_bundle`).
+//!
+//! Neither export nor merge ever decrypts secret entry blobs: raw `entries/<id>.bin`
+//! ciphertext moves untouched across managed machines sharing the same vault master
+//! key, allowing background sync even while the local vault is locked.
+
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    Key, XChaCha20Poly1305, XNonce,
+};
+use chrono::{DateTime, Utc};
+use data_encoding::BASE64;
+use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+use fs_err as fs;
+use hkdf::Hkdf;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Write};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::crypto::NONCE_LEN;
+use crate::error::{Error, Result};
+use crate::machine::{current_machine_id, MachineRecord, MachineStore};
+use crate::migrate::acquire_mutation_lock;
+use crate::paths::SmPaths;
+use crate::platform::private_fs;
+use crate::profile::{profile_file_path, validate_secret_ref_name, Profile, ProfileStore};
+use crate::tombstone::{
+    merge_tombstone_lists, tombstone_version_key, SyncItemKind, TombstoneRecord, TombstoneStore,
+};
+use crate::types::{validate_description, EntryMeta};
+use crate::vault::{validate_name, Manifest};
+
+pub const SYNC_CONFIG_FORMAT_VERSION: u32 = 1;
+pub const SYNC_BUNDLE_FORMAT_VERSION: u32 = 1;
+pub const SYNC_ENVELOPE_MAGIC: &[u8; 8] = b"SMSYNC1\0";
+pub const SYNC_ENVELOPE_VERSION: u8 = 1;
+
+const SYNC_ENVELOPE_SALT_LEN: usize = 32;
+const SYNC_ENVELOPE_HEADER_LEN: usize =
+    SYNC_ENVELOPE_MAGIC.len() + 1 + SYNC_ENVELOPE_SALT_LEN + NONCE_LEN;
+const SYNC_ENVELOPE_TAG_LEN: usize = 16;
+const SYNC_ENVELOPE_HKDF_INFO: &[u8] = b"sm/sync/bundle-v1";
+
+/// Maximum sealed or expanded sync bundle payload size (64 MiB).
+pub const MAX_SYNC_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum individual ciphertext entry blob accepted during merge (16 MiB).
+const MAX_SYNC_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+
+fn default_sync_config_version() -> u32 {
+    SYNC_CONFIG_FORMAT_VERSION
+}
+
+fn default_sync_bundle_version() -> u32 {
+    SYNC_BUNDLE_FORMAT_VERSION
+}
+
+/// Direct peer-to-peer SSH sync configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectSyncConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional filter of peer machine names or IDs. Empty means all peers with SSH endpoints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<String>,
+}
+
+/// Encrypted Git repository store backend configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitSyncConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+/// S3-compatible object store backend configuration (credentials stored as secret refs only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct S3SyncConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Vault secret reference name for the S3 access key ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_key_secret: Option<String>,
+    /// Vault secret reference name for the S3 secret access key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_key_secret: Option<String>,
+    #[serde(default)]
+    pub path_style: bool,
+}
+
+/// Zero-trust Hub relay & blind storage backend configuration (secret ref only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubSyncConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Vault secret reference name for the Hub auth token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token_secret: Option<String>,
+}
+
+/// Local-only sync backend configuration (`$SM_HOME/sync.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncConfig {
+    #[serde(default = "default_sync_config_version")]
+    pub format_version: u32,
+    #[serde(default)]
+    pub direct: DirectSyncConfig,
+    #[serde(default)]
+    pub git: GitSyncConfig,
+    #[serde(default)]
+    pub s3: S3SyncConfig,
+    #[serde(default)]
+    pub hub: HubSyncConfig,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            format_version: SYNC_CONFIG_FORMAT_VERSION,
+            direct: DirectSyncConfig::default(),
+            git: GitSyncConfig::default(),
+            s3: S3SyncConfig::default(),
+            hub: HubSyncConfig::default(),
+        }
+    }
+}
+
+impl SyncConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.format_version != SYNC_CONFIG_FORMAT_VERSION {
+            return Err(Error::InvalidInput(format!(
+                "unsupported sync config format version: {}",
+                self.format_version
+            )));
+        }
+        if self.git.enabled
+            && self
+                .git
+                .repo_path
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err(Error::InvalidInput(
+                "git sync requires non-empty repo_path when enabled".into(),
+            ));
+        }
+        if self.s3.enabled {
+            if self
+                .s3
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err(Error::InvalidInput(
+                    "s3 sync requires non-empty endpoint when enabled".into(),
+                ));
+            }
+            if self
+                .s3
+                .bucket
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err(Error::InvalidInput(
+                    "s3 sync requires non-empty bucket when enabled".into(),
+                ));
+            }
+        }
+        if let Some(ref ak) = self.s3.access_key_secret {
+            validate_secret_ref_name(ak)?;
+        }
+        if let Some(ref sk) = self.s3.secret_key_secret {
+            validate_secret_ref_name(sk)?;
+        }
+        if self.hub.enabled
+            && self
+                .hub
+                .url
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err(Error::InvalidInput(
+                "hub sync requires non-empty url when enabled".into(),
+            ));
+        }
+        if let Some(ref token) = self.hub.auth_token_secret {
+            validate_secret_ref_name(token)?;
+        }
+        Ok(())
+    }
+
+    /// Load `$SM_HOME/sync.json`, returning [`SyncConfig::default`] when absent.
+    pub fn load(paths: &SmPaths) -> Result<Self> {
+        let path = paths.sync_config_file();
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        private_fs().validate_private_regular_file(&path)?;
+        let bytes = fs::read(&path)?;
+        let config: Self = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Internal(format!("sync config decode: {e}")))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Validate and atomically save `$SM_HOME/sync.json` with 0600 permissions.
+    pub fn save(&self, paths: &SmPaths) -> Result<()> {
+        self.validate()?;
+        let _mutation_lock = acquire_mutation_lock(paths)?;
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| Error::Internal(format!("sync config encode: {e}")))?;
+        private_fs().atomic_write_private(&paths.sync_config_file(), &bytes)
+    }
+}
+
+/// Encrypted secret entry carried inside a [`SyncBundle`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncSecretEntry {
+    pub meta: EntryMeta,
+    /// Base64-encoded raw bytes of `vault/entries/<id>.bin` (opaque ciphertext).
+    pub ciphertext_b64: String,
+}
+
+/// Entry-level encrypted snapshot exchanged across managed machines.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncBundle {
+    #[serde(default = "default_sync_bundle_version")]
+    pub format_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_machine_id: Option<String>,
+    pub exported_at: DateTime<Utc>,
+    #[serde(default)]
+    pub secrets: Vec<SyncSecretEntry>,
+    #[serde(default)]
+    pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub machines: Vec<MachineRecord>,
+    #[serde(default)]
+    pub tombstones: Vec<TombstoneRecord>,
+}
+
+/// Summary of mutations applied by [`merge_sync_bundle`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncMergeSummary {
+    pub secrets_added: usize,
+    pub secrets_updated: usize,
+    pub secrets_deleted: usize,
+    pub profiles_added: usize,
+    pub profiles_updated: usize,
+    pub profiles_deleted: usize,
+    pub machines_added: usize,
+    pub machines_updated: usize,
+    pub machines_deleted: usize,
+    pub tombstones_added: usize,
+}
+
+impl SyncMergeSummary {
+    pub fn total_changes(&self) -> usize {
+        self.secrets_added
+            + self.secrets_updated
+            + self.secrets_deleted
+            + self.profiles_added
+            + self.profiles_updated
+            + self.profiles_deleted
+            + self.machines_added
+            + self.machines_updated
+            + self.machines_deleted
+            + self.tombstones_added
+    }
+}
+
+/// Export all shared vault state (`entries/*.bin` ciphertext, `manifest.json`,
+/// `profiles/*.json`, `machines/*.json`, `tombstones.json`) into a [`SyncBundle`].
+///
+/// Works whether the vault is **locked or unlocked** because entry ciphertext
+/// blobs are copied verbatim without ever touching the master key or plaintext.
+pub fn export_sync_bundle(paths: &SmPaths) -> Result<SyncBundle> {
+    if !paths.is_initialized() {
+        return Err(Error::NotInitialized);
+    }
+    let _mutation_lock = acquire_mutation_lock(paths)?;
+
+    let manifest = Manifest::load_from(paths)?;
+    let mut secrets = Vec::with_capacity(manifest.entries.len());
+    for meta in manifest.entries {
+        let entry_path = paths.entry_path(&meta.id);
+        private_fs().validate_private_regular_file(&entry_path)?;
+        let blob = fs::read(&entry_path)?;
+        secrets.push(SyncSecretEntry {
+            meta,
+            ciphertext_b64: BASE64.encode(&blob),
+        });
+    }
+    secrets.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+
+    let mut profiles = ProfileStore::new(paths.clone()).list(None)?;
+    profiles.sort_by(|a, b| a.name().cmp(b.name()));
+
+    let mut machines = MachineStore::new(paths.clone()).list()?;
+    machines.sort_by(|a, b| a.machine_id.cmp(&b.machine_id));
+
+    let tombstones = TombstoneStore::load_all(paths)?;
+    let source_machine_id = current_machine_id(paths);
+
+    Ok(SyncBundle {
+        format_version: SYNC_BUNDLE_FORMAT_VERSION,
+        source_machine_id,
+        exported_at: Utc::now(),
+        secrets,
+        profiles,
+        machines,
+        tombstones,
+    })
+}
+
+/// Deterministic total-order version key for LWW + Tombstone resolution.
+///
+/// Order: `(revision, timestamp, is_tombstone, actor, id)`.
+/// Because every field depends solely on the item itself and not on whether it
+/// came from the local or remote side, bidirectional merges converge to the
+/// exact same state regardless of sync direction or order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct VersionKey {
+    revision: u64,
+    timestamp: DateTime<Utc>,
+    is_tombstone: bool,
+    actor: String,
+    id: String,
+}
+
+impl VersionKey {
+    fn live(revision: u64, updated_at: DateTime<Utc>, updated_by: Option<&str>, id: &str) -> Self {
+        Self {
+            revision,
+            timestamp: updated_at,
+            is_tombstone: false,
+            actor: updated_by.unwrap_or("").to_string(),
+            id: id.to_string(),
+        }
+    }
+
+    fn tombstone(t: &TombstoneRecord) -> Self {
+        Self {
+            revision: t.revision,
+            timestamp: t.deleted_at,
+            is_tombstone: true,
+            actor: t.deleted_by.as_deref().unwrap_or("").to_string(),
+            id: t.id.clone(),
+        }
+    }
+}
+
+struct DecodedRemoteSecret {
+    meta: EntryMeta,
+    blob: Vec<u8>,
+}
+
+fn validate_and_decode_bundle(bundle: &SyncBundle) -> Result<Vec<DecodedRemoteSecret>> {
+    if bundle.format_version != SYNC_BUNDLE_FORMAT_VERSION {
+        return Err(Error::InvalidInput(format!(
+            "unsupported sync bundle format version: {}",
+            bundle.format_version
+        )));
+    }
+    let mut decoded_secrets = Vec::with_capacity(bundle.secrets.len());
+    for entry in &bundle.secrets {
+        validate_name(&entry.meta.name)?;
+        if Uuid::parse_str(&entry.meta.id).is_err() {
+            return Err(Error::InvalidInput(format!(
+                "invalid secret entry id in sync bundle: {}",
+                entry.meta.id
+            )));
+        }
+        if entry.meta.revision == 0 {
+            return Err(Error::InvalidInput(format!(
+                "invalid secret revision 0 for '{}'",
+                entry.meta.name
+            )));
+        }
+        validate_description(entry.meta.description.as_deref())?;
+        let blob = BASE64
+            .decode(entry.ciphertext_b64.as_bytes())
+            .map_err(|_| {
+                Error::InvalidInput("invalid base64 secret ciphertext in sync bundle".into())
+            })?;
+        if blob.len() < 1 + NONCE_LEN + 16 || blob.len() > MAX_SYNC_ENTRY_BYTES || blob[0] != 1 {
+            return Err(Error::InvalidInput(format!(
+                "invalid secret ciphertext blob for '{}'",
+                entry.meta.name
+            )));
+        }
+        decoded_secrets.push(DecodedRemoteSecret {
+            meta: entry.meta.clone(),
+            blob,
+        });
+    }
+    for profile in &bundle.profiles {
+        profile.validate()?;
+        if profile.id().trim().is_empty() {
+            return Err(Error::InvalidInput(
+                "profile id must not be empty in sync bundle".into(),
+            ));
+        }
+    }
+    for machine in &bundle.machines {
+        machine.validate()?;
+    }
+    for tomb in &bundle.tombstones {
+        tomb.validate()?;
+    }
+    Ok(decoded_secrets)
+}
+
+/// Deterministically merge a remote [`SyncBundle`] into the local vault under
+/// `acquire_mutation_lock`.
+///
+/// Works whether the vault is locked or unlocked. Preserves the uniqueness
+/// invariants (`manifest.entries` unique by both `name` and `id`, with 1:1
+/// correspondence to `vault/entries/<id>.bin` files) so subsequent vault reads
+/// and `migrate::export_package` snapshots remain strictly valid.
+pub fn merge_sync_bundle(paths: &SmPaths, bundle: &SyncBundle) -> Result<SyncMergeSummary> {
+    if !paths.is_initialized() {
+        return Err(Error::NotInitialized);
+    }
+    let remote_secrets = validate_and_decode_bundle(bundle)?;
+
+    let _mutation_lock = acquire_mutation_lock(paths)?;
+    let mut summary = SyncMergeSummary::default();
+
+    // 1. Merge tombstones (union by `(kind, id)`, keeping highest version).
+    let local_tombstones = TombstoneStore::load_all(paths)?;
+    let merged_tombstones = merge_tombstone_lists(&local_tombstones, &bundle.tombstones);
+    let local_tomb_map: HashMap<(SyncItemKind, String), &TombstoneRecord> = local_tombstones
+        .iter()
+        .map(|t| ((t.kind, t.id.clone()), t))
+        .collect();
+    for tomb in &merged_tombstones {
+        match local_tomb_map.get(&(tomb.kind, tomb.id.clone())) {
+            None => summary.tombstones_added += 1,
+            Some(prev) if tombstone_version_key(tomb) > tombstone_version_key(prev) => {
+                summary.tombstones_added += 1;
+            }
+            _ => {}
+        }
+    }
+
+    // Index merged tombstones for O(1) lookup by `(kind, id)` and `(kind, name)`.
+    let mut tomb_by_id: HashMap<(SyncItemKind, String), VersionKey> = HashMap::new();
+    let mut tomb_by_name: HashMap<(SyncItemKind, String), VersionKey> = HashMap::new();
+    for tomb in &merged_tombstones {
+        let vk = VersionKey::tombstone(tomb);
+        tomb_by_id
+            .entry((tomb.kind, tomb.id.clone()))
+            .and_modify(|cur| {
+                if vk > *cur {
+                    *cur = vk.clone();
+                }
+            })
+            .or_insert_with(|| vk.clone());
+        tomb_by_name
+            .entry((tomb.kind, tomb.name.clone()))
+            .and_modify(|cur| {
+                if vk > *cur {
+                    *cur = vk.clone();
+                }
+            })
+            .or_insert(vk);
+    }
+
+    // 2. Merge secrets (LWW + Tombstone, preserving name & id uniqueness).
+    merge_secrets_locked(
+        paths,
+        remote_secrets,
+        &tomb_by_id,
+        &tomb_by_name,
+        &mut summary,
+    )?;
+
+    // 3. Merge profiles (LWW + Tombstone, preserving name & id uniqueness).
+    merge_profiles_locked(
+        paths,
+        &bundle.profiles,
+        &tomb_by_id,
+        &tomb_by_name,
+        &mut summary,
+    )?;
+
+    // 4. Merge managed machines (LWW + Tombstone keyed by `machine_id`).
+    merge_machines_locked(paths, &bundle.machines, &tomb_by_id, &mut summary)?;
+
+    // 5. Persist merged tombstones only if changed.
+    if merged_tombstones != local_tombstones {
+        TombstoneStore::save_all_locked(paths, &merged_tombstones)?;
+    }
+
+    Ok(summary)
+}
+
+struct SecretCandidate {
+    meta: EntryMeta,
+    /// `Some(blob)` if this candidate comes from the incoming bundle; `None` if already on disk.
+    remote_blob: Option<Vec<u8>>,
+}
+
+impl SecretCandidate {
+    fn version_key(&self) -> VersionKey {
+        VersionKey::live(
+            self.meta.revision,
+            self.meta.updated_at,
+            self.meta.updated_by.as_deref(),
+            &self.meta.id,
+        )
+    }
+}
+
+fn merge_secrets_locked(
+    paths: &SmPaths,
+    remote_secrets: Vec<DecodedRemoteSecret>,
+    tomb_by_id: &HashMap<(SyncItemKind, String), VersionKey>,
+    tomb_by_name: &HashMap<(SyncItemKind, String), VersionKey>,
+    summary: &mut SyncMergeSummary,
+) -> Result<()> {
+    let mut manifest = Manifest::load_from(paths)?;
+    let local_entries = manifest.entries.clone();
+    let local_by_name: HashMap<String, EntryMeta> = local_entries
+        .iter()
+        .map(|e| (e.name.clone(), e.clone()))
+        .collect();
+
+    // Phase A: deduplicate by `id`, keeping highest VersionKey (local wins ties).
+    let mut by_id: BTreeMap<String, SecretCandidate> = BTreeMap::new();
+    for meta in &local_entries {
+        by_id.insert(
+            meta.id.clone(),
+            SecretCandidate {
+                meta: meta.clone(),
+                remote_blob: None,
+            },
+        );
+    }
+    for remote in remote_secrets {
+        let candidate = SecretCandidate {
+            meta: remote.meta,
+            remote_blob: Some(remote.blob),
+        };
+        let replace = match by_id.get(&candidate.meta.id) {
+            None => true,
+            Some(existing) => candidate.version_key() > existing.version_key(),
+        };
+        if replace {
+            by_id.insert(candidate.meta.id.clone(), candidate);
+        }
+    }
+
+    // Eliminate ids killed by a matching `(Secret, id)` tombstone.
+    by_id.retain(
+        |id, cand| match tomb_by_id.get(&(SyncItemKind::Secret, id.clone())) {
+            Some(tomb_vk) => cand.version_key() > *tomb_vk,
+            None => true,
+        },
+    );
+
+    // Phase B: resolve same-name conflicts across distinct ids, keeping highest VersionKey.
+    let mut by_name: BTreeMap<String, SecretCandidate> = BTreeMap::new();
+    for cand in by_id.into_values() {
+        let name = cand.meta.name.clone();
+        let replace = match by_name.get(&name) {
+            None => true,
+            Some(existing) => {
+                let ck = cand.version_key();
+                let ek = existing.version_key();
+                ck > ek
+                    || (ck == ek && existing.remote_blob.is_some() && cand.remote_blob.is_none())
+            }
+        };
+        if replace {
+            by_name.insert(name, cand);
+        }
+    }
+
+    // Eliminate names suppressed by a higher-version `(Secret, name)` tombstone.
+    by_name.retain(
+        |name, cand| match tomb_by_name.get(&(SyncItemKind::Secret, name.clone())) {
+            Some(tomb_vk) => cand.version_key() > *tomb_vk,
+            None => true,
+        },
+    );
+
+    // Phase C: apply changes (write new/updated `.bin` first, then `manifest.json`, then remove obsolete `.bin`).
+    let mut winning_ids: HashSet<String> = HashSet::with_capacity(by_name.len());
+    let mut next_entries: Vec<EntryMeta> = Vec::with_capacity(by_name.len());
+    let mut changed = false;
+
+    for (name, cand) in by_name {
+        winning_ids.insert(cand.meta.id.clone());
+        match local_by_name.get(&name) {
+            None => {
+                if let Some(blob) = &cand.remote_blob {
+                    private_fs().atomic_write_private(&paths.entry_path(&cand.meta.id), blob)?;
+                }
+                summary.secrets_added += 1;
+                changed = true;
+            }
+            Some(prev) => {
+                if cand.remote_blob.is_some() {
+                    if let Some(blob) = &cand.remote_blob {
+                        private_fs()
+                            .atomic_write_private(&paths.entry_path(&cand.meta.id), blob)?;
+                    }
+                    summary.secrets_updated += 1;
+                    changed = true;
+                } else if prev != &cand.meta {
+                    summary.secrets_updated += 1;
+                    changed = true;
+                }
+            }
+        }
+        next_entries.push(cand.meta);
+    }
+
+    for local_name in local_by_name.keys() {
+        if !next_entries.iter().any(|e| &e.name == local_name) {
+            summary.secrets_deleted += 1;
+            changed = true;
+        }
+    }
+
+    if changed {
+        next_entries.sort_by(|a, b| a.name.cmp(&b.name));
+        manifest.entries = next_entries;
+        manifest.save_to(paths)?;
+
+        // Clean up `.bin` files belonging to deleted or defeated local entries.
+        for prev in &local_entries {
+            if !winning_ids.contains(&prev.id) {
+                let old_path = paths.entry_path(&prev.id);
+                if old_path.is_file() {
+                    private_fs().remove_private(&old_path)?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+struct ProfileCandidate {
+    profile: Profile,
+    from_remote: bool,
+}
+
+impl ProfileCandidate {
+    fn version_key(&self) -> VersionKey {
+        VersionKey::live(
+            self.profile.revision(),
+            self.profile.updated_at(),
+            self.profile.updated_by(),
+            self.profile.id(),
+        )
+    }
+}
+
+fn merge_profiles_locked(
+    paths: &SmPaths,
+    remote_profiles: &[Profile],
+    tomb_by_id: &HashMap<(SyncItemKind, String), VersionKey>,
+    tomb_by_name: &HashMap<(SyncItemKind, String), VersionKey>,
+    summary: &mut SyncMergeSummary,
+) -> Result<()> {
+    let store = ProfileStore::new(paths.clone());
+    let local_profiles = store.list(None)?;
+    let local_by_name: HashMap<String, Profile> = local_profiles
+        .iter()
+        .map(|p| (p.name().to_string(), p.clone()))
+        .collect();
+
+    // Phase A: deduplicate by `id`.
+    let mut by_id: BTreeMap<String, ProfileCandidate> = BTreeMap::new();
+    for p in &local_profiles {
+        by_id.insert(
+            p.id().to_string(),
+            ProfileCandidate {
+                profile: p.clone(),
+                from_remote: false,
+            },
+        );
+    }
+    for p in remote_profiles {
+        let cand = ProfileCandidate {
+            profile: p.clone(),
+            from_remote: true,
+        };
+        let replace = match by_id.get(p.id()) {
+            None => true,
+            Some(existing) => cand.version_key() > existing.version_key(),
+        };
+        if replace {
+            by_id.insert(p.id().to_string(), cand);
+        }
+    }
+    by_id.retain(
+        |id, cand| match tomb_by_id.get(&(SyncItemKind::Profile, id.clone())) {
+            Some(tomb_vk) => cand.version_key() > *tomb_vk,
+            None => true,
+        },
+    );
+
+    // Phase B: resolve same-name conflicts and name-scoped tombstones.
+    let mut by_name: BTreeMap<String, ProfileCandidate> = BTreeMap::new();
+    for cand in by_id.into_values() {
+        let name = cand.profile.name().to_string();
+        let replace = match by_name.get(&name) {
+            None => true,
+            Some(existing) => {
+                let ck = cand.version_key();
+                let ek = existing.version_key();
+                ck > ek || (ck == ek && existing.from_remote && !cand.from_remote)
+            }
+        };
+        if replace {
+            by_name.insert(name, cand);
+        }
+    }
+    by_name.retain(
+        |name, cand| match tomb_by_name.get(&(SyncItemKind::Profile, name.clone())) {
+            Some(tomb_vk) => cand.version_key() > *tomb_vk,
+            None => true,
+        },
+    );
+
+    // Phase C: apply writes and deletions.
+    for (name, cand) in &by_name {
+        match local_by_name.get(name) {
+            None => {
+                ProfileStore::write_profile_locked(paths, &cand.profile)?;
+                summary.profiles_added += 1;
+            }
+            Some(prev) => {
+                if cand.from_remote && prev != &cand.profile {
+                    ProfileStore::write_profile_locked(paths, &cand.profile)?;
+                    summary.profiles_updated += 1;
+                }
+            }
+        }
+    }
+
+    for local_name in local_by_name.keys() {
+        if !by_name.contains_key(local_name) {
+            let path = profile_file_path(paths, local_name);
+            if path.is_file() {
+                private_fs().remove_private(&path)?;
+            }
+            summary.profiles_deleted += 1;
+        }
+    }
+
+    Ok(())
+}
+
+struct MachineCandidate {
+    record: MachineRecord,
+    from_remote: bool,
+}
+
+impl MachineCandidate {
+    fn version_key(&self) -> VersionKey {
+        VersionKey::live(
+            self.record.revision,
+            self.record.updated_at,
+            self.record.updated_by.as_deref(),
+            &self.record.machine_id,
+        )
+    }
+}
+
+fn merge_machines_locked(
+    paths: &SmPaths,
+    remote_machines: &[MachineRecord],
+    tomb_by_id: &HashMap<(SyncItemKind, String), VersionKey>,
+    summary: &mut SyncMergeSummary,
+) -> Result<()> {
+    let store = MachineStore::new(paths.clone());
+    let local_machines = store.list()?;
+    let local_by_id: HashMap<String, MachineRecord> = local_machines
+        .iter()
+        .map(|m| (m.machine_id.clone(), m.clone()))
+        .collect();
+
+    let mut by_id: BTreeMap<String, MachineCandidate> = BTreeMap::new();
+    for m in &local_machines {
+        by_id.insert(
+            m.machine_id.clone(),
+            MachineCandidate {
+                record: m.clone(),
+                from_remote: false,
+            },
+        );
+    }
+    for m in remote_machines {
+        let cand = MachineCandidate {
+            record: m.clone(),
+            from_remote: true,
+        };
+        let replace = match by_id.get(&m.machine_id) {
+            None => true,
+            Some(existing) => cand.version_key() > existing.version_key(),
+        };
+        if replace {
+            by_id.insert(m.machine_id.clone(), cand);
+        }
+    }
+
+    by_id.retain(
+        |id, cand| match tomb_by_id.get(&(SyncItemKind::Machine, id.clone())) {
+            Some(tomb_vk) => cand.version_key() > *tomb_vk,
+            None => true,
+        },
+    );
+
+    for (id, cand) in &by_id {
+        match local_by_id.get(id) {
+            None => {
+                MachineStore::write_record_locked(paths, &cand.record)?;
+                summary.machines_added += 1;
+            }
+            Some(prev) => {
+                if cand.from_remote && prev != &cand.record {
+                    MachineStore::write_record_locked(paths, &cand.record)?;
+                    summary.machines_updated += 1;
+                }
+            }
+        }
+    }
+
+    for local_id in local_by_id.keys() {
+        if !by_id.contains_key(local_id) {
+            let path = paths.machine_record_path(local_id);
+            if path.is_file() {
+                private_fs().remove_private(&path)?;
+            }
+            summary.machines_deleted += 1;
+        }
+    }
+
+    Ok(())
+}
+
+/// Compress and encrypt a [`SyncBundle`] using the shared 256-bit `cluster_key`.
+///
+/// Binary envelope layout:
+/// `MAGIC ("SMSYNC1\0", 8B) || VERSION (1u8) || SALT (32B) || NONCE (24B) || AEAD_CT`
+/// where the encryption key is derived via `HKDF-SHA256(salt, cluster_key, "sm/sync/bundle-v1")`,
+/// the entire 65-byte header is bound as AAD, and the payload is gzip-compressed JSON.
+pub fn seal_sync_bundle(bundle: &SyncBundle, cluster_key: &[u8; 32]) -> Result<Vec<u8>> {
+    let json = serde_json::to_vec(bundle)
+        .map_err(|e| Error::Internal(format!("sync bundle encode: {e}")))?;
+    if json.len() > MAX_SYNC_BUNDLE_BYTES {
+        return Err(Error::InvalidInput(
+            "sync bundle exceeds maximum allowed size".into(),
+        ));
+    }
+
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&json)
+        .map_err(|e| Error::Internal(format!("sync bundle gzip write: {e}")))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| Error::Internal(format!("sync bundle gzip finish: {e}")))?;
+
+    let mut salt = [0u8; SYNC_ENVELOPE_SALT_LEN];
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rand::thread_rng().fill_bytes(&mut salt);
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+
+    let mut header = Vec::with_capacity(SYNC_ENVELOPE_HEADER_LEN);
+    header.extend_from_slice(SYNC_ENVELOPE_MAGIC);
+    header.push(SYNC_ENVELOPE_VERSION);
+    header.extend_from_slice(&salt);
+    header.extend_from_slice(&nonce_bytes);
+    debug_assert_eq!(header.len(), SYNC_ENVELOPE_HEADER_LEN);
+
+    let derived = derive_sync_key(cluster_key, &salt)?;
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(&*derived));
+    let nonce = XNonce::from_slice(&nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: &compressed,
+                aad: &header,
+            },
+        )
+        .map_err(|_| Error::Crypto("sync bundle encrypt failed".into()))?;
+
+    let mut out = Vec::with_capacity(header.len() + ciphertext.len());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&ciphertext);
+    if out.len() > MAX_SYNC_BUNDLE_BYTES {
+        return Err(Error::InvalidInput(
+            "sealed sync bundle exceeds maximum allowed size".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Authenticate, decrypt, decompress, and deserialize a sealed [`SyncBundle`].
+pub fn open_sync_bundle(bytes: &[u8], cluster_key: &[u8; 32]) -> Result<SyncBundle> {
+    if bytes.len() < SYNC_ENVELOPE_HEADER_LEN + SYNC_ENVELOPE_TAG_LEN {
+        return Err(Error::Crypto("sync bundle envelope is too short".into()));
+    }
+    if bytes.len() > MAX_SYNC_BUNDLE_BYTES {
+        return Err(Error::InvalidInput(
+            "sealed sync bundle exceeds maximum allowed size".into(),
+        ));
+    }
+    if &bytes[..SYNC_ENVELOPE_MAGIC.len()] != SYNC_ENVELOPE_MAGIC {
+        return Err(Error::InvalidInput("invalid sync bundle magic".into()));
+    }
+    let version = bytes[SYNC_ENVELOPE_MAGIC.len()];
+    if version != SYNC_ENVELOPE_VERSION {
+        return Err(Error::InvalidInput(format!(
+            "unsupported sync bundle envelope version: {version}"
+        )));
+    }
+
+    let header = &bytes[..SYNC_ENVELOPE_HEADER_LEN];
+    let salt_start = SYNC_ENVELOPE_MAGIC.len() + 1;
+    let salt_end = salt_start + SYNC_ENVELOPE_SALT_LEN;
+    let salt = &bytes[salt_start..salt_end];
+    let nonce_bytes = &bytes[salt_end..SYNC_ENVELOPE_HEADER_LEN];
+    let ciphertext = &bytes[SYNC_ENVELOPE_HEADER_LEN..];
+
+    let derived = derive_sync_key(cluster_key, salt)?;
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(&*derived));
+    let nonce = XNonce::from_slice(nonce_bytes);
+    let compressed = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad: header,
+            },
+        )
+        .map_err(|_| Error::Crypto("sync bundle decrypt failed".into()))?;
+
+    let decoder = GzDecoder::new(compressed.as_slice());
+    let mut limited = decoder.take((MAX_SYNC_BUNDLE_BYTES as u64) + 1);
+    let mut json = Vec::new();
+    limited
+        .read_to_end(&mut json)
+        .map_err(|e| Error::Crypto(format!("sync bundle gzip decode: {e}")))?;
+    if json.len() > MAX_SYNC_BUNDLE_BYTES {
+        return Err(Error::InvalidInput(
+            "expanded sync bundle exceeds maximum allowed size".into(),
+        ));
+    }
+
+    let bundle: SyncBundle = serde_json::from_slice(&json)
+        .map_err(|e| Error::InvalidInput(format!("sync bundle json decode: {e}")))?;
+    if bundle.format_version != SYNC_BUNDLE_FORMAT_VERSION {
+        return Err(Error::InvalidInput(format!(
+            "unsupported sync bundle format version: {}",
+            bundle.format_version
+        )));
+    }
+    Ok(bundle)
+}
+
+fn derive_sync_key(cluster_key: &[u8; 32], salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    let hkdf = Hkdf::<Sha256>::new(Some(salt), cluster_key);
+    let mut derived = Zeroizing::new([0u8; 32]);
+    hkdf.expand(SYNC_ENVELOPE_HKDF_INFO, &mut *derived)
+        .map_err(|_| Error::Crypto("sync key derivation failed".into()))?;
+    Ok(derived)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::{LocalMachineIdentity, MachineSshEndpoint, MachineStore};
+    use crate::migrate::{export_package, import_package, ExportOptions, MigrationKey};
+    use crate::profile::{
+        ConfigProfileInput, ProfileAuth, ProfileStore, SshOptions, SshProfileInput,
+    };
+    use crate::types::SecretKind;
+    use crate::vault::Vault;
+    use crate::workspace::{WorkspaceMode, WorkspaceStore};
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    /// Helper: create two managed peers sharing the same vault master key via
+    /// migration cloning, with distinct local `machine_id`s and shared `cluster_key`.
+    fn setup_cluster_pair() -> (
+        tempfile::TempDir,
+        SmPaths,
+        SmPaths,
+        LocalMachineIdentity,
+        LocalMachineIdentity,
+        String,
+    ) {
+        let base = tempdir().unwrap();
+        let dir_a = base.path().join("node-a");
+        let dir_b = base.path().join("node-b");
+        let pkg = base.path().join("seed.smpkg");
+
+        let paths_a = SmPaths::from_root(&dir_a);
+        let paths_b = SmPaths::from_root(&dir_b);
+
+        let vault_a = Vault::new(paths_a.clone());
+        let password = "shared-vault-password".to_string();
+        vault_a.init(&password).unwrap();
+
+        let mig_key = MigrationKey::generate();
+        export_package(&paths_a, &pkg, &mig_key, ExportOptions::default()).unwrap();
+        import_package(&pkg, &paths_b, &mig_key).unwrap();
+        Vault::new(paths_b.clone()).unlock(&password).unwrap();
+
+        let id_a = LocalMachineIdentity::init_cluster(&paths_a, "mac-a").unwrap();
+        let id_b =
+            LocalMachineIdentity::join_cluster(&paths_b, "linux-b", &id_a.cluster_key).unwrap();
+
+        (base, paths_a, paths_b, id_a, id_b, password)
+    }
+
+    #[test]
+    fn sync_config_save_load_and_validation() {
+        let dir = tempdir().unwrap();
+        let paths = SmPaths::from_root(dir.path());
+        private_fs().ensure_private_dir(paths.root()).unwrap();
+
+        assert_eq!(SyncConfig::load(&paths).unwrap(), SyncConfig::default());
+
+        let cfg = SyncConfig {
+            format_version: SYNC_CONFIG_FORMAT_VERSION,
+            direct: DirectSyncConfig {
+                enabled: true,
+                peers: vec!["linux-b".into()],
+            },
+            git: GitSyncConfig {
+                enabled: true,
+                repo_path: Some("/tmp/sm-sync-repo".into()),
+                remote: Some("origin".into()),
+                branch: Some("main".into()),
+            },
+            s3: S3SyncConfig {
+                enabled: true,
+                endpoint: Some("https://s3.example.com".into()),
+                region: Some("us-east-1".into()),
+                bucket: Some("my-sm-vault".into()),
+                prefix: Some("cluster-1/".into()),
+                access_key_secret: Some("s3/access_key".into()),
+                secret_key_secret: Some("s3/secret_key".into()),
+                path_style: true,
+            },
+            hub: HubSyncConfig {
+                enabled: true,
+                url: Some("https://hub.example.com".into()),
+                auth_token_secret: Some("hub/auth_token".into()),
+            },
+        };
+        cfg.save(&paths).unwrap();
+        assert_eq!(SyncConfig::load(&paths).unwrap(), cfg);
+
+        // Enabled S3 without bucket fails validation.
+        let mut bad = cfg.clone();
+        bad.s3.bucket = None;
+        assert!(matches!(bad.save(&paths), Err(Error::InvalidInput(_))));
+
+        // Invalid secret ref name fails validation.
+        let mut bad_ref = cfg;
+        bad_ref.hub.auth_token_secret = Some("bad secret with spaces".into());
+        assert!(matches!(bad_ref.save(&paths), Err(Error::InvalidInput(_))));
+    }
+
+    #[test]
+    fn bidirectional_sync_converges_and_works_while_locked() {
+        let (base, paths_a, paths_b, id_a, id_b, password) = setup_cluster_pair();
+        let vault_a = Vault::new(paths_a.clone());
+        let vault_b = Vault::new(paths_b.clone());
+        let prof_a = ProfileStore::new(paths_a.clone());
+        let prof_b = ProfileStore::new(paths_b.clone());
+        let mach_a = MachineStore::new(paths_a.clone());
+        let mach_b = MachineStore::new(paths_b.clone());
+
+        // Local-only workspaces differ on A and B and must remain untouched by sync.
+        let ws_a_dir = base.path().join("ws-a");
+        let ws_b_dir = base.path().join("ws-b");
+        fs::create_dir_all(&ws_a_dir).unwrap();
+        fs::create_dir_all(&ws_b_dir).unwrap();
+        WorkspaceStore::new(paths_a.clone())
+            .add("only-a", &ws_a_dir, WorkspaceMode::WorkspaceDev, None)
+            .unwrap();
+        WorkspaceStore::new(paths_b.clone())
+            .add("only-b", &ws_b_dir, WorkspaceMode::Readonly, None)
+            .unwrap();
+
+        // Populate distinct secrets, profiles, and machine records on both nodes.
+        vault_a
+            .set_with_description(
+                "api/alpha",
+                SecretKind::Token,
+                "secret-alpha-plaintext".into(),
+                Some("Alpha token from A".into()),
+            )
+            .unwrap();
+        vault_b
+            .set_with_description(
+                "api/beta",
+                SecretKind::Token,
+                "secret-beta-plaintext".into(),
+                Some("Beta token from B".into()),
+            )
+            .unwrap();
+
+        // Concurrent same-name, different-ID secret conflict!
+        let conflict_a = vault_a
+            .set_with_description(
+                "shared/conflict",
+                SecretKind::Password,
+                "val-from-a".into(),
+                Some("Created on A".into()),
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let conflict_b = vault_b
+            .set_with_description(
+                "shared/conflict",
+                SecretKind::Password,
+                "val-from-b".into(),
+                Some("Created later on B".into()),
+            )
+            .unwrap();
+        assert_ne!(conflict_a.id, conflict_b.id);
+
+        prof_a
+            .set_ssh(SshProfileInput {
+                name: "ext-prod".into(),
+                host: "10.0.1.10".into(),
+                port: 22,
+                user: "deploy".into(),
+                auth: ProfileAuth::Password {
+                    secret: "api/alpha".into(),
+                },
+                jumps: vec![],
+                options: SshOptions::default(),
+                description: Some("External prod server".into()),
+                via_machine: Some("mac-a".into()),
+            })
+            .unwrap();
+        prof_b
+            .set_config(ConfigProfileInput {
+                name: "llm/default".into(),
+                data: json!({"model": "v1", "api_key": {"$secret": "api/beta"}}),
+                labels: vec!["llm".into()],
+                description: Some("Default LLM config".into()),
+                via_machine: None,
+            })
+            .unwrap();
+
+        mach_a
+            .upsert(
+                id_a.to_machine_record(
+                    Some("Node A".into()),
+                    Some(MachineSshEndpoint {
+                        host: "100.64.0.1".into(),
+                        port: 22,
+                        user: "alice".into(),
+                        auth: None,
+                        jumps: vec![],
+                        remote_sm_bin: None,
+                    }),
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        mach_b
+            .upsert(
+                id_b.to_machine_record(Some("Node B".into()), None, true)
+                    .unwrap(),
+            )
+            .unwrap();
+
+        // Lock node B before syncing: export + merge must succeed without master key!
+        vault_b.lock().unwrap();
+        assert!(!vault_b.is_unlocked());
+
+        let bundle_a = export_sync_bundle(&paths_a).unwrap();
+        let bundle_b = export_sync_bundle(&paths_b).unwrap();
+
+        // SyncBundle JSON never leaks secret plaintext.
+        let bundle_a_json = serde_json::to_string(&bundle_a).unwrap();
+        assert!(!bundle_a_json.contains("secret-alpha-plaintext"));
+        assert!(!bundle_a_json.contains("val-from-a"));
+
+        // Merge in both directions.
+        let sum_b = merge_sync_bundle(&paths_b, &bundle_a).unwrap();
+        let sum_a = merge_sync_bundle(&paths_a, &bundle_b).unwrap();
+        assert_eq!(sum_b.secrets_added, 1); // api/alpha
+        assert_eq!(sum_b.secrets_updated, 0); // conflict_b won locally on B
+        assert_eq!(sum_b.profiles_added, 1);
+        assert_eq!(sum_b.machines_added, 1);
+
+        assert_eq!(sum_a.secrets_added, 1); // api/beta
+        assert_eq!(sum_a.secrets_updated, 1); // conflict_b replaced conflict_a on A
+        assert_eq!(sum_a.profiles_added, 1);
+        assert_eq!(sum_a.machines_added, 1);
+
+        // Defeated entry's old `.bin` file was cleaned up on A (no orphan `.bin`).
+        assert!(!paths_a.entry_path(&conflict_a.id).exists());
+        assert!(paths_a.entry_path(&conflict_b.id).is_file());
+
+        // Unlock B and verify both sides converged to exact same entries, values, profiles, machines.
+        vault_b.unlock(&password).unwrap();
+        assert_eq!(vault_a.list().unwrap(), vault_b.list().unwrap());
+        assert_eq!(
+            vault_a.get("api/alpha").unwrap().value(),
+            "secret-alpha-plaintext"
+        );
+        assert_eq!(
+            vault_b.get("api/alpha").unwrap().value(),
+            "secret-alpha-plaintext"
+        );
+        assert_eq!(
+            vault_a.get("api/beta").unwrap().value(),
+            "secret-beta-plaintext"
+        );
+        assert_eq!(
+            vault_b.get("api/beta").unwrap().value(),
+            "secret-beta-plaintext"
+        );
+        assert_eq!(
+            vault_a.get("shared/conflict").unwrap().value(),
+            "val-from-b"
+        );
+        assert_eq!(
+            vault_b.get("shared/conflict").unwrap().value(),
+            "val-from-b"
+        );
+        assert_eq!(
+            vault_a
+                .describe("shared/conflict")
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("Created later on B")
+        );
+        assert_eq!(prof_a.list(None).unwrap(), prof_b.list(None).unwrap());
+        assert_eq!(mach_a.list().unwrap(), mach_b.list().unwrap());
+
+        // Local-only state was never overwritten.
+        assert_eq!(
+            LocalMachineIdentity::load(&paths_a).unwrap().machine_id,
+            id_a.machine_id
+        );
+        assert_eq!(
+            LocalMachineIdentity::load(&paths_b).unwrap().machine_id,
+            id_b.machine_id
+        );
+        assert_eq!(
+            WorkspaceStore::new(paths_a.clone()).list().unwrap()[0].name,
+            "only-a"
+        );
+        assert_eq!(
+            WorkspaceStore::new(paths_b.clone()).list().unwrap()[0].name,
+            "only-b"
+        );
+
+        // Second round of sync is completely idempotent (zero changes).
+        let bundle_a2 = export_sync_bundle(&paths_a).unwrap();
+        let bundle_b2 = export_sync_bundle(&paths_b).unwrap();
+        assert_eq!(
+            merge_sync_bundle(&paths_b, &bundle_a2)
+                .unwrap()
+                .total_changes(),
+            0
+        );
+        assert_eq!(
+            merge_sync_bundle(&paths_a, &bundle_b2)
+                .unwrap()
+                .total_changes(),
+            0
+        );
+
+        // Merged vault passes strict migration package v2 export/import checks!
+        let mig_pkg = base.path().join("after-merge.smpkg");
+        let mig_key = MigrationKey::generate();
+        let migrated_target = SmPaths::from_root(base.path().join("migrated"));
+        export_package(&paths_a, &mig_pkg, &mig_key, ExportOptions::default()).unwrap();
+        import_package(&mig_pkg, &migrated_target, &mig_key).unwrap();
+        let mig_vault = Vault::new(migrated_target);
+        mig_vault.unlock(&password).unwrap();
+        assert_eq!(
+            mig_vault.get("shared/conflict").unwrap().value(),
+            "val-from-b"
+        );
+    }
+
+    #[test]
+    fn tombstone_prevents_resurrection_and_recreate_supersedes_tombstone() {
+        let (_base, paths_a, paths_b, _id_a, _id_b, _password) = setup_cluster_pair();
+        let vault_a = Vault::new(paths_a.clone());
+        let vault_b = Vault::new(paths_b.clone());
+
+        // Step 1: A creates `ephemeral` (rev=1), syncs to B.
+        vault_a
+            .set("ephemeral", SecretKind::Token, "v1".into())
+            .unwrap();
+        let stale_bundle_v1 = export_sync_bundle(&paths_a).unwrap();
+        merge_sync_bundle(&paths_b, &stale_bundle_v1).unwrap();
+        assert_eq!(vault_b.get("ephemeral").unwrap().value(), "v1");
+
+        // Step 2: A deletes `ephemeral` (tombstone rev=2), syncs to B -> B deletes it.
+        vault_a.rm("ephemeral").unwrap();
+        let delete_bundle = export_sync_bundle(&paths_a).unwrap();
+        let del_summary = merge_sync_bundle(&paths_b, &delete_bundle).unwrap();
+        assert_eq!(del_summary.secrets_deleted, 1);
+        assert!(matches!(vault_b.get("ephemeral"), Err(Error::NotFound(_))));
+
+        // Step 3: Stale peer replays old bundle containing `ephemeral` (rev=1).
+        // Tombstone (rev=2) must prevent resurrection on both A and B!
+        let replay_b = merge_sync_bundle(&paths_b, &stale_bundle_v1).unwrap();
+        assert_eq!(replay_b.secrets_added, 0);
+        assert!(matches!(vault_b.get("ephemeral"), Err(Error::NotFound(_))));
+
+        // Step 4: A recreates `ephemeral` (rev=3 > tombstone rev=2), syncs to B -> B accepts new entry!
+        let recreated = vault_a
+            .set_with_description(
+                "ephemeral",
+                SecretKind::Token,
+                "v2-reborn".into(),
+                Some("Reborn after delete".into()),
+            )
+            .unwrap();
+        assert_eq!(recreated.revision, 3);
+        let reborn_bundle = export_sync_bundle(&paths_a).unwrap();
+        let reborn_sum = merge_sync_bundle(&paths_b, &reborn_bundle).unwrap();
+        assert_eq!(reborn_sum.secrets_added, 1);
+        assert_eq!(vault_b.get("ephemeral").unwrap().value(), "v2-reborn");
+        assert_eq!(
+            vault_b
+                .describe("ephemeral")
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("Reborn after delete")
+        );
+    }
+
+    #[test]
+    fn seal_and_open_sync_bundle_roundtrip_and_rejects_tamper_or_wrong_key() {
+        let (_base, paths_a, _paths_b, id_a, _id_b, _password) = setup_cluster_pair();
+        let vault_a = Vault::new(paths_a.clone());
+        vault_a
+            .set_with_description(
+                "secret/sealed",
+                SecretKind::Token,
+                "top-secret-plaintext".into(),
+                Some("Distinctive note string".into()),
+            )
+            .unwrap();
+
+        let bundle = export_sync_bundle(&paths_a).unwrap();
+        let key = id_a.cluster_key_bytes().unwrap();
+        let sealed = seal_sync_bundle(&bundle, &key).unwrap();
+
+        // Starts with SMSYNC1\0 magic and leaks neither plaintext nor metadata notes.
+        assert_eq!(&sealed[..8], SYNC_ENVELOPE_MAGIC);
+        let sealed_lossy = String::from_utf8_lossy(&sealed);
+        assert!(!sealed_lossy.contains("top-secret-plaintext"));
+        assert!(!sealed_lossy.contains("Distinctive note string"));
+        assert!(!sealed_lossy.contains("secret/sealed"));
+
+        // Valid open recovers exact bundle.
+        let opened = open_sync_bundle(&sealed, &key).unwrap();
+        assert_eq!(opened, bundle);
+
+        // Wrong key is rejected.
+        let mut wrong_key = *key;
+        wrong_key[0] ^= 0xff;
+        assert!(matches!(
+            open_sync_bundle(&sealed, &wrong_key),
+            Err(Error::Crypto(_))
+        ));
+
+        // Tampering with header (salt / nonce) is rejected by AAD authentication.
+        let mut salt_tampered = sealed.clone();
+        salt_tampered[10] ^= 0x01;
+        assert!(matches!(
+            open_sync_bundle(&salt_tampered, &key),
+            Err(Error::Crypto(_))
+        ));
+
+        let mut nonce_tampered = sealed.clone();
+        nonce_tampered[SYNC_ENVELOPE_HEADER_LEN - 1] ^= 0x80;
+        assert!(matches!(
+            open_sync_bundle(&nonce_tampered, &key),
+            Err(Error::Crypto(_))
+        ));
+
+        // Tampering with ciphertext/tag is rejected.
+        let mut ct_tampered = sealed.clone();
+        let last = ct_tampered.len() - 1;
+        ct_tampered[last] ^= 0x01;
+        assert!(matches!(
+            open_sync_bundle(&ct_tampered, &key),
+            Err(Error::Crypto(_))
+        ));
+
+        // Truncated or bad magic is rejected.
+        assert!(open_sync_bundle(&sealed[..sealed.len() - 1], &key).is_err());
+        let mut bad_magic = sealed;
+        bad_magic[0] = b'X';
+        assert!(open_sync_bundle(&bad_magic, &key).is_err());
+    }
+}

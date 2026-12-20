@@ -14,11 +14,13 @@ use uuid::Uuid;
 
 use crate::crypto::MasterWrap;
 use crate::error::{Error, Result};
+use crate::machine::MachineRecord;
 use crate::migrate::{ExportOptions, MigrationWarning, VAULT_FORMAT_VERSION};
 use crate::paths::SmPaths;
 use crate::platform::private_fs::private_fs;
 use crate::policy::Policy;
 use crate::profile::Profile;
+use crate::tombstone::TombstoneFile;
 use crate::vault::Manifest;
 
 pub const CHUNK_SIZE: u64 = 1024 * 1024;
@@ -86,9 +88,15 @@ pub(crate) fn snapshot_vault(
     if options.include_audit && paths.audit_log().exists() {
         copy_required_file(&paths.audit_log(), snapshot, "vault/audit.log")?;
     }
+    if paths.tombstones_file().exists() {
+        copy_required_file(&paths.tombstones_file(), snapshot, "vault/tombstones.json")?;
+    }
     copy_required_tree(&paths.entries_dir(), snapshot, "vault/entries")?;
     if paths.profiles_dir().exists() {
         copy_required_tree(&paths.profiles_dir(), snapshot, "vault/profiles")?;
+    }
+    if paths.machines_dir().exists() {
+        copy_required_tree(&paths.machines_dir(), snapshot, "vault/machines")?;
     }
     Ok(())
 }
@@ -203,6 +211,9 @@ pub(crate) fn build_gzip_payload(snapshot: &Path, output: &Path) -> Result<GzipP
     if snapshot.join("vault/profiles").is_dir() {
         append_directory(&mut builder, "vault/profiles", &mut entry_count)?;
     }
+    if snapshot.join("vault/machines").is_dir() {
+        append_directory(&mut builder, "vault/machines", &mut entry_count)?;
+    }
 
     let mut all_files = payload_files;
     all_files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -248,6 +259,7 @@ fn collect_payload_files(snapshot: &Path) -> Result<Vec<PayloadFile>> {
         "vault/master.wrap",
         "vault/policy.json",
         "vault/audit.log",
+        "vault/tombstones.json",
     ] {
         let path = snapshot.join(relative);
         if path.exists() {
@@ -259,7 +271,7 @@ fn collect_payload_files(snapshot: &Path) -> Result<Vec<PayloadFile>> {
             });
         }
     }
-    for relative in ["vault/entries", "vault/profiles"] {
+    for relative in ["vault/entries", "vault/profiles", "vault/machines"] {
         let root = snapshot.join(relative);
         if root.is_dir() {
             collect_regular_files(&root, relative, &mut files)?;
@@ -484,7 +496,7 @@ fn allowed_path(path: &Path, is_dir: bool, mode: ArchiveMode) -> bool {
     if is_dir {
         return matches!(
             text.as_ref(),
-            "payload" | "vault" | "vault/entries" | "vault/profiles"
+            "payload" | "vault" | "vault/entries" | "vault/profiles" | "vault/machines"
         ) && (mode == ArchiveMode::V2 || text != "payload");
     }
     if mode == ArchiveMode::LegacyV1 && text == LEGACY_MARKER {
@@ -498,9 +510,13 @@ fn allowed_path(path: &Path, is_dir: bool, mode: ArchiveMode) -> bool {
         | "vault/manifest.json"
         | "vault/master.wrap"
         | "vault/policy.json"
-        | "vault/audit.log" => true,
+        | "vault/audit.log"
+        | "vault/tombstones.json" => true,
         value if value.starts_with("vault/entries/") => value.ends_with(".bin"),
         value if value.starts_with("vault/profiles/") => value.ends_with(".json"),
+        value if value.starts_with("vault/machines/") => value
+            .strip_prefix("vault/machines/")
+            .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".json")),
         _ => false,
     }
 }
@@ -690,6 +706,39 @@ pub(crate) fn validate_vault_snapshot(stage: &Path) -> Result<()> {
                 .iter()
                 .any(|reference| !secret_names.contains(reference))
             {
+                return Err(Error::UnsafeMigrationArchive);
+            }
+        }
+    }
+
+    if let Some(tombstones) = optional_json::<TombstoneFile>(&stage.join("vault/tombstones.json"))?
+    {
+        tombstones
+            .validate()
+            .map_err(|_| Error::UnsafeMigrationArchive)?;
+    }
+
+    let machines_dir = stage.join("vault/machines");
+    if machines_dir.exists() {
+        if !machines_dir.is_dir() {
+            return Err(Error::UnsafeMigrationArchive);
+        }
+        let mut machine_ids = HashSet::new();
+        for path in sorted_children(&machines_dir)? {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(Error::UnsafeMigrationArchive)?;
+            if !name.ends_with(".json") {
+                return Err(Error::UnsafeMigrationArchive);
+            }
+            private_fs().validate_private_regular_file(&path)?;
+            let record: MachineRecord = read_json(&path)?;
+            record
+                .validate()
+                .map_err(|_| Error::UnsafeMigrationArchive)?;
+            let expected_filename = format!("{}.json", record.machine_id);
+            if expected_filename != name || !machine_ids.insert(record.machine_id) {
                 return Err(Error::UnsafeMigrationArchive);
             }
         }
