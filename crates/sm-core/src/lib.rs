@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod crypto;
 pub mod error;
+pub mod hub_e2ee;
 pub mod machine;
 pub mod migrate;
 pub mod paths;
@@ -18,6 +19,14 @@ pub mod workspace;
 
 pub use audit::{append as audit_append, tail as audit_tail, AuditEvent};
 pub use error::{Error, ErrorCode, Result};
+pub use hub_e2ee::{
+    compute_hub_auth_mac, compute_hub_auth_mac_b64, ct_eq, decode_base64, derive_cluster_id,
+    encode_base64, generate_challenge_nonce, hmac_sha256, new_hub_request_id, now_rfc3339,
+    now_unix_secs, open_e2ee_frame, open_e2ee_frame_at, seal_e2ee_frame, seal_e2ee_frame_at,
+    verify_hub_auth_mac, E2eeReplayGuard, HubAuthToken, HubE2eeFrame, HUB_AUTH_TOKEN_BYTES,
+    HUB_AUTH_TOKEN_PREFIX, HUB_CHALLENGE_NONCE_LEN, HUB_E2EE_CLOCK_SKEW_SECS, HUB_E2EE_MAGIC,
+    HUB_E2EE_VERSION, HUB_REPLAY_CACHE_CAPACITY, MAX_HUB_E2EE_FRAME_BYTES,
+};
 pub use machine::{
     current_platform, decode_cluster_key, encode_cluster_key, generate_cluster_key,
     validate_machine_id, validate_machine_name, validate_machine_selector, LocalMachineIdentity,
