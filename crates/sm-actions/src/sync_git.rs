@@ -760,8 +760,13 @@ struct GitOutput {
 
 fn build_git_command() -> Command {
     let mut cmd = Command::new("git");
-    // Strip inherited Git repository overrides so operations stay strictly bound to `repo_path`.
-    cmd.env_remove("GIT_DIR")
+    // Strip inherited Git repository overrides so operations stay strictly bound to `repo_path`,
+    // and neutralize repository hooks and ext:: remote helpers.
+    cmd.arg("-c")
+        .arg("core.hooksPath=/dev/null")
+        .arg("-c")
+        .arg("protocol.ext.allow=never")
+        .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR")

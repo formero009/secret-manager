@@ -22,6 +22,7 @@ pub enum RpcErrorCode {
     PeerUnreachable,
     SyncAuthFailed,
     SyncConflict,
+    WorkspaceConflict,
 }
 
 impl RpcErrorCode {
@@ -44,6 +45,7 @@ impl RpcErrorCode {
             Self::PeerUnreachable => "peer_unreachable",
             Self::SyncAuthFailed => "sync_auth_failed",
             Self::SyncConflict => "sync_conflict",
+            Self::WorkspaceConflict => "workspace_conflict",
         }
     }
 
@@ -67,6 +69,7 @@ impl RpcErrorCode {
             Self::PeerUnreachable => -32012,
             Self::SyncAuthFailed => -32013,
             Self::SyncConflict => -32014,
+            Self::WorkspaceConflict => -32015,
         }
     }
 
@@ -89,6 +92,7 @@ impl RpcErrorCode {
             "peer_unreachable" => Some(Self::PeerUnreachable),
             "sync_auth_failed" => Some(Self::SyncAuthFailed),
             "sync_conflict" => Some(Self::SyncConflict),
+            "workspace_conflict" => Some(Self::WorkspaceConflict),
             _ => None,
         }
     }
@@ -161,6 +165,10 @@ impl RpcError {
 
     pub fn sync_conflict(msg: impl Into<String>) -> Self {
         Self::new(RpcErrorCode::SyncConflict, msg)
+    }
+
+    pub fn workspace_conflict(msg: impl Into<String>) -> Self {
+        Self::new(RpcErrorCode::WorkspaceConflict, msg)
     }
 
     pub fn method_not_found(method: &str) -> Self {

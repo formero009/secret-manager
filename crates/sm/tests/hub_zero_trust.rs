@@ -20,8 +20,8 @@ use hub::{
 };
 use serde_json::json;
 use sm_core::hub_e2ee::{
-    decode_base64, encode_base64, generate_challenge_nonce, new_hub_request_id, now_unix_secs,
-    seal_e2ee_frame, verify_hub_auth_mac, HubAuthToken,
+    decode_base64, derive_cluster_id, encode_base64, generate_challenge_nonce, new_hub_request_id,
+    now_unix_secs, seal_e2ee_frame, verify_hub_auth_mac, HubAuthToken,
 };
 use sm_core::{
     export_package, import_package, ConfigProfileInput, Error, ExportOptions, LocalMachineIdentity,
@@ -139,14 +139,14 @@ async fn hub_auth_token_permissions_addr_parsing_and_challenge_auth_rejection() 
     let hub_handle = server.spawn();
 
     // Valid token succeeds.
-    let online = hub_list_online(&hub_addr, &token, "client-1")
+    let online = hub_list_online(&hub_addr, &token, "client-1", None)
         .await
         .unwrap();
     assert!(online.is_empty());
 
     // Wrong token is rejected with AuthFailed via challenge-response.
     let wrong_token = HubAuthToken::generate();
-    let err = hub_list_online(&hub_addr, &wrong_token, "client-1")
+    let err = hub_list_online(&hub_addr, &wrong_token, "client-1", None)
         .await
         .unwrap_err();
     assert!(
@@ -279,8 +279,10 @@ async fn two_nodes_blind_storage_sync_with_tombstones_and_zero_disk_leakage() {
         Err(Error::NotFound(_))
     ));
 
-    // Verify Hub blind-storage directory permissions, magic header, and zero plaintext/metadata leakage.
-    let bundles_dir = hub_dir.join("bundles");
+    // Verify Hub blind-storage directory permissions, cluster isolation, magic header, and zero plaintext/metadata leakage.
+    let cluster_key_bytes = id_a.cluster_key_bytes().unwrap();
+    let cluster_id = derive_cluster_id(&cluster_key_bytes);
+    let bundles_dir = hub_dir.join("bundles").join(&cluster_id);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -303,8 +305,6 @@ async fn two_nodes_blind_storage_sync_with_tombstones_and_zero_disk_leakage() {
     let mut disk_bytes = Vec::new();
     let mut disk_names = Vec::new();
     collect_all_bytes_recursively(&hub_dir, &mut disk_bytes, &mut disk_names);
-
-    let cluster_key_bytes = id_a.cluster_key_bytes().unwrap();
     let forbidden_strings = [
         secret_alpha,
         secret_beta,
@@ -391,25 +391,23 @@ async fn reverse_tunnel_e2ee_peer_calls_by_id_name_and_concurrent_requests() {
         .unwrap();
     assert!(tunnel_b.is_connected());
 
-    // Online roster lists node B cleanly.
-    let online = hub_list_online(&hub_addr, &token, &id_a.machine_id)
+    let cluster_id = derive_cluster_id(&id_a.cluster_key_bytes().unwrap());
+
+    // Online roster lists node B cleanly within the same cluster namespace.
+    let online = hub_list_online(&hub_addr, &token, &id_a.machine_id, Some(&cluster_id))
         .await
         .unwrap();
     assert_eq!(online.len(), 1);
     assert_eq!(online[0].machine_id, id_b.machine_id);
     assert_eq!(online[0].machine_name, "node-b");
 
-    // Local MachineStore + Hub resolution both map name -> exact machine_id.
-    let resolved_local = resolve_target_machine_id(
-        Some(&paths_a),
-        &hub_addr,
-        &token,
-        &id_a.machine_id,
-        "node-b",
-    )
-    .await
-    .unwrap();
+    // Trusted local MachineStore resolution maps name -> exact machine_id (never trusts Hub ListOnline).
+    let resolved_local = resolve_target_machine_id(&paths_a, "node-b").unwrap();
     assert_eq!(resolved_local, id_b.machine_id);
+    assert!(matches!(
+        resolve_target_machine_id(&paths_a, "unknown-peer"),
+        Err(Error::NotFound(_))
+    ));
 
     // Call by exact machine_id.
     let resp1 = call_peer_via_hub(
@@ -426,12 +424,12 @@ async fn reverse_tunnel_e2ee_peer_calls_by_id_name_and_concurrent_requests() {
     assert_eq!(resp1["executed_by"], "node-b");
     assert_eq!(resp1["doubled"], 42);
 
-    // Call by human-friendly machine_name (resolved to exact machine_id for AAD).
+    // Call using locally-resolved machine_id for "node-b".
     let resp2 = call_peer_via_hub(
         &hub_addr,
         &token,
         &id_a,
-        "node-b",
+        &resolved_local,
         &json!({"op": "use.ssh", "n": 7}),
         5_000,
     )
@@ -466,7 +464,7 @@ async fn reverse_tunnel_e2ee_peer_calls_by_id_name_and_concurrent_requests() {
         .wait_connected(Duration::from_secs(5))
         .await
         .unwrap();
-    let online_after = hub_list_online(&hub_addr, &token, &id_a.machine_id)
+    let online_after = hub_list_online(&hub_addr, &token, &id_a.machine_id, Some(&cluster_id))
         .await
         .unwrap();
     assert_eq!(online_after.len(), 1);
@@ -550,7 +548,8 @@ async fn zero_trust_negative_wrong_cluster_key_offline_and_hub_restart_reconnect
         .await
         .unwrap();
 
-    // 3. Rogue node C (valid hub_token, WRONG cluster_key) MUST be rejected before handler runs!
+    // 3. Rogue node C (valid hub_token, WRONG cluster_key) is isolated by cluster_id AND
+    // rejected before handler runs!
     let rogue_err = call_peer_via_hub(
         &hub_addr,
         &token,
@@ -564,14 +563,14 @@ async fn zero_trust_negative_wrong_cluster_key_offline_and_hub_restart_reconnect
     assert!(
         matches!(
             rogue_err.downcast_ref::<HubClientError>(),
-            Some(HubClientError::AuthFailed(_))
+            Some(HubClientError::AuthFailed(_) | HubClientError::TargetOffline(_))
         ),
-        "expected AuthFailed for wrong cluster_key, got: {rogue_err:#}"
+        "expected AuthFailed or cluster-isolated TargetOffline for wrong cluster_key, got: {rogue_err:#}"
     );
     assert_eq!(
         invocations.load(Ordering::SeqCst),
         0,
-        "node B handler must NEVER execute on E2EE authentication failure"
+        "node B handler must NEVER execute on rogue cluster_key attempt"
     );
 
     // 4. Legitimate node A succeeds before Hub restart.
@@ -671,6 +670,9 @@ async fn compromised_hub_tampering_from_id_ciphertext_replay_and_response_are_re
         &nonce,
         auth.role.as_str(),
         &auth.machine_id,
+        auth.machine_name.as_deref(),
+        auth.platform.as_deref(),
+        auth.cluster_id.as_deref(),
         &auth.mac_b64
     ));
     write_frame(
@@ -836,6 +838,9 @@ async fn compromised_hub_tampering_from_id_ciphertext_replay_and_response_are_re
             &nonce,
             auth.role.as_str(),
             &auth.machine_id,
+            auth.machine_name.as_deref(),
+            auth.platform.as_deref(),
+            auth.cluster_id.as_deref(),
             &auth.mac_b64
         ));
         write_frame(
@@ -850,26 +855,8 @@ async fn compromised_hub_tampering_from_id_ciphertext_replay_and_response_are_re
         .await
         .unwrap();
 
-        // First request from call_peer_via_hub is ListOnline.
-        let req1: HubRequest = read_frame(&mut stream, MAX_HUB_FRAME_BYTES)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(req1, HubRequest::ListOnline));
-        write_frame(
-            &mut stream,
-            &HubResponse::Ok {
-                bundles: None,
-                peers: Some(vec![]),
-                relay: None,
-            },
-            MAX_HUB_FRAME_BYTES,
-        )
-        .await
-        .unwrap();
-
-        // Second request is RelayRpc: reflect the caller's own request frame back!
-        let req2: HubRequest = read_frame(&mut stream, MAX_HUB_FRAME_BYTES)
+        // call_peer_via_hub MUST send RelayRpc directly without querying untrusted ListOnline!
+        let req: HubRequest = read_frame(&mut stream, MAX_HUB_FRAME_BYTES)
             .await
             .unwrap()
             .unwrap();
@@ -878,7 +865,7 @@ async fn compromised_hub_tampering_from_id_ciphertext_replay_and_response_are_re
             from_machine_id,
             e2ee_frame,
             ..
-        } = req2
+        } = req
         {
             write_frame(
                 &mut stream,
@@ -919,4 +906,123 @@ async fn compromised_hub_tampering_from_id_ciphertext_replay_and_response_are_re
         "expected AuthFailed when Hub reflects request frame, got: {reflect_err:#}"
     );
     srv_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn hub_cluster_isolation_and_handshake_metadata_mac_binding() {
+    let tmp = tempdir().unwrap();
+    let token = HubAuthToken::generate();
+    let hub_data = tmp.path().join("hub-data");
+    let server = HubServer::bind(HubServerConfig::new(
+        "127.0.0.1:0",
+        &hub_data,
+        token.clone(),
+    ))
+    .await
+    .unwrap();
+    let hub_addr = format!("smhub://{}", server.local_addr());
+    let hub_handle = server.spawn();
+
+    // 1. Tampering `machine_name` / `platform` / `cluster_id` after computing MAC must be rejected.
+    let mut raw = tokio::net::TcpStream::connect(hub_handle.local_addr())
+        .await
+        .unwrap();
+    let challenge: HubChallengeFrame = read_frame(&mut raw, MAX_AUTH_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    let sample_id = LocalMachineIdentity::new_cluster("legit-name").unwrap();
+    let sample_cid = derive_cluster_id(&sample_id.cluster_key_bytes().unwrap());
+    let nonce_vec = decode_base64(&challenge.nonce_b64).unwrap();
+    let nonce: [u8; 32] = nonce_vec.try_into().unwrap();
+    let mac = sm_core::hub_e2ee::compute_hub_auth_mac_b64(
+        &token,
+        &nonce,
+        HubClientRole::Tunnel.as_str(),
+        &sample_id.machine_id,
+        Some("legit-name"),
+        Some("macos"),
+        Some(&sample_cid),
+    )
+    .unwrap();
+    write_frame(
+        &mut raw,
+        &HubAuthFrame {
+            version: HUB_PROTOCOL_VERSION,
+            role: HubClientRole::Tunnel,
+            machine_id: sample_id.machine_id.clone(),
+            machine_name: Some("spoofed-name".into()),
+            platform: Some("macos".into()),
+            cluster_id: Some(sample_cid),
+            mac_b64: mac,
+        },
+        MAX_AUTH_FRAME_BYTES,
+    )
+    .await
+    .unwrap();
+    let auth_res: HubAuthResultFrame = read_frame(&mut raw, MAX_AUTH_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !auth_res.ok,
+        "Hub must reject auth frame with tampered machine_name: {auth_res:?}"
+    );
+    assert_eq!(auth_res.error_code, Some(HubErrorCode::AuthFailed));
+
+    // 2. Two distinct clusters sharing the same Hub must have isolated online lists & blind bundles.
+    let paths_c1 = SmPaths::from_root(tmp.path().join("cluster-1"));
+    let paths_c2 = SmPaths::from_root(tmp.path().join("cluster-2"));
+    Vault::new(paths_c1.clone()).init("c1-pass").unwrap();
+    Vault::new(paths_c2.clone()).init("c2-pass").unwrap();
+    let id_c1 = LocalMachineIdentity::init_cluster(&paths_c1, "node-c1").unwrap();
+    let id_c2 = LocalMachineIdentity::init_cluster(&paths_c2, "node-c2").unwrap();
+    let cid_1 = derive_cluster_id(&id_c1.cluster_key_bytes().unwrap());
+    let cid_2 = derive_cluster_id(&id_c2.cluster_key_bytes().unwrap());
+    assert_ne!(cid_1, cid_2);
+
+    // Sync both clusters to the shared Hub: each cluster stores under its own cluster_id dir.
+    sync_via_hub(&paths_c1, &hub_addr, &token).await.unwrap();
+    sync_via_hub(&paths_c2, &hub_addr, &token).await.unwrap();
+    assert!(hub_data
+        .join("bundles")
+        .join(&cid_1)
+        .join(format!("{}.smsync", id_c1.machine_id))
+        .is_file());
+    assert!(hub_data
+        .join("bundles")
+        .join(&cid_2)
+        .join(format!("{}.smsync", id_c2.machine_id))
+        .is_file());
+
+    // Online reverse tunnel for cluster 1 must not be visible to cluster 2.
+    let handler: HubTunnelHandler = Arc::new(|_from, _req| Box::pin(async { json!({"ok": true}) }));
+    let tunnel_c1 =
+        spawn_hub_tunnel_worker(hub_addr.clone(), token.clone(), id_c1.clone(), handler);
+    let mut c1_seen = false;
+    for _ in 0..40 {
+        let online = hub_list_online(&hub_addr, &token, &id_c1.machine_id, Some(&cid_1))
+            .await
+            .unwrap();
+        if online.iter().any(|p| p.machine_id == id_c1.machine_id) {
+            c1_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(c1_seen, "cluster 1 must see its own online tunnel");
+
+    let online_c2 = hub_list_online(&hub_addr, &token, &id_c2.machine_id, Some(&cid_2))
+        .await
+        .unwrap();
+    assert!(
+        online_c2.is_empty(),
+        "cluster 2 must not see cluster 1's online peers: {online_c2:?}"
+    );
+
+    // Unknown machine name in local MachineStore must fail with NotFound (never trust Hub ListOnline).
+    assert!(resolve_target_machine_id(&paths_c2, "node-c1").is_err());
+
+    tunnel_c1.shutdown().await.unwrap();
+    hub_handle.shutdown().await.unwrap();
 }

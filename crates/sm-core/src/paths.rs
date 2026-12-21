@@ -161,6 +161,11 @@ impl SmPaths {
         self.runtime_dir().join("agent.token")
     }
 
+    /// Internal token authenticating local `sm peer-rpc` forwarded calls (0600).
+    pub fn peer_forward_token_file(&self) -> PathBuf {
+        self.runtime_dir().join("peer_forward.token")
+    }
+
     pub fn is_initialized(&self) -> bool {
         private_fs()
             .validate_private_regular_file(&self.manifest())

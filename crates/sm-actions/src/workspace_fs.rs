@@ -446,16 +446,39 @@ pub(crate) fn is_sensitive_path_for_access(
     None
 }
 
-/// Returns true if normalized relative path components target `.git/config` or `.git/hooks` (or inside it).
+/// Returns true if normalized relative path components target a protected `.git` path:
+/// - overwriting a `.git` file itself (case-insensitive)
+/// - `.git/hooks` or anything under `.git/hooks/**`
+/// - `.git/config` or `.git/config.*`
+/// - `.git/info/attributes`
+/// - `.git/modules/**/hooks/**` or `.git/modules/**/config*`
 fn is_git_protected_write_path(components: &[String]) -> bool {
+    if let Some(last) = components.last() {
+        if last.eq_ignore_ascii_case(".git") {
+            return true;
+        }
+    }
     for (idx, comp) in components.iter().enumerate() {
         if comp.eq_ignore_ascii_case(".git") {
             if let Some(next) = components.get(idx + 1) {
-                if next.eq_ignore_ascii_case("hooks") {
+                let next_l = next.to_ascii_lowercase();
+                if next_l == "hooks" || next_l == "config" || next_l.starts_with("config.") {
                     return true;
                 }
-                if next.eq_ignore_ascii_case("config") && idx + 2 == components.len() {
+                if next_l == "info"
+                    && components
+                        .get(idx + 2)
+                        .is_some_and(|c| c.eq_ignore_ascii_case("attributes"))
+                {
                     return true;
+                }
+                if next_l == "modules" {
+                    for sub in &components[idx + 2..] {
+                        let sub_l = sub.to_ascii_lowercase();
+                        if sub_l == "hooks" || sub_l == "config" || sub_l.starts_with("config.") {
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -694,7 +717,7 @@ fn raw_nonexistent_tail_has_dot_segments(
         canonical_root.to_path_buf()
     };
     let mut nonexistent_started = false;
-    for seg in raw_path.split('/') {
+    for seg in raw_path.split(['/', '\\']) {
         if seg.is_empty() {
             continue;
         }

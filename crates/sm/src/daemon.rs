@@ -10,14 +10,16 @@ use fs_err as fs;
 use sm_actions::{
     classify_ssh_failure, collect_all_refs, expand_request, hop_label, host_from_url, redact_bytes,
     redact_str, run_command, run_http, run_scp, run_ssh, sha256_digest, sync_via_git, sync_via_s3,
-    workspace_edit, workspace_exec, workspace_ls, workspace_read, workspace_search,
-    workspace_write, HttpSpec, RunSpec, S3Credentials, SandboxExecSpec, SandboxMode, ScpDirection,
-    ScpSpec, SecretText, SshAuthMaterial, SshHop, SshSpec, WorkspaceContext, WorkspaceError,
-    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS,
+    validate_http_url_template, workspace_edit, workspace_exec, workspace_ls, workspace_read,
+    workspace_search, workspace_write, HttpSpec, RunSpec, S3Credentials, SandboxExecSpec,
+    SandboxMode, ScpDirection, ScpSpec, SecretText, SshAuthMaterial, SshHop, SshSpec,
+    WorkspaceContext, WorkspaceError, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_TIMEOUT_MS,
 };
 use sm_core::platform::private_fs;
 use sm_core::{
-    audit_append, current_platform, AuditEvent, ConfigProfileInput, HubAuthToken,
+    audit_append, current_platform, derive_cluster_id, validate_ssh_host, validate_ssh_user,
+    validate_strict_host_key_checking, AuditEvent, ConfigProfileInput, HubAuthToken,
     LocalMachineIdentity, MachineRecord, MachineStore, Policy, Profile, ProfileAction, ProfileAuth,
     ProfileStore, SecretKind, SmPaths, SshProfileInput, SyncConfig, Vault, WorkspaceMode,
     WorkspaceStore,
@@ -27,24 +29,36 @@ use sm_rpc::{
     JsonRpcResponse, MachineDeleteParams, MachineInitParams, MachineInitResult, MachineListItem,
     MachineListResult, MachineSetParams, MachineSetResult, Method, NameParams, OkResult, Principal,
     ProfileCloneParams, ProfileGetResult, ProfileListItem, ProfileListParams, ProfileListResult,
-    ProfileSetParams, ProfileSetResult, RpcError, SecretDescribeResult, SecretGetResult,
-    SecretListEntry, SecretListResult, SecretSetParams, SecretSetResult, SessionStatusResult,
-    SyncPeerReport, SyncRunParams, SyncRunResult, SyncStatusResult, TransferDirection,
-    UnlockParams, UseHttpParams, UseHttpResult, UseRunParams, UseRunResult, UseSshAuth,
-    UseSshParams, UseSshResult, UseTransferParams, UseTransferResult, WorkspaceAddParams,
-    WorkspaceAddResult, WorkspaceEditParams, WorkspaceExecParams, WorkspaceItem,
-    WorkspaceListParams, WorkspaceListResult, WorkspaceLsParams, WorkspaceReadParams,
-    WorkspaceRemoveParams, WorkspaceSearchParams, WorkspaceWriteParams, DAEMON_API_ID,
+    ProfileSetParams, ProfileSetResult, RpcError, RpcErrorCode, SecretDescribeResult,
+    SecretGetResult, SecretListEntry, SecretListResult, SecretSetParams, SecretSetResult,
+    SessionStatusResult, SyncPeerReport, SyncRunParams, SyncRunResult, SyncStatusResult,
+    TransferDirection, UnlockParams, UseHttpParams, UseHttpResult, UseRunParams, UseRunResult,
+    UseSshAuth, UseSshParams, UseSshResult, UseTransferParams, UseTransferResult,
+    WorkspaceAddParams, WorkspaceAddResult, WorkspaceEditParams, WorkspaceExecParams,
+    WorkspaceItem, WorkspaceListParams, WorkspaceListResult, WorkspaceLsParams,
+    WorkspaceReadParams, WorkspaceRemoveParams, WorkspaceSearchParams, WorkspaceWriteParams,
+    DAEMON_API_ID,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::auth_tokens::{ensure_tokens, verify_token};
+use crate::auth_tokens::{ensure_tokens, verify_peer_forward_token, verify_token};
 use crate::platform::rpc_transport::{RpcListener, RpcStream, ServerIdentity};
 use crate::platform::{
     local_rpc_transport, process_control, validate_server_identity, LocalRpcTransport,
 };
+
+/// Server-trusted origin of an incoming RPC invocation.
+///
+/// External JSON payloads can NEVER forge `PeerForwarded`; it is granted strictly
+/// to in-process Hub E2EE tunnel dispatches or local connections authenticated with
+/// the internal `0600` `peer_forward.token`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallOrigin {
+    LocalRpc,
+    PeerForwarded,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ActiveHubTunnelKey {
@@ -287,14 +301,31 @@ async fn handle_hub_tunnel_request(
                                             .await
                                     }
                                     Method::UseSsh => {
-                                        handle_use_ssh(&state, Principal::Agent, sanitized).await
+                                        handle_use_ssh(
+                                            &state,
+                                            Principal::Agent,
+                                            CallOrigin::PeerForwarded,
+                                            sanitized,
+                                        )
+                                        .await
                                     }
                                     Method::UseHttp => {
-                                        handle_use_http(&state, Principal::Agent, sanitized).await
+                                        handle_use_http(
+                                            &state,
+                                            Principal::Agent,
+                                            CallOrigin::PeerForwarded,
+                                            sanitized,
+                                        )
+                                        .await
                                     }
                                     Method::UseTransfer => {
-                                        handle_use_transfer(&state, Principal::Agent, sanitized)
-                                            .await
+                                        handle_use_transfer(
+                                            &state,
+                                            Principal::Agent,
+                                            CallOrigin::PeerForwarded,
+                                            sanitized,
+                                        )
+                                        .await
                                     }
                                     _ => Err(RpcError::permission_denied(format!(
                                         "method '{method}' is not allowed over hub peer tunnel"
@@ -359,6 +390,11 @@ async fn handle_hub_tunnel_request(
                 Err(e) => crate::peer::PeerWireResponse::failure(e),
             }
         }
+        crate::peer::PeerWireRequest::Sealed { .. } => {
+            crate::peer::PeerWireResponse::failure(RpcError::invalid_params(
+                "nested sealed peer request is not allowed inside hub E2EE tunnel",
+            ))
+        }
     };
 
     serde_json::to_value(resp).unwrap()
@@ -367,6 +403,7 @@ async fn handle_hub_tunnel_request(
 pub async fn run_foreground(paths: SmPaths) -> anyhow::Result<()> {
     ensure_tokens(&paths)?;
     private_fs().ensure_private_dir(&paths.runtime_dir())?;
+    crate::peer::sweep_expired_transfer_stages(&paths);
     let _daemon_lock = process_control().acquire_singleton(&paths.daemon_lock_file())?;
     let executable = process_control().current_executable_identity()?;
     let build_id = executable.fingerprint.clone();
@@ -420,6 +457,7 @@ async fn handle_connection(
 ) -> anyhow::Result<()> {
     let mut reader = BufReader::new(stream);
     let mut principal: Option<Principal> = None;
+    let mut origin = CallOrigin::LocalRpc;
 
     loop {
         let mut line = Zeroizing::new(String::new());
@@ -439,7 +477,7 @@ async fn handle_connection(
             }
         };
 
-        let resp = dispatch(&state, &mut principal, req).await;
+        let resp = dispatch(&state, &mut principal, &mut origin, req).await;
         write_resp(reader.get_mut(), &resp).await?;
     }
     Ok(())
@@ -456,14 +494,15 @@ async fn write_resp(stream: &mut RpcStream, resp: &JsonRpcResponse) -> anyhow::R
 async fn dispatch(
     state: &Arc<Mutex<DaemonState>>,
     principal: &mut Option<Principal>,
+    origin: &mut CallOrigin,
     mut req: JsonRpcRequest,
 ) -> JsonRpcResponse {
     let id = req.id.clone();
 
-    // hello establishes principal
+    // hello establishes principal and trusted call origin
     if req.method == "rpc.hello" {
         let params = std::mem::take(&mut req.params);
-        return match handle_hello(state, principal, params).await {
+        return match handle_hello(state, principal, origin, params).await {
             Ok(v) => JsonRpcResponse::success(id, v),
             Err(e) => JsonRpcResponse::failure(id, &e),
         };
@@ -490,7 +529,7 @@ async fn dispatch(
     }
 
     let params = std::mem::take(&mut req.params);
-    match handle_method(state, p, method, params).await {
+    match handle_method(state, p, *origin, method, params).await {
         Ok(v) => JsonRpcResponse::success(id, v),
         Err(e) => JsonRpcResponse::failure(id, &e),
     }
@@ -499,6 +538,7 @@ async fn dispatch(
 async fn handle_hello(
     state: &Arc<Mutex<DaemonState>>,
     principal: &mut Option<Principal>,
+    origin: &mut CallOrigin,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
     let mut auth: AuthParams = serde_json::from_value(params)
@@ -507,9 +547,22 @@ async fn handle_hello(
     let valid = verify_token(&st.paths, auth.principal, &auth.token);
     auth.token.zeroize();
     if !valid {
+        auth.peer_forward_token.zeroize();
         return Err(RpcError::unauthorized("invalid token for principal"));
     }
+    let resolved_origin = if let Some(pft) = auth.peer_forward_token.take() {
+        let mut pft = Zeroizing::new(pft);
+        let ok = auth.principal == Principal::Agent && verify_peer_forward_token(&st.paths, &pft);
+        pft.zeroize();
+        if !ok {
+            return Err(RpcError::unauthorized("invalid peer_forward_token"));
+        }
+        CallOrigin::PeerForwarded
+    } else {
+        CallOrigin::LocalRpc
+    };
     *principal = Some(auth.principal);
+    *origin = resolved_origin;
     let result = HelloResult {
         principal: auth.principal,
         ok: true,
@@ -522,6 +575,7 @@ async fn handle_hello(
 async fn handle_method(
     state: &Arc<Mutex<DaemonState>>,
     principal: Principal,
+    origin: CallOrigin,
     method: Method,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
@@ -785,9 +839,9 @@ async fn handle_method(
             Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
         }
         Method::UseRun => handle_use_run(state, principal, params).await,
-        Method::UseSsh => handle_use_ssh(state, principal, params).await,
-        Method::UseHttp => handle_use_http(state, principal, params).await,
-        Method::UseTransfer => handle_use_transfer(state, principal, params).await,
+        Method::UseSsh => handle_use_ssh(state, principal, origin, params).await,
+        Method::UseHttp => handle_use_http(state, principal, origin, params).await,
+        Method::UseTransfer => handle_use_transfer(state, principal, origin, params).await,
         Method::MachineList => handle_machine_list(state).await,
         Method::MachineInit => handle_machine_init(state, params).await,
         Method::MachineSet => handle_machine_set(state, params).await,
@@ -889,7 +943,10 @@ async fn handle_use_run(
         max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
     })
     .await
-    .map_err(|e| RpcError::exec_failed(e.to_string()))?;
+    .map_err(|e| {
+        let (clean, _) = redact_str(&e.to_string(), &secret_values);
+        RpcError::exec_failed(clean)
+    })?;
 
     let (stdout, r1) = redact_bytes(&output.stdout, &secret_values);
     let (stderr, r2) = redact_bytes(&output.stderr, &secret_values);
@@ -960,9 +1017,16 @@ fn resolve_auth_material(
 async fn handle_use_ssh(
     state: &Arc<Mutex<DaemonState>>,
     principal: Principal,
+    origin: CallOrigin,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
     let p = parse_use_ssh_params(params)?;
+    if origin == CallOrigin::LocalRpc && p.forwarded_via {
+        return Err(RpcError::policy_denied(
+            "forwarded_via is reserved for authenticated peer forwarding",
+        ));
+    }
+    let is_forwarded = origin == CallOrigin::PeerForwarded;
 
     if p.allocate_tty == Some(true) {
         return Err(RpcError::invalid_params(
@@ -1011,7 +1075,7 @@ async fn handle_use_ssh(
             &st.paths,
             p.via.as_deref(),
             profile_via.as_deref(),
-            p.forwarded_via,
+            is_forwarded,
         )?;
         target_machine.map(|m| (m, st.paths.clone()))
     };
@@ -1124,15 +1188,27 @@ async fn handle_use_ssh(
                 )
             };
 
+        validate_ssh_host(&host).map_err(|e| RpcError::invalid_params(format!("host: {e}")))?;
+        validate_ssh_user(&user).map_err(|e| RpcError::invalid_params(format!("user: {e}")))?;
+        if port == 0 {
+            return Err(RpcError::invalid_params("port must be non-zero"));
+        }
+        validate_strict_host_key_checking(&strict)
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+
         let mut secret_values: Vec<SecretText> = Vec::new();
         let mut secret_refs = Vec::new();
         let mut jump_hops = Vec::with_capacity(jump_auths.len());
         let mut jump_hosts_meta = Vec::with_capacity(jump_auths.len());
 
         for (i, (jhost, jport, juser, jauth)) in jump_auths.into_iter().enumerate() {
-            if jhost.is_empty() || juser.is_empty() {
+            validate_ssh_host(&jhost)
+                .map_err(|e| RpcError::invalid_params(format!("jumps[{i}].host: {e}")))?;
+            validate_ssh_user(&juser)
+                .map_err(|e| RpcError::invalid_params(format!("jumps[{i}].user: {e}")))?;
+            if jport == 0 {
                 return Err(RpcError::invalid_params(format!(
-                    "jumps[{i}] host and user are required"
+                    "jumps[{i}].port must be non-zero"
                 )));
             }
             let (material, secret_ref, secret_value) = resolve_auth_material(&st.vault, &jauth)
@@ -1209,7 +1285,7 @@ async fn handle_use_ssh(
 
     let output = run_ssh(spec).await.map_err(|e| {
         // Never include secret material; classify if message looks like stage info.
-        let msg = e.to_string();
+        let (msg, _) = redact_str(&e.to_string(), &secret_values);
         let stage = classify_ssh_failure(&msg, &hop_labels);
         RpcError::exec_failed(if stage == "ssh failed" {
             msg
@@ -1220,6 +1296,11 @@ async fn handle_use_ssh(
 
     let (stdout, r1) = redact_bytes(&output.stdout, &secret_values);
     let (mut stderr, r2) = redact_bytes(&output.stderr, &secret_values);
+    let (host_for_audit, _) = redact_str(&host_for_audit, &secret_values);
+    let jump_hosts_meta: Vec<String> = jump_hosts_meta
+        .into_iter()
+        .map(|j| redact_str(&j, &secret_values).0)
+        .collect();
     let redacted = r1 || r2;
     drop(secret_values);
 
@@ -1317,16 +1398,118 @@ fn local_path_size(path: &Path) -> Result<u64, RpcError> {
     Ok(total)
 }
 
+struct StageDirCleanupGuard(Option<(SmPaths, String)>);
+
+impl Drop for StageDirCleanupGuard {
+    fn drop(&mut self) {
+        if let Some((paths, stage_id)) = self.0.take() {
+            crate::peer::remove_stage_dir_best_effort(&paths, &stage_id);
+        }
+    }
+}
+
+/// RAII staging destination for `use.transfer(Get)` ensuring oversized or failed transfers
+/// never leave partial or over-limit debris at `local_path`.
+struct AtomicGetDest {
+    temp_path: PathBuf,
+    committed: bool,
+}
+
+impl AtomicGetDest {
+    fn prepare(local_path: &Path) -> Result<Self, RpcError> {
+        let parent = local_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| {
+            RpcError::invalid_params(format!("cannot create local destination: {e}"))
+        })?;
+        let mut rand_bytes = [0u8; 12];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut rand_bytes);
+        let hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let temp_path = parent.join(format!(".sm-get-{hex}.tmp"));
+        Ok(Self {
+            temp_path,
+            committed: false,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.temp_path
+    }
+
+    fn commit(&mut self, final_path: &Path, recursive: bool) -> Result<(), RpcError> {
+        if !self.temp_path.exists() {
+            self.committed = true;
+            return Ok(());
+        }
+        if recursive && final_path.is_dir() {
+            // Merge downloaded directory contents into existing destination directory.
+            move_dir_contents(&self.temp_path, final_path)?;
+            let _ = fs::remove_dir_all(&self.temp_path);
+        } else {
+            fs::rename(&self.temp_path, final_path).map_err(|e| {
+                RpcError::exec_failed(format!("commit downloaded transfer destination: {e}"))
+            })?;
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for AtomicGetDest {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Ok(meta) = fs::symlink_metadata(&self.temp_path) {
+                if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                    let _ = fs::remove_dir_all(&self.temp_path);
+                } else {
+                    let _ = fs::remove_file(&self.temp_path);
+                }
+            }
+        }
+    }
+}
+
+fn move_dir_contents(src_dir: &Path, dst_dir: &Path) -> Result<(), RpcError> {
+    for entry in fs::read_dir(src_dir)
+        .map_err(|e| RpcError::exec_failed(format!("read downloaded directory: {e}")))?
+    {
+        let entry =
+            entry.map_err(|e| RpcError::exec_failed(format!("read downloaded entry: {e}")))?;
+        let target = dst_dir.join(entry.file_name());
+        if target.exists() {
+            if target.is_dir() {
+                fs::remove_dir_all(&target)
+                    .map_err(|e| RpcError::exec_failed(format!("replace destination dir: {e}")))?;
+            } else {
+                fs::remove_file(&target)
+                    .map_err(|e| RpcError::exec_failed(format!("replace destination file: {e}")))?;
+            }
+        }
+        fs::rename(entry.path(), &target)
+            .map_err(|e| RpcError::exec_failed(format!("move downloaded entry: {e}")))?;
+    }
+    Ok(())
+}
+
 async fn handle_use_transfer(
     state: &Arc<Mutex<DaemonState>>,
     principal: Principal,
+    origin: CallOrigin,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
     let p: UseTransferParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
-    if p.remote_path.trim().is_empty() || p.remote_path.contains('\0') {
+    if origin == CallOrigin::LocalRpc && p.forwarded_via {
+        return Err(RpcError::policy_denied(
+            "forwarded_via is reserved for authenticated peer forwarding",
+        ));
+    }
+    let is_forwarded = origin == CallOrigin::PeerForwarded;
+    if p.remote_path.trim().is_empty() || p.remote_path.chars().any(|c| c.is_control()) {
         return Err(RpcError::invalid_params(
-            "remote_path must not be empty or contain NUL",
+            "remote_path must not be empty or contain control characters",
         ));
     }
 
@@ -1343,7 +1526,7 @@ async fn handle_use_transfer(
             &st.paths,
             p.via.as_deref(),
             profile_via.as_deref(),
-            p.forwarded_via,
+            is_forwarded,
         )?;
         if let Some(machine) = target_machine {
             let policy = Policy::load(&st.paths).unwrap_or_default();
@@ -1383,147 +1566,185 @@ async fn handle_use_transfer(
         jump_hosts_meta,
         local_path,
         max_bytes,
-    ) =
-        {
-            let st = state.lock().await;
-            if !st.vault.is_unlocked() {
-                return Err(RpcError::locked());
-            }
-            let policy = Policy::load(&st.paths).unwrap_or_default();
-            let local_path = if p.forwarded_via
-                && crate::peer::is_inside_transfer_stage(&st.paths, Path::new(&p.local_path))
-            {
-                PathBuf::from(p.local_path.trim())
+        forwarded_stage_id,
+    ) = {
+        let st = state.lock().await;
+        if !st.vault.is_unlocked() {
+            return Err(RpcError::locked());
+        }
+        let policy = Policy::load(&st.paths).unwrap_or_default();
+        let (local_path, forwarded_stage_id) = if is_forwarded {
+            let candidate = Path::new(p.local_path.trim());
+            if crate::peer::is_inside_transfer_stage(&st.paths, candidate) {
+                let (validated, stage_id) =
+                    crate::peer::validate_forwarded_stage_path(&st.paths, candidate, p.recursive)?;
+                (validated, Some(stage_id))
             } else {
+                (
+                    policy
+                        .check_transfer_local_path(&p.local_path)
+                        .map_err(RpcError::policy_denied)?,
+                    None,
+                )
+            }
+        } else {
+            (
                 policy
                     .check_transfer_local_path(&p.local_path)
-                    .map_err(RpcError::policy_denied)?
-            };
-            let max_bytes = policy.transfer_max_bytes(principal.to_policy());
+                    .map_err(RpcError::policy_denied)?,
+                None,
+            )
+        };
+        let max_bytes = policy.transfer_max_bytes(principal.to_policy());
 
-            let (host, port, user, auth, jump_auths, profile_name, strict) =
-                if let Some(name) = p.profile.as_ref().filter(|s| !s.is_empty()) {
-                    let store = ProfileStore::new(st.paths.clone());
-                    let profile = store.get_ssh(name).map_err(|e| match e {
-                        sm_core::Error::NotFound(n) => RpcError::not_found(n),
-                        other => RpcError::from_core(&other),
+        let (host, port, user, auth, jump_auths, profile_name, strict) =
+            if let Some(name) = p.profile.as_ref().filter(|s| !s.is_empty()) {
+                let store = ProfileStore::new(st.paths.clone());
+                let profile = store.get_ssh(name).map_err(|e| match e {
+                    sm_core::Error::NotFound(n) => RpcError::not_found(n),
+                    other => RpcError::from_core(&other),
+                })?;
+                let mut jump_auths = Vec::new();
+                for jump in &p.jumps {
+                    jump_auths.push((
+                        jump.host.clone(),
+                        jump.port,
+                        jump.user.clone(),
+                        jump.auth.clone(),
+                    ));
+                }
+                for jump in &profile.jumps {
+                    jump_auths.push((
+                        jump.host.clone(),
+                        jump.port,
+                        jump.user.clone(),
+                        profile_auth_to_use(&jump.auth),
+                    ));
+                }
+                (
+                    profile.host.clone(),
+                    profile.port,
+                    profile.user.clone(),
+                    profile_auth_to_use(&profile.auth),
+                    jump_auths,
+                    Some(name.clone()),
+                    profile.options.strict_host_key_checking.clone(),
+                )
+            } else {
+                let host = p
+                    .host
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| RpcError::invalid_params("profile or host required"))?;
+                let user =
+                    p.user.clone().filter(|s| !s.is_empty()).ok_or_else(|| {
+                        RpcError::invalid_params("user required for ad-hoc transfer")
                     })?;
-                    let mut jump_auths = Vec::new();
-                    for jump in &p.jumps {
-                        jump_auths.push((
+                let auth = p
+                    .auth
+                    .clone()
+                    .ok_or_else(|| RpcError::invalid_params("auth required for ad-hoc transfer"))?;
+                let jumps = p
+                    .jumps
+                    .iter()
+                    .map(|jump| {
+                        (
                             jump.host.clone(),
                             jump.port,
                             jump.user.clone(),
                             jump.auth.clone(),
-                        ));
-                    }
-                    for jump in &profile.jumps {
-                        jump_auths.push((
-                            jump.host.clone(),
-                            jump.port,
-                            jump.user.clone(),
-                            profile_auth_to_use(&jump.auth),
-                        ));
-                    }
-                    (
-                        profile.host.clone(),
-                        profile.port,
-                        profile.user.clone(),
-                        profile_auth_to_use(&profile.auth),
-                        jump_auths,
-                        Some(name.clone()),
-                        profile.options.strict_host_key_checking.clone(),
-                    )
-                } else {
-                    let host = p
-                        .host
-                        .clone()
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| RpcError::invalid_params("profile or host required"))?;
-                    let user = p.user.clone().filter(|s| !s.is_empty()).ok_or_else(|| {
-                        RpcError::invalid_params("user required for ad-hoc transfer")
-                    })?;
-                    let auth = p.auth.clone().ok_or_else(|| {
-                        RpcError::invalid_params("auth required for ad-hoc transfer")
-                    })?;
-                    let jumps = p
-                        .jumps
-                        .iter()
-                        .map(|jump| {
-                            (
-                                jump.host.clone(),
-                                jump.port,
-                                jump.user.clone(),
-                                jump.auth.clone(),
-                            )
-                        })
-                        .collect();
-                    (
-                        host,
-                        p.port.unwrap_or(22),
-                        user,
-                        auth,
-                        jumps,
-                        None,
-                        "accept-new".into(),
-                    )
-                };
-
-            let mut secret_values: Vec<SecretText> = Vec::new();
-            let mut secret_refs = Vec::new();
-            let mut jump_hops = Vec::with_capacity(jump_auths.len());
-            let mut jump_hosts_meta = Vec::with_capacity(jump_auths.len());
-            for (i, (host, port, user, auth)) in jump_auths.into_iter().enumerate() {
-                if host.is_empty() || user.is_empty() || port == 0 {
-                    return Err(RpcError::invalid_params(format!(
-                        "jumps[{i}] host, user, and port are required"
-                    )));
-                }
-                let (material, secret_ref, secret_value) = resolve_auth_material(&st.vault, &auth)?;
-                secret_values.push(secret_value);
-                secret_refs.push(secret_ref);
-                jump_hosts_meta.push(format!("{user}@{host}:{port}"));
-                jump_hops.push(SshHop {
+                        )
+                    })
+                    .collect();
+                (
                     host,
-                    port,
+                    p.port.unwrap_or(22),
                     user,
-                    auth: material,
-                });
+                    auth,
+                    jumps,
+                    None,
+                    "accept-new".into(),
+                )
+            };
+
+        validate_ssh_host(&host).map_err(|e| RpcError::invalid_params(format!("host: {e}")))?;
+        validate_ssh_user(&user).map_err(|e| RpcError::invalid_params(format!("user: {e}")))?;
+        if port == 0 {
+            return Err(RpcError::invalid_params("port must be non-zero"));
+        }
+        validate_strict_host_key_checking(&strict)
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+
+        let mut secret_values: Vec<SecretText> = Vec::new();
+        let mut secret_refs = Vec::new();
+        let mut jump_hops = Vec::with_capacity(jump_auths.len());
+        let mut jump_hosts_meta = Vec::with_capacity(jump_auths.len());
+        for (i, (host, port, user, auth)) in jump_auths.into_iter().enumerate() {
+            validate_ssh_host(&host)
+                .map_err(|e| RpcError::invalid_params(format!("jumps[{i}].host: {e}")))?;
+            validate_ssh_user(&user)
+                .map_err(|e| RpcError::invalid_params(format!("jumps[{i}].user: {e}")))?;
+            if port == 0 {
+                return Err(RpcError::invalid_params(format!(
+                    "jumps[{i}].port must be non-zero"
+                )));
             }
             let (material, secret_ref, secret_value) = resolve_auth_material(&st.vault, &auth)?;
             secret_values.push(secret_value);
             secret_refs.push(secret_ref);
-            let target_hop = SshHop {
-                host: host.clone(),
+            jump_hosts_meta.push(format!("{user}@{host}:{port}"));
+            jump_hops.push(SshHop {
+                host,
                 port,
                 user,
                 auth: material,
-            };
-            let tmp_dir = st.paths.runtime_dir().join("tmp");
-            let environment = crate::peer::resolve_ssh_environment(&st.paths)?;
-            (
-                target_hop,
-                jump_hops,
-                profile_name,
-                secret_values,
-                secret_refs,
-                p.timeout_ms.unwrap_or(120_000),
-                st.paths.clone(),
-                strict,
-                environment,
-                tmp_dir,
-                host,
-                jump_hosts_meta,
-                local_path,
-                max_bytes,
-            )
+            });
+        }
+        let (material, secret_ref, secret_value) = resolve_auth_material(&st.vault, &auth)?;
+        secret_values.push(secret_value);
+        secret_refs.push(secret_ref);
+        let target_hop = SshHop {
+            host: host.clone(),
+            port,
+            user,
+            auth: material,
         };
+        let tmp_dir = st.paths.runtime_dir().join("tmp");
+        let environment = crate::peer::resolve_ssh_environment(&st.paths)?;
+        (
+            target_hop,
+            jump_hops,
+            profile_name,
+            secret_values,
+            secret_refs,
+            p.timeout_ms.unwrap_or(120_000),
+            st.paths.clone(),
+            strict,
+            environment,
+            tmp_dir,
+            host,
+            jump_hosts_meta,
+            local_path,
+            max_bytes,
+            forwarded_stage_id,
+        )
+    };
 
     let direction = match p.direction {
         TransferDirection::Put => ScpDirection::Put,
         TransferDirection::Get => ScpDirection::Get,
     };
-    if matches!(direction, ScpDirection::Put) {
+
+    // On a relay peer, unconditionally delete the Put staging directory immediately after
+    // finishing (success or failure) so no relayed payload ever lingers on disk.
+    let _put_stage_cleanup = if matches!(direction, ScpDirection::Put) {
+        forwarded_stage_id.map(|sid| StageDirCleanupGuard(Some((paths.clone(), sid))))
+    } else {
+        None
+    };
+
+    let mut atomic_get_dest: Option<AtomicGetDest> = None;
+    let scp_local_path = if matches!(direction, ScpDirection::Put) {
         let source_meta = fs::metadata(&local_path)
             .map_err(|e| RpcError::invalid_params(format!("local_path is not accessible: {e}")))?;
         if source_meta.is_dir() && !p.recursive {
@@ -1537,18 +1758,20 @@ async fn handle_use_transfer(
                 "transfer size {bytes} exceeds allowed maximum {max_bytes}"
             )));
         }
-    } else if let Some(parent) = local_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| {
-            RpcError::invalid_params(format!("cannot create local destination: {e}"))
-        })?;
-    }
+        local_path.clone()
+    } else {
+        let dest = AtomicGetDest::prepare(&local_path)?;
+        let temp_p = dest.path().to_path_buf();
+        atomic_get_dest = Some(dest);
+        temp_p
+    };
 
     let started = Instant::now();
     let output = run_scp(ScpSpec {
         target: target_hop,
         jumps: jump_hops,
         direction,
-        local_path: local_path.clone(),
+        local_path: scp_local_path.clone(),
         remote_path: p.remote_path.clone(),
         recursive: p.recursive,
         timeout_ms,
@@ -1556,33 +1779,50 @@ async fn handle_use_transfer(
         strict_host_key_checking: strict,
     })
     .await
-    .map_err(|e| RpcError::exec_failed(e.to_string()))?;
+    .map_err(|e| {
+        let (s1, _) = redact_str(&e.to_string(), &secret_values);
+        let (s2, _) = redact_str(&s1, &[tmp_dir.display().to_string()]);
+        RpcError::exec_failed(s2)
+    })?;
 
     let (stderr, redacted_secrets) = redact_bytes(&output.stderr, &secret_values);
     let (stderr_redacted, redacted_paths) = redact_str(&stderr, &[tmp_dir.display().to_string()]);
+    let (host_for_audit, _) = redact_str(&host_for_audit, &secret_values);
+    let jump_hosts_meta: Vec<String> = jump_hosts_meta
+        .into_iter()
+        .map(|j| redact_str(&j, &secret_values).0)
+        .collect();
+    let (audit_local_path, _) = redact_str(&p.local_path, &secret_values);
+    let (audit_remote_path, _) = redact_str(&p.remote_path, &secret_values);
     drop(secret_values);
 
-    let bytes = if local_path.exists() {
-        local_path_size(&local_path)?
+    let bytes = if scp_local_path.exists() {
+        local_path_size(&scp_local_path)?
     } else {
         0
     };
-    if matches!(direction, ScpDirection::Get) && output.exit_code == Some(0) && bytes > max_bytes {
-        let ev = AuditEvent::new(principal.as_str(), "use.transfer")
-            .with_secret_refs(secret_refs)
-            .with_profile(profile_name.unwrap_or_default())
-            .with_host(host_for_audit)
-            .with_jumps(jump_hosts_meta)
-            .with_direction(p.direction.as_str())
-            .with_local_path(p.local_path)
-            .with_remote_path(p.remote_path)
-            .with_bytes(bytes)
-            .with_result("policy_denied")
-            .with_error_code("policy_denied");
-        let _ = audit_append(&paths, &ev);
-        return Err(RpcError::policy_denied(format!(
-            "received transfer size {bytes} exceeds allowed maximum {max_bytes}"
-        )));
+    if matches!(direction, ScpDirection::Get) && output.exit_code == Some(0) {
+        if bytes > max_bytes {
+            // `atomic_get_dest` drops here without commit, removing the oversized temp file!
+            let ev = AuditEvent::new(principal.as_str(), "use.transfer")
+                .with_secret_refs(secret_refs)
+                .with_profile(profile_name.unwrap_or_default())
+                .with_host(host_for_audit)
+                .with_jumps(jump_hosts_meta)
+                .with_direction(p.direction.as_str())
+                .with_local_path(audit_local_path)
+                .with_remote_path(audit_remote_path)
+                .with_bytes(bytes)
+                .with_result("policy_denied")
+                .with_error_code("policy_denied");
+            let _ = audit_append(&paths, &ev);
+            return Err(RpcError::policy_denied(format!(
+                "received transfer size {bytes} exceeds allowed maximum {max_bytes}"
+            )));
+        }
+        if let Some(ref mut dest) = atomic_get_dest {
+            dest.commit(&local_path, p.recursive)?;
+        }
     }
 
     let result_tag = if output.timed_out {
@@ -1597,8 +1837,8 @@ async fn handle_use_transfer(
         .with_host(host_for_audit)
         .with_jumps(jump_hosts_meta)
         .with_direction(p.direction.as_str())
-        .with_local_path(p.local_path)
-        .with_remote_path(p.remote_path)
+        .with_local_path(audit_local_path)
+        .with_remote_path(audit_remote_path)
         .with_bytes(bytes)
         .with_exit_code(output.exit_code)
         .with_result(result_tag);
@@ -1622,14 +1862,22 @@ async fn handle_use_transfer(
 async fn handle_use_http(
     state: &Arc<Mutex<DaemonState>>,
     principal: Principal,
+    origin: CallOrigin,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
     let p: UseHttpParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
-
-    if p.url.trim().is_empty() {
-        return Err(RpcError::invalid_params("url must not be empty"));
+    if origin == CallOrigin::LocalRpc && p.forwarded_via {
+        return Err(RpcError::policy_denied(
+            "forwarded_via is reserved for authenticated peer forwarding",
+        ));
     }
+    let is_forwarded = origin == CallOrigin::PeerForwarded;
+
+    // Validate the unexpanded URL BEFORE reading secrets or forwarding:
+    // scheme and authority (userinfo/host/port) MUST NOT contain `{{secret:...}}`.
+    let raw_host =
+        validate_http_url_template(&p.url).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let method = if p.method.trim().is_empty() {
         "GET".to_string()
     } else {
@@ -1649,7 +1897,7 @@ async fn handle_use_http(
             &st.paths,
             p.via.as_deref(),
             profile_via.as_deref(),
-            p.forwarded_via,
+            is_forwarded,
         )?;
         target_machine.map(|m| (m, st.paths.clone()))
     };
@@ -1669,6 +1917,7 @@ async fn handle_use_http(
         )
         .await;
         let mut ev = AuditEvent::new(principal.as_str(), "use.http")
+            .with_host(&raw_host)
             .with_jumps([format!("via:{}", target_machine.name)]);
         if let Some(pn) = p.profile.as_deref().filter(|s| !s.is_empty()) {
             ev = ev.with_profile(pn);
@@ -1699,19 +1948,11 @@ async fn handle_use_http(
 
         let policy = Policy::load(&st.paths).unwrap_or_default();
 
-        // Optional profile: only used for host allowlist metadata in MVP.
-        // Profiles are currently SSH-shaped; if name is set and exists, require host match profile.host
-        // when profile.action is http in the future. For now accept profile host as extra allowlist.
         let mut profile_hosts: Option<Vec<String>> = None;
-        let mut profile_name: Option<String> = None;
         if let Some(name) = p.profile.as_ref().filter(|s| !s.is_empty()) {
             let store = ProfileStore::new(st.paths.clone());
             match store.get(name) {
                 Ok(prof) => {
-                    profile_name = Some(name.clone());
-                    // SSH profiles contribute host to allowlist metadata.
-                    // Config profiles are readable via profile.get; use.http still uses
-                    // explicit URL + global host policy.
                     if let Some(ssh) = prof.as_ssh() {
                         profile_hosts = Some(vec![ssh.host.clone()]);
                     }
@@ -1722,11 +1963,23 @@ async fn handle_use_http(
                 Err(e) => return Err(RpcError::from_core(&e)),
             }
         }
-        let _ = profile_name;
 
-        // Collect secret refs from templates BEFORE expansion (url may still contain placeholders;
-        // host policy uses host after expansion, but scheme/host should not embed secrets typically).
+        // Collect secret ref names only (no values yet) and check host allowlist using the
+        // UNEXPANDED `raw_host` so policy denials and audit logs can NEVER leak secret values.
         let refs = collect_all_refs(&p.url, &p.headers, p.body.as_deref());
+        let profile_slice = profile_hosts.as_deref();
+        if let Err(msg) = policy.check_http_host(principal.to_policy(), &raw_host, profile_slice) {
+            let _ = audit_append(
+                &st.paths,
+                &AuditEvent::new(principal.as_str(), "use.http")
+                    .with_secret_refs(refs)
+                    .with_host(&raw_host)
+                    .with_result("policy_denied")
+                    .with_error_code("policy_denied"),
+            );
+            return Err(RpcError::policy_denied(msg));
+        }
+
         let mut secret_map: HashMap<String, SecretText> = HashMap::new();
         let mut secret_values: Vec<SecretText> = Vec::new();
         let mut secret_refs = Vec::new();
@@ -1740,7 +1993,7 @@ async fn handle_use_http(
 
         let (expanded_url, expanded_headers, expanded_body) =
             expand_request(&p.url, &p.headers, p.body.as_deref(), &secret_map).map_err(|e| {
-                let msg = e.to_string();
+                let (msg, _) = redact_str(&e.to_string(), &secret_values);
                 if msg.contains("not found") {
                     RpcError::not_found(msg)
                 } else {
@@ -1748,21 +2001,18 @@ async fn handle_use_http(
                 }
             })?;
 
-        let host =
-            host_from_url(&expanded_url).map_err(|e| RpcError::invalid_params(e.to_string()))?;
-
-        let profile_slice = profile_hosts.as_deref();
-        if let Err(msg) = policy.check_http_host(principal.to_policy(), &host, profile_slice) {
-            let _ = audit_append(
-                &st.paths,
-                &AuditEvent::new(principal.as_str(), "use.http")
-                    .with_secret_refs(secret_refs.clone())
-                    .with_host(&host)
-                    .with_result("policy_denied")
-                    .with_error_code("policy_denied"),
-            );
-            return Err(RpcError::policy_denied(msg));
+        // Re-verify expanded URL host matches `raw_host` (prevents secret content shifting host).
+        let expanded_host = host_from_url(&expanded_url).map_err(|e| {
+            let (msg, _) = redact_str(&e.to_string(), &secret_values);
+            RpcError::invalid_params(msg)
+        })?;
+        if !expanded_host.eq_ignore_ascii_case(&raw_host) {
+            return Err(RpcError::invalid_params(
+                "expanded URL host does not match original URL host",
+            ));
         }
+
+        let (safe_audit_host, _) = redact_str(&raw_host, &secret_values);
 
         let timeout_ms = p
             .timeout_ms
@@ -1778,12 +2028,12 @@ async fn handle_use_http(
             secret_refs,
             timeout_ms,
             max_redirects,
-            host,
+            safe_audit_host,
             st.paths.clone(),
         )
     };
 
-    let output = run_http(HttpSpec {
+    let output = match run_http(HttpSpec {
         method,
         url: expanded_url,
         headers: expanded_headers,
@@ -1793,7 +2043,23 @@ async fn handle_use_http(
         max_body_bytes: DEFAULT_MAX_BODY_BYTES,
     })
     .await
-    .map_err(|e| RpcError::exec_failed(e.to_string()))?;
+    {
+        Ok(out) => out,
+        Err(e) => {
+            let (clean_err, _) = redact_str(&e.to_string(), &secret_values);
+            let (clean_host, _) = redact_str(&host_for_audit, &secret_values);
+            drop(secret_values);
+            let _ = audit_append(
+                &paths,
+                &AuditEvent::new(principal.as_str(), "use.http")
+                    .with_secret_refs(secret_refs)
+                    .with_host(clean_host)
+                    .with_result("error")
+                    .with_error_code("exec_failed"),
+            );
+            return Err(RpcError::exec_failed(clean_err));
+        }
+    };
 
     // Redact known secrets from body and header values.
     let (body, r_body) = redact_str(&output.body, &secret_values);
@@ -1903,7 +2169,7 @@ fn map_workspace_error(err: WorkspaceError) -> RpcError {
         WorkspaceError::PolicyDenied(msg) => RpcError::policy_denied(msg),
         WorkspaceError::InvalidParams(msg) => RpcError::invalid_params(msg),
         WorkspaceError::NotFound(msg) => RpcError::not_found(msg),
-        WorkspaceError::Conflict(msg) => RpcError::exec_failed(msg),
+        WorkspaceError::Conflict(msg) => RpcError::workspace_conflict(msg),
         WorkspaceError::Io(msg) => RpcError::exec_failed(msg),
     }
 }
@@ -1912,7 +2178,8 @@ fn map_workspace_error(err: WorkspaceError) -> RpcError {
 ///
 /// Enforces `max_hops = 1`: when `forwarded_via` is already true, targeting any non-local
 /// machine (either explicitly via `via` or via `profile.via_machine`) is rejected with
-/// `policy_denied` to prevent routing loops.
+/// `policy_denied` to prevent routing loops. Also refuses to silently degrade a `via_machine`
+/// request to local execution when local multi-machine identity is not initialized.
 fn resolve_via_target(
     paths: &SmPaths,
     explicit_via: Option<&str>,
@@ -1932,9 +2199,7 @@ fn resolve_via_target(
             }
         }
         if let Some(target) = prof_via {
-            if local_identity.is_some()
-                && !crate::peer::is_local_machine(local_identity.as_ref(), target)
-            {
+            if !crate::peer::is_local_machine(local_identity.as_ref(), target) {
                 return Err(RpcError::policy_denied(
                     "multi-hop via_machine forwarding is forbidden (max_hops = 1)",
                 ));
@@ -1949,6 +2214,14 @@ fn resolve_via_target(
     };
     if crate::peer::is_local_machine(local_identity.as_ref(), target) {
         return Ok(None);
+    }
+    if local_identity.is_none() {
+        return Err(RpcError::new(
+            RpcErrorCode::NotInitialized,
+            format!(
+                "cannot route via_machine '{target}': local machine identity is not initialized (run `sm machine init` or `sm machine join-init`)"
+            ),
+        ));
     }
 
     let store = MachineStore::new(paths.clone());
@@ -2109,26 +2382,30 @@ async fn handle_use_transfer_via_machine(
                         });
                     }
 
+                    let mut atomic_dest = AtomicGetDest::prepare(local_path)?;
                     let (scp_out, scp_stderr, scp_redacted) = crate::peer::scp_with_machine(
                         paths,
                         &vault_copy,
                         target_machine,
                         ScpDirection::Get,
-                        local_path,
+                        atomic_dest.path(),
                         &stage.stage_path,
                         p.recursive,
                         timeout_ms,
                     )
                     .await?;
-                    let bytes = if local_path.exists() {
-                        local_path_size(local_path)?
+                    let bytes = if atomic_dest.path().exists() {
+                        local_path_size(atomic_dest.path())?
                     } else {
                         0
                     };
-                    if scp_out.exit_code == Some(0) && bytes > max_bytes {
-                        return Err(RpcError::policy_denied(format!(
-                            "received transfer size {bytes} exceeds allowed maximum {max_bytes}"
-                        )));
+                    if scp_out.exit_code == Some(0) {
+                        if bytes > max_bytes {
+                            return Err(RpcError::policy_denied(format!(
+                                "received transfer size {bytes} exceeds allowed maximum {max_bytes}"
+                            )));
+                        }
+                        atomic_dest.commit(local_path, p.recursive)?;
                     }
                     let combined_stderr = match (
                         remote_res.stderr_redacted.trim().is_empty(),
@@ -2834,6 +3111,15 @@ async fn handle_workspace_exec(
         "sh -c".to_string()
     };
 
+    let policy = Policy::load(&paths).unwrap_or_default();
+    let require_os_sandbox = if cfg!(target_os = "macos") {
+        true
+    } else if cfg!(target_os = "linux") {
+        !policy.workspace_allow_unsandboxed_linux
+    } else {
+        false
+    };
+
     let spec = SandboxExecSpec {
         ctx,
         cwd: p.cwd.clone(),
@@ -2842,7 +3128,7 @@ async fn handle_workspace_exec(
         env: env_vec,
         timeout_ms,
         max_output_bytes: p.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES),
-        require_os_sandbox: cfg!(target_os = "macos"),
+        require_os_sandbox,
         block_git_push: false,
     };
 
@@ -2892,10 +3178,16 @@ async fn handle_hub_online(state: &Arc<Mutex<DaemonState>>) -> Result<serde_json
         (ctx, sync_cfg.hub.url)
     };
 
+    let cluster_key = hub_ctx
+        .local_identity
+        .cluster_key_bytes()
+        .map_err(|e| RpcError::from_core(&e))?;
+    let cluster_id = derive_cluster_id(&cluster_key);
     let online = crate::hub::hub_list_online(
         &hub_ctx.hub_url,
         &hub_ctx.hub_token,
         &hub_ctx.local_identity.machine_id,
+        Some(&cluster_id),
     )
     .await
     .map_err(crate::peer::map_hub_error)?;

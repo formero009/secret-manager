@@ -51,8 +51,15 @@ pub const SANDBOX_BACKEND_FULL_UNRESTRICTED: &str = "full-unrestricted";
 const MACOS_SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
 
 /// Exact-match environment variable names blocked from injection and scrubbed from child env
-/// to prevent dynamic-loader, shell-startup, or git-hook execution hijacking.
+/// to prevent dynamic-loader, shell-startup, pager, editor, or git-hook execution hijacking.
 const DANGEROUS_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "PAGER",
+    "MANPAGER",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "EDITOR",
+    "VISUAL",
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
     "LD_AUDIT",
@@ -76,13 +83,37 @@ const DANGEROUS_ENV_KEYS: &[&str] = &[
     "FPATH",
     "GIT_SSH",
     "GIT_SSH_COMMAND",
+    "GIT_PROXY_COMMAND",
     "GIT_EXEC_PATH",
     "GIT_TEMPLATE_DIR",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_EXTERNAL_DIFF",
     "GIT_ASKPASS",
     "SSH_ASKPASS",
+    "RIPGREP_CONFIG_PATH",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "PYTHONINSPECT",
+    "PERL5OPT",
+    "RUBYOPT",
+];
+
+/// Fixed safe system PATH directories used in `Readonly` mode (never contains workspace paths).
+const SAFE_READONLY_PATH_DIRS: &[&str] = &[
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
 ];
 
 /// Programs allowed in `Readonly` mode (matched by basename).
@@ -110,6 +141,7 @@ const DEV_BLOCKED_PROGRAMS: &[&str] = &[
     "su",
     "doas",
     "pkexec",
+    "eval",
     "chown",
     "chroot",
     "mount",
@@ -130,6 +162,8 @@ const DEV_BLOCKED_PROGRAMS: &[&str] = &[
 /// or vault state tampering.
 const BLOCKED_SM_SUBCOMMANDS: &[&str] = &[
     "get",
+    "set",
+    "rm",
     "migrate",
     "lock",
     "unlock",
@@ -140,6 +174,12 @@ const BLOCKED_SM_SUBCOMMANDS: &[&str] = &[
     "daemon",
     "export",
     "import",
+    "machine",
+    "workspace",
+    "sync",
+    "profile",
+    "hub",
+    "peer-rpc",
 ];
 
 /// Specification for executing a command or shell script inside the workspace sandbox.
@@ -196,7 +236,7 @@ impl SandboxExecSpec {
 }
 
 fn default_require_os_sandbox() -> bool {
-    cfg!(target_os = "macos")
+    cfg!(any(target_os = "macos", target_os = "linux"))
 }
 
 /// Result of [`workspace_exec`].
@@ -212,13 +252,53 @@ pub struct SandboxExecOutput {
 }
 
 /// Returns true if an environment variable key is a dangerous dynamic-loader,
-/// shell-startup, or git command-injection variable.
+/// shell-startup, pager/editor, or git command-injection variable.
 pub fn is_dangerous_env_key(key: &str) -> bool {
     let upper = key.trim().to_ascii_uppercase();
-    if upper.starts_with("DYLD_") {
+    if upper.starts_with("DYLD_")
+        || upper.starts_with("LD_")
+        || upper.starts_with("GIT_CONFIG_KEY_")
+        || upper.starts_with("GIT_CONFIG_VALUE_")
+    {
         return true;
     }
     DANGEROUS_ENV_KEYS.contains(&upper.as_str())
+}
+
+fn build_safe_readonly_path(canonical_root: &Path) -> String {
+    SAFE_READONLY_PATH_DIRS
+        .iter()
+        .filter(|dir| {
+            let p = Path::new(dir);
+            let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            !canon.starts_with(canonical_root)
+        })
+        .copied()
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn sanitize_inherited_path(canonical_root: &Path) -> String {
+    let mut kept = Vec::new();
+    if let Some(raw) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&raw) {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
+            let canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if canon.starts_with(canonical_root) {
+                continue;
+            }
+            if let Some(s) = dir.to_str() {
+                kept.push(s.to_string());
+            }
+        }
+    }
+    if kept.is_empty() {
+        build_safe_readonly_path(canonical_root)
+    } else {
+        kept.join(":")
+    }
 }
 
 /// Validate and filter caller-supplied environment bindings, dropping dangerous loader/hook
@@ -423,13 +503,20 @@ pub async fn workspace_exec(spec: SandboxExecSpec) -> WorkspaceResult<SandboxExe
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    // Scrub dangerous loader / shell-hook env vars inherited from parent.
+    // Scrub dangerous loader / shell-hook / git-config / pager env vars inherited from parent.
     for key in DANGEROUS_ENV_KEYS {
-        cmd.env_remove(key);
+        if *key != "PATH" {
+            cmd.env_remove(key);
+        }
     }
     for (k, _) in std::env::vars_os() {
         let s = k.to_string_lossy();
-        if s.to_ascii_uppercase().starts_with("DYLD_") {
+        let upper = s.to_ascii_uppercase();
+        if upper.starts_with("DYLD_")
+            || upper.starts_with("LD_")
+            || upper.starts_with("GIT_CONFIG_KEY_")
+            || upper.starts_with("GIT_CONFIG_VALUE_")
+        {
             cmd.env_remove(&k);
         }
     }
@@ -437,6 +524,21 @@ pub async fn workspace_exec(spec: SandboxExecSpec) -> WorkspaceResult<SandboxExe
     // Apply caller-supplied safe env vars.
     for (k, v) in &safe_env {
         cmd.env(k, v);
+    }
+
+    // Pin or sanitize PATH so workspace-planted executables cannot hijack commands.
+    match spec.ctx.mode {
+        SandboxMode::Readonly => {
+            cmd.env("PATH", build_safe_readonly_path(&canonical_root))
+                .env("PAGER", "cat")
+                .env("GIT_PAGER", "cat")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0");
+        }
+        SandboxMode::WorkspaceDev => {
+            cmd.env("PATH", sanitize_inherited_path(&canonical_root));
+        }
+        SandboxMode::Full => {}
     }
 
     // Force isolated per-execution temp dir for child process.
@@ -656,6 +758,44 @@ pub fn escape_sbpl_string(path: &Path) -> WorkspaceResult<String> {
     Ok(out)
 }
 
+/// Escape a path as a case-insensitive POSIX ERE literal for inclusion inside a Seatbelt
+/// `(regex #"...")` predicate.
+///
+/// macOS Seatbelt uses POSIX ERE (which does NOT support Perl `(?i)`), so ASCII letters are
+/// expanded to `[aA]` character classes to block APFS case-insensitive path bypasses.
+/// Inside SBPL `#"..."` regex literals, backslashes are passed directly to the regex engine
+/// (so `.` becomes `\.`, NOT `\\.`), while `"` is escaped as `\"`.
+fn escape_sbpl_ere_ci(path: &Path) -> WorkspaceResult<String> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| WorkspaceError::InvalidParams("sandbox path must be valid UTF-8".into()))?;
+    if s.contains('\0') || s.contains('\n') || s.contains('\r') {
+        return Err(WorkspaceError::InvalidParams(
+            "sandbox path contains disallowed control characters".into(),
+        ));
+    }
+    let mut ere = String::with_capacity(s.len() * 2);
+    for ch in s.chars() {
+        if ch.is_ascii_alphabetic() {
+            ere.push('[');
+            ere.push(ch.to_ascii_lowercase());
+            ere.push(ch.to_ascii_uppercase());
+            ere.push(']');
+        } else if ch == '"' {
+            ere.push_str("\\\"");
+        } else if matches!(
+            ch,
+            '\\' | '.' | '^' | '$' | '|' | '?' | '*' | '+' | '(' | ')' | '[' | ']' | '{' | '}'
+        ) {
+            ere.push('\\');
+            ere.push(ch);
+        } else {
+            ere.push(ch);
+        }
+    }
+    Ok(ere)
+}
+
 /// Build a macOS Seatbelt SBPL profile enforcing write isolation and sensitive-directory hiding.
 ///
 /// All paths passed in MUST already be canonicalized so `/var` -> `/private/var` and
@@ -667,7 +807,9 @@ pub fn build_macos_sbpl_profile(
     sensitive_dirs: &[PathBuf],
 ) -> WorkspaceResult<String> {
     let ws_esc = escape_sbpl_string(canonical_workspace)?;
+    let ws_ere_ci = escape_sbpl_ere_ci(canonical_workspace)?;
     let tmp_esc = escape_sbpl_string(canonical_exec_tmp)?;
+    let git_dir_esc = escape_sbpl_string(&canonical_workspace.join(".git"))?;
     let git_hooks_esc = escape_sbpl_string(&canonical_workspace.join(".git/hooks"))?;
     let git_config_esc = escape_sbpl_string(&canonical_workspace.join(".git/config"))?;
 
@@ -678,10 +820,22 @@ pub fn build_macos_sbpl_profile(
 
     if mode == SandboxMode::WorkspaceDev {
         sbpl.push_str(&format!("(allow file-write* (subpath \"{ws_esc}\"))\n"));
-        // Last-match wins in Seatbelt: re-deny `.git/hooks` and `.git/config` writes after
-        // allowing the workspace root so sandboxed code cannot plant host git hooks.
+        // Last-match wins in Seatbelt: re-deny `.git` unlink/rename and `.git/hooks`,
+        // `.git/config*`, `.git/info/attributes`, `.git/modules/**/(hooks|config*)` writes
+        // case-insensitively (POSIX ERE character classes) so APFS case variants or `mv .git`
+        // cannot bypass host git hook protection while keeping normal `git status/add/commit`.
         sbpl.push_str(&format!(
-            "(deny file-write* (subpath \"{git_hooks_esc}\") (literal \"{git_hooks_esc}\") (literal \"{git_config_esc}\"))\n"
+            "(deny file-write* (subpath \"{git_hooks_esc}\") (literal \"{git_hooks_esc}\") (literal \"{git_config_esc}\") (literal \"{git_dir_esc}\") (regex #\"^{ws_ere_ci}(/.*)?/\\.[gG][iI][tT]$\") (regex #\"^{ws_ere_ci}(/.*)?/\\.[gG][iI][tT]/([hH][oO][oO][kK][sS](/.*)?|[cC][oO][nN][fF][iI][gG]([./].*)?|[iI][nN][fF][oO]/[aA][tT][tT][rR][iI][bB][uU][tT][eE][sS]|[mM][oO][dD][uU][lL][eE][sS](/.*)?/([hH][oO][oO][kK][sS](/.*)?|[cC][oO][nN][fF][iI][gG]([./].*)?))$\"))\n"
+        ));
+        sbpl.push_str(&format!(
+            "(deny file-write-unlink (literal \"{git_dir_esc}\") (regex #\"^{ws_ere_ci}(/.*)?/\\.[gG][iI][tT]$\"))\n"
+        ));
+        // Also deny modifying/renaming sensitive files inside the workspace so `mv .env safe.txt` cannot bypass read blocks.
+        sbpl.push_str(&format!(
+            "(deny file-write* (regex #\"^{ws_ere_ci}/(.*/)?\\.[eE][nN][vV](\\.[^/]+)?$\") (regex #\"^{ws_ere_ci}/.*\\.([pP][eE][mM]|[kK][eE][yY]|[pP]12|[pP][fF][xX]|[kK][dD][bB][xX]|[sS][mM][pP][kK][gG])$\") (regex #\"^{ws_ere_ci}/(.*/)?[iI][dD]_([rR][sS][aA]|[eE][dD]25519|[eE][cC][dD][sS][aA]|[dD][sS][aA])[^/]*$\"))\n"
+        ));
+        sbpl.push_str(&format!(
+            "(allow file-write* (regex #\"^{ws_ere_ci}/(.*/)?\\.[eE][nN][vV]\\.([eE][xX][aA][mM][pP][lL][eE]|[sS][aA][mM][pP][lL][eE]|[tT][eE][mM][pP][lL][aA][tT][eE])$\") (regex #\"^{ws_ere_ci}/(.*/)?[iI][dD]_([rR][sS][aA]|[eE][dD]25519|[eE][cC][dD][sS][aA]|[dD][sS][aA])[^/]*\\.[pP][uU][bB]$\"))\n"
         ));
     }
 
@@ -689,7 +843,17 @@ pub fn build_macos_sbpl_profile(
         "(allow file-write* (subpath \"{tmp_esc}\") (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n"
     ));
 
-    // Block sensitive directories from both reads and writes at the kernel layer.
+    // Block sensitive secret files from kernel reads (case-insensitive POSIX ERE),
+    // exempting safe `.env.(example|sample|template)` and `id_*.pub` templates.
+    // Note: `*.pem`/`*.key` are scoped to the workspace so system TLS CA bundles remain readable.
+    sbpl.push_str(&format!(
+        "(deny file-read* (regex #\"/\\.[eE][nN][vV](\\.[^/]+)?$\") (regex #\"\\.([pP]12|[pP][fF][xX]|[kK][dD][bB][xX]|[sS][mM][pP][kK][gG])$\") (regex #\"/[iI][dD]_([rR][sS][aA]|[eE][dD]25519|[eE][cC][dD][sS][aA]|[dD][sS][aA])[^/]*$\") (regex #\"^{ws_ere_ci}/.*\\.([pP][eE][mM]|[kK][eE][yY])$\"))\n"
+    ));
+    sbpl.push_str(
+        "(allow file-read* (regex #\"/\\.[eE][nN][vV]\\.([eE][xX][aA][mM][pP][lL][eE]|[sS][aA][mM][pP][lL][eE]|[tT][eE][mM][pP][lL][aA][tT][eE])$\") (regex #\"/[iI][dD]_([rR][sS][aA]|[eE][dD]25519|[eE][cC][dD][sS][aA]|[dD][sS][aA])[^/]*\\.[pP][uU][bB]$\"))\n",
+    );
+
+    // Block sensitive directories from both reads and writes at the kernel layer (placed last for highest precedence).
     let mut unique_sensitive = Vec::new();
     let mut seen = HashSet::new();
     for dir in sensitive_dirs {
@@ -745,14 +909,27 @@ pub fn build_linux_bwrap_args(
     match mode {
         SandboxMode::WorkspaceDev => {
             out.extend(["--bind".into(), ws.clone(), ws.clone()]);
-            let git_hooks = canonical_workspace.join(".git/hooks");
+            let git_dir = canonical_workspace.join(".git");
+            let git_hooks = git_dir.join("hooks");
             if git_hooks.exists() {
                 let p = path_to_utf8(&git_hooks)?;
                 out.extend(["--ro-bind".into(), p.clone(), p]);
+            } else if git_dir.is_dir() {
+                // Bind a read-only empty directory over `.git/hooks` when `.git` exists without `hooks/`.
+                let empty_hooks = canonical_exec_tmp.join(".sm-ro-empty-hooks");
+                let _ = fs::create_dir_all(&empty_hooks);
+                if let (Ok(src), Ok(dst)) = (path_to_utf8(&empty_hooks), path_to_utf8(&git_hooks)) {
+                    out.extend(["--ro-bind".into(), src, dst]);
+                }
             }
-            let git_config = canonical_workspace.join(".git/config");
+            let git_config = git_dir.join("config");
             if git_config.exists() {
                 let p = path_to_utf8(&git_config)?;
+                out.extend(["--ro-bind".into(), p.clone(), p]);
+            }
+            let git_attrs = git_dir.join("info/attributes");
+            if git_attrs.exists() {
+                let p = path_to_utf8(&git_attrs)?;
                 out.extend(["--ro-bind".into(), p.clone(), p]);
             }
         }
@@ -760,6 +937,17 @@ pub fn build_linux_bwrap_args(
             out.extend(["--ro-bind".into(), ws.clone(), ws]);
         }
         SandboxMode::Full => {}
+    }
+
+    // Mask sensitive regular files inside the workspace (depth <= 2) with `/dev/null`.
+    if matches!(mode, SandboxMode::WorkspaceDev | SandboxMode::Readonly) {
+        let mut sensitive_files = Vec::new();
+        collect_workspace_sensitive_files(canonical_workspace, 0, 2, &mut sensitive_files);
+        for file_path in sensitive_files {
+            if let Ok(p) = path_to_utf8(&file_path) {
+                out.extend(["--ro-bind".into(), "/dev/null".into(), p]);
+            }
+        }
     }
 
     out.extend(["--bind".into(), exec_tmp.clone(), "/tmp".into()]);
@@ -785,6 +973,45 @@ pub fn build_linux_bwrap_args(
     out.extend(["--chdir".into(), cwd, "--".into(), program.to_string()]);
     out.extend(args.iter().cloned());
     Ok(out)
+}
+
+fn collect_workspace_sensitive_files(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > max_depth || out.len() >= 128 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        if out.len() >= 128 {
+            break;
+        }
+        let path = ent.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if meta.file_type().is_file() {
+            if is_sensitive_filename(name) {
+                out.push(path);
+            }
+        } else if meta.file_type().is_dir()
+            && depth < max_depth
+            && !matches!(name, ".git" | "node_modules" | "target" | ".venv" | "venv")
+        {
+            collect_workspace_sensitive_files(&path, depth + 1, max_depth, out);
+        }
+    }
 }
 
 fn path_to_utf8(path: &Path) -> WorkspaceResult<String> {
@@ -816,6 +1043,12 @@ fn validate_readonly_command(
     canonical_cwd: &Path,
     command: &[String],
 ) -> WorkspaceResult<()> {
+    if command[0].contains('/') || command[0].contains('\\') {
+        return Err(WorkspaceError::PolicyDenied(
+            "readonly mode forbids executable paths containing '/' or '\\'; specify bare command name only"
+                .into(),
+        ));
+    }
     let prog = program_basename(&command[0]);
     if !READONLY_ALLOWED_PROGRAMS.contains(&prog.as_str()) {
         return Err(WorkspaceError::PolicyDenied(format!(
@@ -828,17 +1061,6 @@ fn validate_readonly_command(
         "find" => validate_readonly_find(ctx, canonical_root, canonical_cwd, args)?,
         "git" => validate_readonly_git(ctx, canonical_root, canonical_cwd, args)?,
         "rg" => {
-            for arg in args {
-                if arg == "--pre"
-                    || arg.starts_with("--pre=")
-                    || arg == "--pre-glob"
-                    || arg.starts_with("--pre-glob=")
-                {
-                    return Err(WorkspaceError::PolicyDenied(
-                        "rg --pre is forbidden in readonly mode".into(),
-                    ));
-                }
-            }
             validate_readonly_search_args(ctx, canonical_root, canonical_cwd, args, true)?;
         }
         "grep" => {
@@ -897,11 +1119,14 @@ fn validate_readonly_git(
     args: &[String],
 ) -> WorkspaceResult<()> {
     const FORBIDDEN_GIT_GLOBAL: &[&str] = &[
+        "-p",
+        "--paginate",
         "-c",
         "--config-env",
         "--exec-path",
         "--git-dir",
         "--work-tree",
+        "--no-index",
         "--namespace",
         "--super-prefix",
         "--bare",
@@ -916,6 +1141,17 @@ fn validate_readonly_git(
                     "git global flag '{a}' is forbidden in readonly mode"
                 )));
             }
+        }
+        // Reject bundled short options containing `-p` or `-c` before subcommand (e.g. `-pc...`).
+        if a.starts_with('-')
+            && !a.starts_with("--")
+            && a != "-C"
+            && !a.starts_with("-C")
+            && a.chars().skip(1).any(|c| matches!(c, 'p' | 'c'))
+        {
+            return Err(WorkspaceError::PolicyDenied(format!(
+                "git global flag '{a}' is forbidden in readonly mode"
+            )));
         }
         if a == "-C" {
             let Some(dir_arg) = args.get(i + 1) else {
@@ -1087,9 +1323,18 @@ fn validate_readonly_git(
                 ));
             }
         }
-        "diff" | "log" | "show" => {
+        "diff" | "log" | "show" | "grep" => {
             for a in sub_args {
-                if a == "--output" || a.starts_with("--output=") || a == "--ext-diff" {
+                if a == "--output"
+                    || a.starts_with("--output=")
+                    || a == "--ext-diff"
+                    || a == "--no-index"
+                    || a == "--textconv"
+                    || a == "-f"
+                    || a.starts_with("-f") && !a.starts_with("--")
+                    || a == "--file"
+                    || a.starts_with("--file=")
+                {
                     return Err(WorkspaceError::PolicyDenied(format!(
                         "git {subcmd} flag '{a}' is forbidden in readonly mode"
                     )));
@@ -1130,6 +1375,11 @@ fn validate_readonly_file_args(
             continue;
         }
         if !after_dd && a.starts_with('-') && a != "-" {
+            if prog == "wc" && (a == "--files0-from" || a.starts_with("--files0-from=")) {
+                return Err(WorkspaceError::PolicyDenied(
+                    "wc --files0-from is forbidden in readonly mode".into(),
+                ));
+            }
             // Options taking a numeric/format operand rather than a file path.
             if matches!(
                 (prog, a.as_str()),
@@ -1163,10 +1413,7 @@ fn validate_readonly_search_args(
 
     for a in args {
         if let Some(flag) = expect_value_flag.take() {
-            if matches!(flag, "-f" | "--file") {
-                validate_readonly_path_arg(ctx, canonical_root, canonical_cwd, a)?;
-                pattern_seen = true;
-            } else if matches!(flag, "-e" | "--regexp") {
+            if matches!(flag, "-e" | "--regexp") {
                 pattern_seen = true;
             }
             continue;
@@ -1176,11 +1423,28 @@ fn validate_readonly_search_args(
             continue;
         }
         if !after_dd && a.starts_with('-') && a != "-" {
+            // Block file-reading and preprocessor flags across both `grep` and `rg`.
+            if a == "-f"
+                || a == "--file"
+                || a.starts_with("--file=")
+                || a == "--pre"
+                || a.starts_with("--pre=")
+                || a == "--pre-glob"
+                || a.starts_with("--pre-glob=")
+                || a == "--ignore-file"
+                || a.starts_with("--ignore-file=")
+                || a == "--ignore-file-case-insensitive"
+                || a == "--exclude-from"
+                || a.starts_with("--exclude-from=")
+                || (!a.starts_with("--") && a.chars().skip(1).any(|c| c == 'f'))
+            {
+                return Err(WorkspaceError::PolicyDenied(format!(
+                    "search flag '{a}' is forbidden in readonly mode"
+                )));
+            }
             if matches!(
                 a.as_str(),
                 "-e" | "--regexp"
-                    | "-f"
-                    | "--file"
                     | "-m"
                     | "--max-count"
                     | "-A"
@@ -1198,13 +1462,12 @@ fn validate_readonly_search_args(
             ) {
                 expect_value_flag = Some(a.as_str());
             } else if let Some((lhs, rhs)) = a.split_once('=') {
-                if matches!(lhs, "--file") {
-                    validate_readonly_path_arg(ctx, canonical_root, canonical_cwd, rhs)?;
+                if matches!(lhs, "--regexp") {
                     pattern_seen = true;
-                } else if matches!(lhs, "--regexp") {
-                    pattern_seen = true;
+                } else {
+                    check_arg_not_sensitive_literal(ctx, canonical_root, rhs)?;
                 }
-            } else if is_rg && a.starts_with("-e") && a.len() > 2 {
+            } else if (is_rg || a.starts_with("-e")) && a.starts_with("-e") && a.len() > 2 {
                 pattern_seen = true;
             }
             continue;
@@ -1479,6 +1742,11 @@ fn validate_dev_git(args: &[String], block_git_push: bool) -> WorkspaceResult<()
                     )));
                 }
             }
+        }
+        "config" => {
+            return Err(WorkspaceError::PolicyDenied(
+                "`git config` is forbidden in workspace-dev mode".into(),
+            ));
         }
         _ => {}
     }

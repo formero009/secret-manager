@@ -246,26 +246,46 @@ fn build_auth_mac_input(
     nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
     role: &str,
     machine_id: &str,
+    machine_name: Option<&str>,
+    platform: Option<&str>,
+    cluster_id: Option<&str>,
 ) -> Result<Vec<u8>> {
+    let name_s = machine_name.unwrap_or("");
+    let plat_s = platform.unwrap_or("");
+    let cluster_s = cluster_id.unwrap_or("");
     let mut buf = Vec::with_capacity(
-        HUB_AUTH_HMAC_DOMAIN.len() + HUB_CHALLENGE_NONCE_LEN + 8 + role.len() + machine_id.len(),
+        HUB_AUTH_HMAC_DOMAIN.len()
+            + HUB_CHALLENGE_NONCE_LEN
+            + 20
+            + role.len()
+            + machine_id.len()
+            + name_s.len()
+            + plat_s.len()
+            + cluster_s.len(),
     );
     buf.extend_from_slice(HUB_AUTH_HMAC_DOMAIN);
     buf.extend_from_slice(nonce);
     push_len_prefixed(&mut buf, role.as_bytes())?;
     push_len_prefixed(&mut buf, machine_id.as_bytes())?;
+    push_len_prefixed(&mut buf, name_s.as_bytes())?;
+    push_len_prefixed(&mut buf, plat_s.as_bytes())?;
+    push_len_prefixed(&mut buf, cluster_s.as_bytes())?;
     Ok(buf)
 }
 
-/// Compute the challenge-response authentication MAC:
-/// `HMAC-SHA256(hub_token_bytes, "sm/hub/auth-v1" || nonce || len(role) || role || len(machine_id) || machine_id)`.
+/// Compute the challenge-response authentication MAC binding nonce, role, machine_id,
+/// and handshake metadata (`machine_name`, `platform`, `cluster_id`):
+/// `HMAC-SHA256(hub_token_bytes, "sm/hub/auth-v1" || nonce || LP(role) || LP(machine_id) || LP(machine_name) || LP(platform) || LP(cluster_id))`.
 pub fn compute_hub_auth_mac(
     token: &HubAuthToken,
     nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
     role: &str,
     machine_id: &str,
+    machine_name: Option<&str>,
+    platform: Option<&str>,
+    cluster_id: Option<&str>,
 ) -> Result<[u8; 32]> {
-    let input = build_auth_mac_input(nonce, role, machine_id)?;
+    let input = build_auth_mac_input(nonce, role, machine_id, machine_name, platform, cluster_id)?;
     Ok(hmac_sha256(token.as_bytes(), &input))
 }
 
@@ -275,17 +295,32 @@ pub fn compute_hub_auth_mac_b64(
     nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
     role: &str,
     machine_id: &str,
+    machine_name: Option<&str>,
+    platform: Option<&str>,
+    cluster_id: Option<&str>,
 ) -> Result<String> {
-    let mac = compute_hub_auth_mac(token, nonce, role, machine_id)?;
+    let mac = compute_hub_auth_mac(
+        token,
+        nonce,
+        role,
+        machine_id,
+        machine_name,
+        platform,
+        cluster_id,
+    )?;
     Ok(BASE64.encode(&mac))
 }
 
 /// Constant-time verify a Base64-encoded challenge-response MAC.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_hub_auth_mac(
     token: &HubAuthToken,
     nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
     role: &str,
     machine_id: &str,
+    machine_name: Option<&str>,
+    platform: Option<&str>,
+    cluster_id: Option<&str>,
     response_b64: &str,
 ) -> bool {
     let Ok(provided) = BASE64.decode(response_b64.as_bytes()) else {
@@ -294,7 +329,15 @@ pub fn verify_hub_auth_mac(
     if provided.len() != 32 {
         return false;
     }
-    let Ok(expected) = compute_hub_auth_mac(token, nonce, role, machine_id) else {
+    let Ok(expected) = compute_hub_auth_mac(
+        token,
+        nonce,
+        role,
+        machine_id,
+        machine_name,
+        platform,
+        cluster_id,
+    ) else {
         return false;
     };
     ct_eq(&provided, &expected)
@@ -510,6 +553,29 @@ pub fn open_e2ee_frame(
     )
 }
 
+/// Authenticate, decrypt, and validate an E2EE Base64 frame against the
+/// expected routing metadata and the default ±300s timestamp window,
+/// returning `(plaintext, frame_unix_secs)`.
+pub fn open_e2ee_frame_with_ts(
+    cluster_key: &[u8; CLUSTER_KEY_LEN],
+    expected_request_id: &str,
+    expected_from: &str,
+    expected_to: &str,
+    expect_response: bool,
+    frame_b64: &str,
+) -> Result<(Vec<u8>, i64)> {
+    open_e2ee_frame_at_with_ts(
+        cluster_key,
+        expected_request_id,
+        expected_from,
+        expected_to,
+        expect_response,
+        frame_b64,
+        Utc::now().timestamp(),
+        HUB_E2EE_CLOCK_SKEW_SECS,
+    )
+}
+
 /// Authenticate, decrypt, and validate an E2EE Base64 frame against an explicit
 /// reference UTC timestamp and skew tolerance (seconds).
 #[allow(clippy::too_many_arguments)]
@@ -523,6 +589,32 @@ pub fn open_e2ee_frame_at(
     now_secs: i64,
     max_skew_secs: i64,
 ) -> Result<Vec<u8>> {
+    let (payload, _) = open_e2ee_frame_at_with_ts(
+        cluster_key,
+        expected_request_id,
+        expected_from,
+        expected_to,
+        expect_response,
+        frame_b64,
+        now_secs,
+        max_skew_secs,
+    )?;
+    Ok(payload)
+}
+
+/// Authenticate, decrypt, and validate an E2EE Base64 frame against an explicit
+/// reference UTC timestamp and skew tolerance (seconds), returning `(plaintext, frame_unix_secs)`.
+#[allow(clippy::too_many_arguments)]
+pub fn open_e2ee_frame_at_with_ts(
+    cluster_key: &[u8; CLUSTER_KEY_LEN],
+    expected_request_id: &str,
+    expected_from: &str,
+    expected_to: &str,
+    expect_response: bool,
+    frame_b64: &str,
+    now_secs: i64,
+    max_skew_secs: i64,
+) -> Result<(Vec<u8>, i64)> {
     let max_raw_bytes =
         HUB_E2EE_HEADER_LEN + HUB_E2EE_INNER_TS_LEN + MAX_HUB_E2EE_FRAME_BYTES + HUB_E2EE_TAG_LEN;
     let max_b64_bytes = max_raw_bytes.div_ceil(3) * 4;
@@ -598,15 +690,17 @@ pub fn open_e2ee_frame_at(
             "hub E2EE payload exceeds maximum allowed size".into(),
         ));
     }
-    Ok(payload)
+    Ok((payload, ts))
 }
 
 /// Bounded in-memory replay guard tracking seen `(from_machine, request_id, is_response)`
-/// tuples within the replay window.
+/// tuples within the replay window, plus a high-water timestamp floor (`min_accepted_unix_secs`)
+/// raised on capacity eviction so cache-flooding cannot re-enable replay of evicted frames.
 #[derive(Debug)]
 pub struct E2eeReplayGuard {
     capacity: usize,
     ttl_secs: i64,
+    min_accepted_unix_secs: Option<i64>,
     seen: HashMap<(String, String, bool), i64>,
     order: VecDeque<((String, String, bool), i64)>,
 }
@@ -622,6 +716,7 @@ impl E2eeReplayGuard {
         Self {
             capacity: capacity.max(1),
             ttl_secs: ttl_secs.max(1),
+            min_accepted_unix_secs: None,
             seen: HashMap::new(),
             order: VecDeque::new(),
         }
@@ -635,7 +730,29 @@ impl E2eeReplayGuard {
         is_response: bool,
         now_secs: i64,
     ) -> Result<()> {
+        self.check_and_record_with_ts(from_machine, request_id, is_response, now_secs, now_secs)
+    }
+
+    /// Record a frame key with its authenticated inner frame timestamp `frame_ts`.
+    ///
+    /// If capacity eviction previously occurred, rejects any frame with
+    /// `frame_ts <= min_accepted_unix_secs` to prevent cache-exhaustion replay.
+    pub fn check_and_record_with_ts(
+        &mut self,
+        from_machine: &str,
+        request_id: &str,
+        is_response: bool,
+        frame_ts: i64,
+        now_secs: i64,
+    ) -> Result<()> {
         self.evict_expired(now_secs);
+        if let Some(floor_ts) = self.min_accepted_unix_secs {
+            if frame_ts <= floor_ts {
+                return Err(Error::Crypto(
+                    "replayed or evicted-window hub E2EE frame rejected".into(),
+                ));
+            }
+        }
         let key = (
             from_machine.to_string(),
             request_id.to_string(),
@@ -648,13 +765,17 @@ impl E2eeReplayGuard {
             if let Some((oldest_key, oldest_ts)) = self.order.pop_front() {
                 if self.seen.get(&oldest_key) == Some(&oldest_ts) {
                     self.seen.remove(&oldest_key);
+                    self.min_accepted_unix_secs = Some(
+                        self.min_accepted_unix_secs
+                            .map_or(oldest_ts, |cur| cur.max(oldest_ts)),
+                    );
                 }
             } else {
                 break;
             }
         }
-        self.seen.insert(key.clone(), now_secs);
-        self.order.push_back((key, now_secs));
+        self.seen.insert(key.clone(), frame_ts);
+        self.order.push_back((key, frame_ts));
         Ok(())
     }
 
@@ -776,26 +897,41 @@ mod tests {
     }
 
     #[test]
-    fn challenge_response_mac_binds_nonce_role_and_machine_id() {
+    fn challenge_response_mac_binds_nonce_role_machine_id_and_metadata() {
         let token = HubAuthToken::generate();
         let wrong_token = HubAuthToken::generate();
         let nonce = generate_challenge_nonce();
 
-        let mac = compute_hub_auth_mac_b64(&token, &nonce, "tunnel", "machine-a").unwrap();
+        let mac = compute_hub_auth_mac_b64(
+            &token,
+            &nonce,
+            "tunnel",
+            "machine-a",
+            Some("node-a"),
+            Some("macos"),
+            Some("cluster-1"),
+        )
+        .unwrap();
         assert!(verify_hub_auth_mac(
             &token,
             &nonce,
             "tunnel",
             "machine-a",
+            Some("node-a"),
+            Some("macos"),
+            Some("cluster-1"),
             &mac
         ));
 
-        // Wrong token, nonce, role, or machine_id must all fail.
+        // Wrong token, nonce, role, machine_id, machine_name, platform, or cluster_id must all fail.
         assert!(!verify_hub_auth_mac(
             &wrong_token,
             &nonce,
             "tunnel",
             "machine-a",
+            Some("node-a"),
+            Some("macos"),
+            Some("cluster-1"),
             &mac
         ));
         let mut other_nonce = nonce;
@@ -805,6 +941,9 @@ mod tests {
             &other_nonce,
             "tunnel",
             "machine-a",
+            Some("node-a"),
+            Some("macos"),
+            Some("cluster-1"),
             &mac
         ));
         assert!(!verify_hub_auth_mac(
@@ -812,6 +951,9 @@ mod tests {
             &nonce,
             "client",
             "machine-a",
+            Some("node-a"),
+            Some("macos"),
+            Some("cluster-1"),
             &mac
         ));
         assert!(!verify_hub_auth_mac(
@@ -819,12 +961,48 @@ mod tests {
             &nonce,
             "tunnel",
             "machine-b",
+            Some("node-a"),
+            Some("macos"),
+            Some("cluster-1"),
+            &mac
+        ));
+        assert!(!verify_hub_auth_mac(
+            &token,
+            &nonce,
+            "tunnel",
+            "machine-a",
+            Some("spoofed-name"),
+            Some("macos"),
+            Some("cluster-1"),
+            &mac
+        ));
+        assert!(!verify_hub_auth_mac(
+            &token,
+            &nonce,
+            "tunnel",
+            "machine-a",
+            Some("node-a"),
+            Some("linux"),
+            Some("cluster-1"),
+            &mac
+        ));
+        assert!(!verify_hub_auth_mac(
+            &token,
+            &nonce,
+            "tunnel",
+            "machine-a",
+            Some("node-a"),
+            Some("macos"),
+            Some("cluster-2"),
             &mac
         ));
 
         // Length-prefix prevents concatenation ambiguity ("ab"+"c" != "a"+"bc").
-        let mac_ambig = compute_hub_auth_mac_b64(&token, &nonce, "ab", "c").unwrap();
-        assert!(!verify_hub_auth_mac(&token, &nonce, "a", "bc", &mac_ambig));
+        let mac_ambig =
+            compute_hub_auth_mac_b64(&token, &nonce, "ab", "c", None, None, None).unwrap();
+        assert!(!verify_hub_auth_mac(
+            &token, &nonce, "a", "bc", None, None, None, &mac_ambig
+        ));
     }
 
     #[test]
@@ -961,7 +1139,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_guard_rejects_duplicates_and_evicts_expired() {
+    fn replay_guard_rejects_duplicates_evicts_expired_and_raises_watermark_on_capacity() {
         let mut guard = E2eeReplayGuard::new(2, 10);
         guard.check_and_record("a", "r1", false, 100).unwrap();
         assert!(guard.check_and_record("a", "r1", false, 105).is_err());
@@ -969,5 +1147,26 @@ mod tests {
         guard.check_and_record("a", "r1", true, 105).unwrap();
         // After TTL expires, evicted and allowed again (outside clock skew in real life).
         guard.check_and_record("a", "r1", false, 120).unwrap();
+
+        // Capacity overflow raises min_accepted_unix_secs watermark, blocking replay of evicted entries.
+        let mut cap_guard = E2eeReplayGuard::new(2, 600);
+        cap_guard
+            .check_and_record_with_ts("a", "req-1", false, 1000, 1000)
+            .unwrap();
+        cap_guard
+            .check_and_record_with_ts("a", "req-2", false, 1001, 1001)
+            .unwrap();
+        // 3rd entry evicts req-1 (ts=1000) and raises watermark to 1000.
+        cap_guard
+            .check_and_record_with_ts("a", "req-3", false, 1002, 1002)
+            .unwrap();
+        // Attempting to replay evicted req-1 (ts=1000 <= 1000) MUST fail!
+        assert!(cap_guard
+            .check_and_record_with_ts("a", "req-1", false, 1000, 1003)
+            .is_err());
+        // Newer frame (ts=1003 > 1000) still succeeds.
+        cap_guard
+            .check_and_record_with_ts("a", "req-4", false, 1003, 1003)
+            .unwrap();
     }
 }

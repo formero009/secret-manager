@@ -17,7 +17,9 @@ use crate::error::{Error, Result};
 use crate::migrate::acquire_mutation_lock;
 use crate::paths::SmPaths;
 use crate::platform::private_fs;
-use crate::profile::{validate_secret_ref_name, JumpHop, ProfileAuth};
+use crate::profile::{
+    validate_secret_ref_name, validate_ssh_host, validate_ssh_user, JumpHop, ProfileAuth,
+};
 use crate::tombstone::{SyncItemKind, TombstoneRecord, TombstoneStore};
 use crate::types::{default_revision, normalize_description, validate_description};
 
@@ -278,16 +280,10 @@ pub struct MachineSshEndpoint {
 
 impl MachineSshEndpoint {
     pub fn validate(&self) -> Result<()> {
-        if self.host.trim().is_empty() {
-            return Err(Error::InvalidInput(
-                "machine ssh host must not be empty".into(),
-            ));
-        }
-        if self.user.trim().is_empty() {
-            return Err(Error::InvalidInput(
-                "machine ssh user must not be empty".into(),
-            ));
-        }
+        validate_ssh_host(&self.host)
+            .map_err(|e| Error::InvalidInput(format!("machine ssh host: {e}")))?;
+        validate_ssh_user(&self.user)
+            .map_err(|e| Error::InvalidInput(format!("machine ssh user: {e}")))?;
         if self.port == 0 {
             return Err(Error::InvalidInput(
                 "machine ssh port must be non-zero".into(),
@@ -297,11 +293,10 @@ impl MachineSshEndpoint {
             validate_secret_ref_name(auth.secret_ref())?;
         }
         for (i, hop) in self.jumps.iter().enumerate() {
-            if hop.host.trim().is_empty() || hop.user.trim().is_empty() {
-                return Err(Error::InvalidInput(format!(
-                    "machine ssh jumps[{i}] host/user must be non-empty"
-                )));
-            }
+            validate_ssh_host(&hop.host)
+                .map_err(|e| Error::InvalidInput(format!("machine ssh jumps[{i}].host: {e}")))?;
+            validate_ssh_user(&hop.user)
+                .map_err(|e| Error::InvalidInput(format!("machine ssh jumps[{i}].user: {e}")))?;
             if hop.port == 0 {
                 return Err(Error::InvalidInput(format!(
                     "machine ssh jumps[{i}].port must be non-zero"
@@ -310,9 +305,10 @@ impl MachineSshEndpoint {
             validate_secret_ref_name(hop.auth.secret_ref())?;
         }
         if let Some(bin) = &self.remote_sm_bin {
-            if bin.trim().is_empty() || bin.contains('\0') || bin.contains('\n') {
+            if bin.trim().is_empty() || bin.chars().any(|c| c.is_control()) {
                 return Err(Error::InvalidInput(
-                    "remote_sm_bin must be a non-empty single-line path".into(),
+                    "remote_sm_bin must be a non-empty single-line path without control characters"
+                        .into(),
                 ));
             }
         }

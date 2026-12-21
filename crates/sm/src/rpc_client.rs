@@ -51,6 +51,29 @@ fn zeroize_json_value(value: &mut serde_json::Value) {
 
 impl RpcClient {
     pub async fn connect(socket: &Path, principal: Principal, token: &str) -> anyhow::Result<Self> {
+        Self::connect_with_peer_forward(socket, principal, token, None).await
+    }
+
+    pub async fn connect_peer_forwarded(
+        socket: &Path,
+        agent_token: &str,
+        peer_forward_token: &str,
+    ) -> anyhow::Result<Self> {
+        Self::connect_with_peer_forward(
+            socket,
+            Principal::Agent,
+            agent_token,
+            Some(peer_forward_token),
+        )
+        .await
+    }
+
+    async fn connect_with_peer_forward(
+        socket: &Path,
+        principal: Principal,
+        token: &str,
+        peer_forward_token: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let transport = local_rpc_transport();
         let expected = process_control().current_executable_identity()?;
         let identity = transport
@@ -85,6 +108,7 @@ impl RpcClient {
                 serde_json::to_value(AuthParams {
                     principal,
                     token: token.to_string(),
+                    peer_forward_token: peer_forward_token.map(str::to_string),
                 })?,
             ),
         )

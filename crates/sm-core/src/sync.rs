@@ -515,8 +515,14 @@ pub fn merge_sync_bundle(paths: &SmPaths, bundle: &SyncBundle) -> Result<SyncMer
         &mut summary,
     )?;
 
-    // 4. Merge managed machines (LWW + Tombstone keyed by `machine_id`).
-    merge_machines_locked(paths, &bundle.machines, &tomb_by_id, &mut summary)?;
+    // 4. Merge managed machines (LWW + Tombstone preserving both `machine_id` and `name` uniqueness).
+    merge_machines_locked(
+        paths,
+        &bundle.machines,
+        &tomb_by_id,
+        &tomb_by_name,
+        &mut summary,
+    )?;
 
     // 5. Persist merged tombstones only if changed.
     if merged_tombstones != local_tombstones {
@@ -807,6 +813,7 @@ fn merge_machines_locked(
     paths: &SmPaths,
     remote_machines: &[MachineRecord],
     tomb_by_id: &HashMap<(SyncItemKind, String), VersionKey>,
+    tomb_by_name: &HashMap<(SyncItemKind, String), VersionKey>,
     summary: &mut SyncMergeSummary,
 ) -> Result<()> {
     let store = MachineStore::new(paths.clone());
@@ -816,6 +823,7 @@ fn merge_machines_locked(
         .map(|m| (m.machine_id.clone(), m.clone()))
         .collect();
 
+    // Phase A: deduplicate by `machine_id` and apply id-scoped tombstones.
     let mut by_id: BTreeMap<String, MachineCandidate> = BTreeMap::new();
     for m in &local_machines {
         by_id.insert(
@@ -847,7 +855,35 @@ fn merge_machines_locked(
         },
     );
 
-    for (id, cand) in &by_id {
+    // Phase B: resolve same-name conflicts across distinct `machine_id`s deterministically
+    // and enforce name-scoped tombstones (matching `merge_profiles_locked`).
+    let mut by_name: BTreeMap<String, MachineCandidate> = BTreeMap::new();
+    for cand in by_id.into_values() {
+        let name = cand.record.name.clone();
+        let replace = match by_name.get(&name) {
+            None => true,
+            Some(existing) => {
+                let ck = cand.version_key();
+                let ek = existing.version_key();
+                ck > ek || (ck == ek && existing.from_remote && !cand.from_remote)
+            }
+        };
+        if replace {
+            by_name.insert(name, cand);
+        }
+    }
+    by_name.retain(
+        |name, cand| match tomb_by_name.get(&(SyncItemKind::Machine, name.clone())) {
+            Some(tomb_vk) => cand.version_key() > *tomb_vk,
+            None => true,
+        },
+    );
+
+    // Phase C: persist winning records and clean up deleted or name-conflict losers.
+    let mut winning_ids: HashSet<String> = HashSet::with_capacity(by_name.len());
+    for cand in by_name.values() {
+        let id = &cand.record.machine_id;
+        winning_ids.insert(id.clone());
         match local_by_id.get(id) {
             None => {
                 MachineStore::write_record_locked(paths, &cand.record)?;
@@ -863,7 +899,7 @@ fn merge_machines_locked(
     }
 
     for local_id in local_by_id.keys() {
-        if !by_id.contains_key(local_id) {
+        if !winning_ids.contains(local_id) {
             let path = paths.machine_record_path(local_id);
             if path.is_file() {
                 private_fs().remove_private(&path)?;

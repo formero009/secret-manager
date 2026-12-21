@@ -14,11 +14,15 @@ pub const JSONRPC_VERSION: &str = "2.0";
 pub struct AuthParams {
     pub principal: Principal,
     pub token: String,
+    /// Optional internal token used strictly by `sm peer-rpc` to prove authenticated peer forwarding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_forward_token: Option<String>,
 }
 
 impl Drop for AuthParams {
     fn drop(&mut self) {
         self.token.zeroize();
+        self.peer_forward_token.zeroize();
     }
 }
 

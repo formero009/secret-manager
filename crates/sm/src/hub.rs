@@ -27,9 +27,10 @@ use anyhow::{anyhow, bail, Context};
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
 use sm_core::hub_e2ee::{
-    compute_hub_auth_mac_b64, decode_base64, encode_base64, generate_challenge_nonce,
-    new_hub_request_id, now_rfc3339, now_unix_secs, open_e2ee_frame, seal_e2ee_frame,
-    verify_hub_auth_mac, E2eeReplayGuard, HubAuthToken, HUB_CHALLENGE_NONCE_LEN,
+    compute_hub_auth_mac_b64, decode_base64, derive_cluster_id, encode_base64,
+    generate_challenge_nonce, new_hub_request_id, now_rfc3339, now_unix_secs, open_e2ee_frame,
+    open_e2ee_frame_with_ts, seal_e2ee_frame, verify_hub_auth_mac, E2eeReplayGuard, HubAuthToken,
+    HUB_CHALLENGE_NONCE_LEN,
 };
 use sm_core::platform::private_fs;
 use sm_core::{
@@ -39,7 +40,7 @@ use sm_core::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time;
 
@@ -51,6 +52,10 @@ pub const MAX_AUTH_FRAME_BYTES: usize = 16 * 1024;
 pub const MAX_HUB_FRAME_BYTES: usize = MAX_SYNC_BUNDLE_BYTES + 64 * 1024;
 /// Default handshake timeout for newly accepted TCP connections.
 pub const DEFAULT_HUB_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default idle read timeout for authenticated client sessions (prevents slowloris exhaustion).
+pub const DEFAULT_HUB_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default maximum concurrent client + tunnel connections accepted by the Hub.
+pub const MAX_HUB_CONCURRENT_CONNECTIONS: usize = 256;
 /// Default relay RPC wait timeout in milliseconds (65s).
 pub const DEFAULT_HUB_RELAY_TIMEOUT_MS: u64 = 65_000;
 /// Hard ceiling for per-request relay timeout in milliseconds (5 min).
@@ -59,6 +64,8 @@ pub const MAX_HUB_RELAY_TIMEOUT_MS: u64 = 300_000;
 pub const DEFAULT_HUB_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// Default keepalive idle timeout before tearing down a silent tunnel.
 pub const DEFAULT_HUB_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(45);
+
+const DEFAULT_CLUSTER_NAMESPACE: &str = "default";
 
 const TUNNEL_CHANNEL_CAPACITY: usize = 64;
 const TUNNEL_BACKOFF_INITIAL: Duration = Duration::from_millis(100);
@@ -211,6 +218,9 @@ pub struct HubAuthFrame {
     pub machine_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// Non-sensitive derived cluster namespace (`hex(SHA256("sm-cluster-id-v1" || cluster_key))`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_id: Option<String>,
     pub mac_b64: String,
 }
 
@@ -404,6 +414,8 @@ pub struct HubServerConfig {
     pub keepalive_interval: Duration,
     pub keepalive_timeout: Duration,
     pub default_relay_timeout: Duration,
+    pub client_idle_timeout: Duration,
+    pub max_connections: usize,
 }
 
 impl HubServerConfig {
@@ -419,8 +431,25 @@ impl HubServerConfig {
             keepalive_interval: DEFAULT_HUB_KEEPALIVE_INTERVAL,
             keepalive_timeout: DEFAULT_HUB_KEEPALIVE_TIMEOUT,
             default_relay_timeout: Duration::from_millis(DEFAULT_HUB_RELAY_TIMEOUT_MS),
+            client_idle_timeout: DEFAULT_HUB_CLIENT_IDLE_TIMEOUT,
+            max_connections: MAX_HUB_CONCURRENT_CONNECTIONS,
         }
     }
+}
+
+fn validate_cluster_namespace(cluster_id: Option<&str>) -> Result<String, &'static str> {
+    let Some(raw) = cluster_id else {
+        return Ok(DEFAULT_CLUSTER_NAMESPACE.to_string());
+    };
+    if raw.is_empty()
+        || raw.len() > 64
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("cluster_id must be 1..=64 lowercase hex characters");
+    }
+    Ok(raw.to_string())
 }
 
 enum TunnelReply {
@@ -449,42 +478,57 @@ struct TunnelPeerTarget {
 }
 
 #[derive(Default)]
-struct TunnelRegistry {
+struct ClusterTunnelRegistry {
     peers_by_id: HashMap<String, TunnelPeerHandle>,
     id_by_name: HashMap<String, String>,
 }
 
+#[derive(Default)]
+struct TunnelRegistry {
+    by_cluster: HashMap<String, ClusterTunnelRegistry>,
+}
+
 impl TunnelRegistry {
-    fn register(&mut self, peer: TunnelPeerHandle) {
+    fn register(&mut self, cluster_id: &str, peer: TunnelPeerHandle) {
+        let cluster = self.by_cluster.entry(cluster_id.to_string()).or_default();
         let machine_id = peer.machine_id.clone();
         let machine_name = peer.machine_name.clone();
-        if let Some(old) = self.peers_by_id.remove(&machine_id) {
-            if self.id_by_name.get(&old.machine_name) == Some(&old.machine_id) {
-                self.id_by_name.remove(&old.machine_name);
+        if let Some(old) = cluster.peers_by_id.remove(&machine_id) {
+            if cluster.id_by_name.get(&old.machine_name) == Some(&old.machine_id) {
+                cluster.id_by_name.remove(&old.machine_name);
             }
             let _ = old.cancel_tx.send(true);
         }
-        self.id_by_name.insert(machine_name, machine_id.clone());
-        self.peers_by_id.insert(machine_id, peer);
+        cluster.id_by_name.insert(machine_name, machine_id.clone());
+        cluster.peers_by_id.insert(machine_id, peer);
     }
 
-    fn unregister(&mut self, machine_id: &str, conn_id: u64) {
-        let matches = self
+    fn unregister(&mut self, cluster_id: &str, machine_id: &str, conn_id: u64) {
+        let Some(cluster) = self.by_cluster.get_mut(cluster_id) else {
+            return;
+        };
+        let matches = cluster
             .peers_by_id
             .get(machine_id)
             .map(|p| p.conn_id == conn_id)
             .unwrap_or(false);
         if matches {
-            if let Some(removed) = self.peers_by_id.remove(machine_id) {
-                if self.id_by_name.get(&removed.machine_name) == Some(&removed.machine_id) {
-                    self.id_by_name.remove(&removed.machine_name);
+            if let Some(removed) = cluster.peers_by_id.remove(machine_id) {
+                if cluster.id_by_name.get(&removed.machine_name) == Some(&removed.machine_id) {
+                    cluster.id_by_name.remove(&removed.machine_name);
                 }
             }
         }
+        if cluster.peers_by_id.is_empty() {
+            self.by_cluster.remove(cluster_id);
+        }
     }
 
-    fn list_online(&self) -> Vec<HubOnlinePeer> {
-        let mut peers: Vec<HubOnlinePeer> = self
+    fn list_online(&self, cluster_id: &str) -> Vec<HubOnlinePeer> {
+        let Some(cluster) = self.by_cluster.get(cluster_id) else {
+            return Vec::new();
+        };
+        let mut peers: Vec<HubOnlinePeer> = cluster
             .peers_by_id
             .values()
             .map(|p| HubOnlinePeer {
@@ -502,11 +546,13 @@ impl TunnelRegistry {
         peers
     }
 
-    fn find(&self, selector: &str) -> Option<TunnelPeerTarget> {
-        let peer = self.peers_by_id.get(selector).or_else(|| {
-            self.id_by_name
+    fn find(&self, cluster_id: &str, selector: &str) -> Option<TunnelPeerTarget> {
+        let cluster = self.by_cluster.get(cluster_id)?;
+        let peer = cluster.peers_by_id.get(selector).or_else(|| {
+            cluster
+                .id_by_name
                 .get(selector)
-                .and_then(|id| self.peers_by_id.get(id))
+                .and_then(|id| cluster.peers_by_id.get(id))
         })?;
         Some(TunnelPeerTarget {
             machine_id: peer.machine_id.clone(),
@@ -522,6 +568,8 @@ struct HubState {
     keepalive_interval: Duration,
     keepalive_timeout: Duration,
     default_relay_timeout: Duration,
+    client_idle_timeout: Duration,
+    conn_semaphore: Arc<Semaphore>,
     next_conn_id: AtomicU64,
     registry: Mutex<TunnelRegistry>,
     storage_lock: Mutex<()>,
@@ -542,6 +590,8 @@ impl HubState {
             keepalive_interval: config.keepalive_interval,
             keepalive_timeout: config.keepalive_timeout,
             default_relay_timeout: config.default_relay_timeout,
+            client_idle_timeout: config.client_idle_timeout,
+            conn_semaphore: Arc::new(Semaphore::new(config.max_connections.max(1))),
             next_conn_id: AtomicU64::new(1),
             registry: Mutex::new(TunnelRegistry::default()),
             storage_lock: Mutex::new(()),
@@ -552,8 +602,13 @@ impl HubState {
         self.next_conn_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    fn cluster_bundles_dir(&self, cluster_id: &str) -> PathBuf {
+        self.bundles_dir.join(cluster_id)
+    }
+
     async fn store_bundle(
         &self,
+        cluster_id: &str,
         machine_id: &str,
         sealed_bundle_b64: &str,
     ) -> Result<usize, (HubErrorCode, String)> {
@@ -585,17 +640,22 @@ impl HubState {
         }
 
         let _guard = self.storage_lock.lock().await;
-        let path = self.bundles_dir.join(format!("{machine_id}.smsync"));
+        let cluster_dir = self.cluster_bundles_dir(cluster_id);
+        let path = cluster_dir.join(format!("{machine_id}.smsync"));
         let size = raw.len();
-        tokio::task::spawn_blocking(move || private_fs().atomic_write_private(&path, &raw))
-            .await
-            .map_err(|e| (HubErrorCode::Internal, format!("storage task failed: {e}")))?
-            .map_err(|e| (HubErrorCode::Internal, format!("bundle write failed: {e}")))?;
+        tokio::task::spawn_blocking(move || -> sm_core::Result<()> {
+            private_fs().ensure_private_dir(&cluster_dir)?;
+            private_fs().atomic_write_private(&path, &raw)
+        })
+        .await
+        .map_err(|e| (HubErrorCode::Internal, format!("storage task failed: {e}")))?
+        .map_err(|e| (HubErrorCode::Internal, format!("bundle write failed: {e}")))?;
         Ok(size)
     }
 
     async fn pull_all_bundles(
         &self,
+        cluster_id: &str,
         exclude_machine_id: Option<&str>,
     ) -> Result<Vec<HubStoredBundle>, (HubErrorCode, String)> {
         if let Some(ex) = exclude_machine_id {
@@ -607,7 +667,7 @@ impl HubState {
             }
         }
         let _guard = self.storage_lock.lock().await;
-        let bundles_dir = self.bundles_dir.clone();
+        let bundles_dir = self.cluster_bundles_dir(cluster_id);
         let exclude = exclude_machine_id.map(str::to_string);
         tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<HubStoredBundle>> {
             if !bundles_dir.is_dir() {
@@ -727,9 +787,15 @@ impl HubServer {
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, peer_addr)) => {
+                            let Ok(permit) = Arc::clone(&state.conn_semaphore).try_acquire_owned() else {
+                                tracing::warn!(peer = %peer_addr, "hub connection rejected: max concurrent connections reached");
+                                drop(stream);
+                                continue;
+                            };
                             let state = Arc::clone(&state);
                             let conn_shutdown = shutdown_rx.clone();
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 if let Err(err) = handle_hub_connection(stream, state, conn_shutdown).await {
                                     tracing::debug!(peer = %peer_addr, "hub connection ended: {err:#}");
                                 }
@@ -841,11 +907,31 @@ async fn handle_hub_connection(
         return Ok(());
     }
 
+    let cluster_namespace = match validate_cluster_namespace(auth.cluster_id.as_deref()) {
+        Ok(ns) => ns,
+        Err(msg) => {
+            let _ = write_frame(
+                &mut stream,
+                &HubAuthResultFrame {
+                    ok: false,
+                    error_code: Some(HubErrorCode::InvalidRequest),
+                    error: Some(msg.into()),
+                },
+                MAX_AUTH_FRAME_BYTES,
+            )
+            .await;
+            return Ok(());
+        }
+    };
+
     if !verify_hub_auth_mac(
         &state.token,
         &nonce,
         auth.role.as_str(),
         &auth.machine_id,
+        auth.machine_name.as_deref(),
+        auth.platform.as_deref(),
+        auth.cluster_id.as_deref(),
         &auth.mac_b64,
     ) {
         let _ = write_frame(
@@ -899,7 +985,14 @@ async fn handle_hub_connection(
                 MAX_AUTH_FRAME_BYTES,
             )
             .await?;
-            handle_client_session(stream, state, auth.machine_id, shutdown_rx).await
+            handle_client_session(
+                stream,
+                state,
+                cluster_namespace,
+                auth.machine_id,
+                shutdown_rx,
+            )
+            .await
         }
         HubClientRole::Tunnel => {
             let machine_name = auth.machine_name.unwrap_or_else(|| auth.machine_id.clone());
@@ -907,6 +1000,7 @@ async fn handle_hub_connection(
             handle_tunnel_session(
                 stream,
                 state,
+                cluster_namespace,
                 auth.machine_id,
                 machine_name,
                 platform,
@@ -920,9 +1014,11 @@ async fn handle_hub_connection(
 async fn handle_client_session(
     mut stream: TcpStream,
     state: Arc<HubState>,
+    cluster_id: String,
     auth_machine_id: String,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    let idle_timeout = state.client_idle_timeout;
     loop {
         let req_opt: Option<HubRequest> = tokio::select! {
             changed = shutdown_rx.changed() => {
@@ -931,10 +1027,10 @@ async fn handle_client_session(
                 }
                 continue;
             }
-            res = read_frame(&mut stream, MAX_HUB_FRAME_BYTES) => {
+            res = time::timeout(idle_timeout, read_frame(&mut stream, MAX_HUB_FRAME_BYTES)) => {
                 match res {
-                    Ok(frame) => frame,
-                    Err(err) => {
+                    Ok(Ok(frame)) => frame,
+                    Ok(Err(err)) => {
                         let code = match err.downcast_ref::<HubClientError>() {
                             Some(HubClientError::PayloadTooLarge(_)) => HubErrorCode::PayloadTooLarge,
                             _ => HubErrorCode::InvalidRequest,
@@ -948,6 +1044,10 @@ async fn handle_client_session(
                             MAX_HUB_FRAME_BYTES,
                         )
                         .await;
+                        break;
+                    }
+                    Err(_) => {
+                        tracing::debug!(machine_id = %auth_machine_id, "hub client session idle timeout");
                         break;
                     }
                 }
@@ -974,7 +1074,10 @@ async fn handle_client_session(
                         message: "sync_put machine_id must match authenticated machine_id".into(),
                     }
                 } else {
-                    match state.store_bundle(&machine_id, &sealed_bundle_b64).await {
+                    match state
+                        .store_bundle(&cluster_id, &machine_id, &sealed_bundle_b64)
+                        .await
+                    {
                         Ok(_bytes) => HubResponse::Ok {
                             bundles: None,
                             peers: None,
@@ -985,7 +1088,10 @@ async fn handle_client_session(
                 }
             }
             HubRequest::SyncPullAll { exclude_machine_id } => {
-                match state.pull_all_bundles(exclude_machine_id.as_deref()).await {
+                match state
+                    .pull_all_bundles(&cluster_id, exclude_machine_id.as_deref())
+                    .await
+                {
                     Ok(bundles) => HubResponse::Ok {
                         bundles: Some(bundles),
                         peers: None,
@@ -995,7 +1101,7 @@ async fn handle_client_session(
                 }
             }
             HubRequest::ListOnline => {
-                let peers = state.registry.lock().await.list_online();
+                let peers = state.registry.lock().await.list_online(&cluster_id);
                 HubResponse::Ok {
                     bundles: None,
                     peers: Some(peers),
@@ -1011,6 +1117,7 @@ async fn handle_client_session(
             } => {
                 handle_relay_rpc(
                     &state,
+                    &cluster_id,
                     &auth_machine_id,
                     request_id,
                     from_machine_id,
@@ -1027,8 +1134,10 @@ async fn handle_client_session(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_relay_rpc(
     state: &HubState,
+    cluster_id: &str,
     auth_machine_id: &str,
     request_id: String,
     from_machine_id: String,
@@ -1055,7 +1164,12 @@ async fn handle_relay_rpc(
         };
     }
 
-    let Some(target) = state.registry.lock().await.find(&target_selector) else {
+    let Some(target) = state
+        .registry
+        .lock()
+        .await
+        .find(cluster_id, &target_selector)
+    else {
         return HubResponse::Error {
             code: HubErrorCode::TargetOffline,
             message: format!("target machine '{target_selector}' is offline"),
@@ -1130,6 +1244,7 @@ async fn handle_relay_rpc(
 async fn handle_tunnel_session(
     mut stream: TcpStream,
     state: Arc<HubState>,
+    cluster_id: String,
     machine_id: String,
     machine_name: String,
     platform: String,
@@ -1144,16 +1259,19 @@ async fn handle_tunnel_session(
     // to be routable as soon as the worker observes `ok: true`.
     {
         let mut reg = state.registry.lock().await;
-        reg.register(TunnelPeerHandle {
-            conn_id,
-            machine_id: machine_id.clone(),
-            machine_name: machine_name.clone(),
-            platform,
-            connected_at: now_rfc3339(),
-            tx: tx.clone(),
-            pending: Arc::clone(&pending),
-            cancel_tx,
-        });
+        reg.register(
+            &cluster_id,
+            TunnelPeerHandle {
+                conn_id,
+                machine_id: machine_id.clone(),
+                machine_name: machine_name.clone(),
+                platform,
+                connected_at: now_rfc3339(),
+                tx: tx.clone(),
+                pending: Arc::clone(&pending),
+                cancel_tx,
+            },
+        );
     }
 
     if let Err(err) = write_frame(
@@ -1167,7 +1285,11 @@ async fn handle_tunnel_session(
     )
     .await
     {
-        state.registry.lock().await.unregister(&machine_id, conn_id);
+        state
+            .registry
+            .lock()
+            .await
+            .unregister(&cluster_id, &machine_id, conn_id);
         return Err(err);
     }
 
@@ -1272,7 +1394,11 @@ async fn handle_tunnel_session(
     // Unregister from the Hub registry FIRST so the peer immediately stops
     // receiving new relays and its stored `tx`/`cancel_tx` clones are dropped,
     // waking `writer_task` without waiting for the next keepalive tick.
-    state.registry.lock().await.unregister(&machine_id, conn_id);
+    state
+        .registry
+        .lock()
+        .await
+        .unregister(&cluster_id, &machine_id, conn_id);
     drop(tx);
     let _ = writer_task.await;
     pending.lock().await.clear();
@@ -1288,6 +1414,7 @@ async fn connect_and_authenticate(
     machine_id: &str,
     machine_name: Option<&str>,
     platform: Option<&str>,
+    cluster_id: Option<&str>,
 ) -> anyhow::Result<TcpStream> {
     validate_machine_id(machine_id).map_err(|e| anyhow!("invalid machine_id: {e}"))?;
     let addr = parse_hub_addr(hub_addr)?;
@@ -1319,8 +1446,16 @@ async fn connect_and_authenticate(
     let mut nonce = [0u8; HUB_CHALLENGE_NONCE_LEN];
     nonce.copy_from_slice(&nonce_vec);
 
-    let mac_b64 = compute_hub_auth_mac_b64(hub_token, &nonce, role.as_str(), machine_id)
-        .map_err(|e| anyhow!("compute hub auth MAC: {e}"))?;
+    let mac_b64 = compute_hub_auth_mac_b64(
+        hub_token,
+        &nonce,
+        role.as_str(),
+        machine_id,
+        machine_name,
+        platform,
+        cluster_id,
+    )
+    .map_err(|e| anyhow!("compute hub auth MAC: {e}"))?;
 
     let auth = HubAuthFrame {
         version: HUB_PROTOCOL_VERSION,
@@ -1328,6 +1463,7 @@ async fn connect_and_authenticate(
         machine_id: machine_id.to_string(),
         machine_name: machine_name.map(str::to_string),
         platform: platform.map(str::to_string),
+        cluster_id: cluster_id.map(str::to_string),
         mac_b64,
     };
     write_frame(&mut stream, &auth, MAX_AUTH_FRAME_BYTES).await?;
@@ -1401,6 +1537,7 @@ pub async fn sync_via_hub(
     let cluster_key = local_identity
         .cluster_key_bytes()
         .context("decode cluster_key for hub sync")?;
+    let cluster_id = derive_cluster_id(&cluster_key);
 
     let mut stream = connect_and_authenticate(
         hub_addr,
@@ -1409,6 +1546,7 @@ pub async fn sync_via_hub(
         &local_identity.machine_id,
         None,
         None,
+        Some(&cluster_id),
     )
     .await?;
 
@@ -1472,6 +1610,7 @@ pub async fn hub_list_online(
     hub_addr: &str,
     hub_token: &HubAuthToken,
     local_machine_id: &str,
+    cluster_id: Option<&str>,
 ) -> anyhow::Result<Vec<HubOnlinePeer>> {
     let mut stream = connect_and_authenticate(
         hub_addr,
@@ -1480,6 +1619,7 @@ pub async fn hub_list_online(
         local_machine_id,
         None,
         None,
+        cluster_id,
     )
     .await?;
 
@@ -1497,35 +1637,21 @@ pub async fn hub_list_online(
     }
 }
 
-/// Resolve a peer selector (machine ID or machine name) to its canonical
-/// `machine_id`, preferring the local trusted `MachineStore` when available
-/// and falling back to the Hub's online roster.
-pub async fn resolve_target_machine_id(
-    paths: Option<&SmPaths>,
-    hub_addr: &str,
-    hub_token: &HubAuthToken,
-    local_machine_id: &str,
-    selector: &str,
-) -> anyhow::Result<String> {
-    validate_machine_selector(selector).map_err(|e| anyhow!("invalid target selector: {e}"))?;
-    if let Some(paths) = paths {
-        if let Ok(rec) = MachineStore::new(paths.clone()).get(selector) {
-            return Ok(rec.machine_id);
-        }
-    }
-    let online = hub_list_online(hub_addr, hub_token, local_machine_id).await?;
-    if let Some(peer) = online.iter().find(|p| p.machine_id == selector) {
-        return Ok(peer.machine_id.clone());
-    }
-    if let Some(peer) = online.iter().find(|p| p.machine_name == selector) {
-        return Ok(peer.machine_id.clone());
-    }
-    Ok(selector.to_string())
+/// Resolve a peer selector (machine ID or machine name) strictly from the local
+/// trusted `MachineStore` (authenticated via `SMSYNC1` sync). Never queries an
+/// untrusted Hub's `ListOnline` to determine an E2EE target `machine_id`.
+#[allow(dead_code)]
+pub fn resolve_target_machine_id(paths: &SmPaths, selector: &str) -> sm_core::Result<String> {
+    validate_machine_selector(selector)?;
+    let rec = MachineStore::new(paths.clone()).get(selector)?;
+    Ok(rec.machine_id)
 }
 
-/// Send an end-to-end encrypted JSON request to `target_machine_id` (or an
-/// online peer's `machine_name`) via the Hub relay, and authenticate + decrypt
-/// the peer's E2EE JSON response.
+/// Send an end-to-end encrypted JSON request to an exact trusted `target_machine_id`
+/// via the Hub relay, and authenticate + decrypt the peer's E2EE JSON response.
+///
+/// The caller MUST supply a canonical `target_machine_id` resolved from local trusted
+/// `MachineStore`; this function never trusts Hub `ListOnline` to map machine names.
 pub async fn call_peer_via_hub(
     hub_addr: &str,
     hub_token: &HubAuthToken,
@@ -1534,11 +1660,12 @@ pub async fn call_peer_via_hub(
     request_json: &serde_json::Value,
     timeout_ms: u64,
 ) -> anyhow::Result<serde_json::Value> {
-    validate_machine_selector(target_machine_id)
-        .map_err(|e| anyhow!("invalid target machine selector: {e}"))?;
+    validate_machine_id(target_machine_id)
+        .map_err(|e| anyhow!("invalid target machine_id: {e}"))?;
     let cluster_key = local_identity
         .cluster_key_bytes()
         .context("decode cluster_key for hub peer call")?;
+    let cluster_id = derive_cluster_id(&cluster_key);
 
     let mut stream = connect_and_authenticate(
         hub_addr,
@@ -1547,35 +1674,9 @@ pub async fn call_peer_via_hub(
         &local_identity.machine_id,
         None,
         None,
+        Some(&cluster_id),
     )
     .await?;
-
-    // If caller passed a human-friendly machine_name rather than an exact
-    // machine_id, resolve the exact machine_id so AAD matches what the target
-    // node expects. If an exact machine_id was passed, preserve it verbatim so
-    // an untrusted Hub cannot redirect our AAD target.
-    let resolved_target_id = match send_client_request(
-        &mut stream,
-        &HubRequest::ListOnline,
-        Duration::from_secs(10),
-    )
-    .await?
-    {
-        HubResponse::Ok { peers, .. } => {
-            let peers = peers.unwrap_or_default();
-            if peers.iter().any(|p| p.machine_id == target_machine_id) {
-                target_machine_id.to_string()
-            } else if let Some(by_name) = peers.iter().find(|p| p.machine_name == target_machine_id)
-            {
-                by_name.machine_id.clone()
-            } else {
-                target_machine_id.to_string()
-            }
-        }
-        HubResponse::Error { code, message } => {
-            return Err(HubClientError::from_wire(code, message).into());
-        }
-    };
 
     let request_id = new_hub_request_id();
     let req_bytes = serde_json::to_vec(request_json).context("serialize peer request json")?;
@@ -1583,7 +1684,7 @@ pub async fn call_peer_via_hub(
         &cluster_key,
         &request_id,
         &local_identity.machine_id,
-        &resolved_target_id,
+        target_machine_id,
         false,
         &req_bytes,
     )
@@ -1601,7 +1702,7 @@ pub async fn call_peer_via_hub(
         &HubRequest::RelayRpc {
             request_id: request_id.clone(),
             from_machine_id: local_identity.machine_id.clone(),
-            target_selector: resolved_target_id.clone(),
+            target_selector: target_machine_id.to_string(),
             e2ee_frame: sealed_req,
             timeout_ms: Some(effective_timeout_ms),
         },
@@ -1630,7 +1731,7 @@ pub async fn call_peer_via_hub(
     let plaintext = open_e2ee_frame(
         &cluster_key,
         &request_id,
-        &resolved_target_id,
+        target_machine_id,
         &local_identity.machine_id,
         true,
         &relay.e2ee_frame,
@@ -1769,6 +1870,7 @@ async fn run_tunnel_worker_loop(
             return;
         }
     };
+    let cluster_id = derive_cluster_id(&cluster_key);
     let replay_guard = Arc::new(Mutex::new(E2eeReplayGuard::default()));
     let mut backoff = TUNNEL_BACKOFF_INITIAL;
     let mut connect_count = 0u64;
@@ -1792,6 +1894,7 @@ async fn run_tunnel_worker_loop(
                 &local_identity.machine_id,
                 Some(&local_identity.name),
                 Some(&local_identity.platform),
+                Some(&cluster_id),
             ) => res,
         };
 
@@ -1938,7 +2041,7 @@ async fn run_single_tunnel_connection(
                 }
 
                 // 1. Authenticate & decrypt E2EE request BEFORE invoking handler.
-                let plaintext = match open_e2ee_frame(
+                let (plaintext, frame_ts) = match open_e2ee_frame_with_ts(
                     &cluster_key,
                     &request_id,
                     &from_machine_id,
@@ -1959,11 +2062,17 @@ async fn run_single_tunnel_connection(
                     }
                 };
 
-                // 2. Enforce in-memory replay protection BEFORE invoking handler.
+                // 2. Enforce in-memory replay protection (with high-water timestamp floor) BEFORE invoking handler.
                 {
                     let mut guard = replay_guard.lock().await;
                     if guard
-                        .check_and_record(&from_machine_id, &request_id, false, now_unix_secs())
+                        .check_and_record_with_ts(
+                            &from_machine_id,
+                            &request_id,
+                            false,
+                            frame_ts,
+                            now_unix_secs(),
+                        )
                         .is_err()
                     {
                         let _ = out_tx

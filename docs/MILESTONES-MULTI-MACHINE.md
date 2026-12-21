@@ -192,22 +192,27 @@ DoD：
 
 目标：完成 SPEC §8.8 全量自动化验收、安全负向回归测试与面向用户的多机部署/配置手册，达到正式可用标准。
 
-状态：进行中（macOS 全通道端到端测试、`README.md` 与 `scripts/smoke.sh` 已完成；待安全审计项闭环与 Linux 真实 `bwrap` 环境验收）。
+状态：**macOS 全链路与安全红队硬化已完成（2026-12-21）**；Linux 真实 `bwrap` 环境复验按 Linux 主机矩阵补跑，Windows 继续遵守 `WINDOWS-DEFERRED.md` 延期声明。
 
 交付：
 
-- 自动化端到端验收测试套件覆盖 SPEC §8.8 全部条目及 SPEC §8.1–§8.7 无回归；
+- 自动化端到端验收测试套件覆盖 SPEC §8.8 全部条目及 SPEC §8.1–§8.7 无回归（含 `cli_multi_machine.rs`、`cli_all_channels.rs`、`hub_zero_trust.rs`）；
+- 安全红队深度硬化与端到端负向回归套件 `crates/sm/tests/security_redteam.rs` 全部闭环：
+  - `use.http` 禁止在 URL scheme/authority 使用 `{{secret:...}}` 占位符，并全量脱敏 RPC 错误响应与 `audit.log`；
+  - OpenSSH 严格校验 `host`/`user`/`strict_host_key_checking` 防选项注入与临时 `ssh_config` 换行指令注入，并在 `ssh`/`scp` 位置参数前统一加 `--` 与中性化 `-` 开头相对本地路径；
+  - `workspace.exec` 沙箱加固：macOS Seatbelt 采用 POSIX ERE 大小写不敏感字符类封锁 `.env`/私钥读取（豁免 `.env.example`/`.sample`/`.template`、`id_*.pub`）与 `.git` unlink/hooks/config/modules 写入；`Readonly` 锁定安全 `PATH`、剥离危险环境变量、拦截 `git -p`/`-c` 与相对二进制路径；`WorkspaceDev` 补齐 `eval`/`git config`/嵌套 `sm` 黑名单；Linux 默认 fail-closed 要求 `bwrap`（可在 `policy.json` 显式配置 `workspace_allow_unsandboxed_linux`）；`workspace.edit`/`write` 冲突返回标准 `workspace_conflict`；
+  - `daemon` 服务端按 `CallOrigin` 隔离可信跨机转发，严禁不可信本地 RPC 伪造 `forwarded_via: true`；`via_machine` 在未初始化 `machine.json` 时显式报 `not_initialized`；`transfer-stage` 严格限定单条目并增加 10 分钟 TTL 清扫与 `Get` 原子落盘防超限残骸；`local_path_prefixes` 改为组件边界匹配；
+  - `sm peer-rpc` 实施基于 `cluster_key` 的双向 `SME2EE1\0` 端到端认证与加密；`sm hub` 严格仅从本地可信 `MachineStore` 解析目标 `machine_id`、将 `machine_name`/`platform`/`cluster_id` 绑定入握手 MAC、按 `cluster_id` 隔离盲存储与在线路由、限制并发连接数与空闲超时，并加固 E2EE 重放水位线与同名机器同步冲突合并；
 - 更新 `docs/03-rpc-and-cli.md`、`docs/rpc-schema.md`、仓库 `README.md` 与多机/工作区/Hub 部署排障指南；
-- 在 macOS 与 Linux（含真实 `bwrap` 环境）留存验收记录与安全复核清单；
 - 明确标注 Windows 多机沙箱的当前已知限制（遵守 `WINDOWS-DEFERRED.md` 诚实声明原则）。
 
 DoD：
 
-- [ ] SPEC §8.8 全部验收项逐条勾选且有自动化测试证据；
-- [ ] SPEC §8.1–§8.7 既有验收在 macOS / Linux 上零回归；
-- [ ] 全仓库 `cargo test`、`cargo clippy --all-targets -- -D warnings`、`cargo fmt --all -- --check`、`./scripts/smoke.sh` 绿灯；
-- [ ] `README.md` 与 `docs/` 不夸大未实现能力，清晰记录同步后端选型、沙箱档位风险与已知限制；
-- [ ] 仅在本阶段 DoD 全部通过后，方可宣称「多机密文同步、跨机代码工作区沙箱与借道触达已闭环」。
+- [x] SPEC §8.8 全部验收项逐条闭环且有自动化测试与安全红队回归证据（macOS 真机）；
+- [x] SPEC §8.1–§8.7 既有验收在 macOS 上零回归（Linux 真实 `bwrap` 主机待按跨平台矩阵复核）；
+- [x] 全仓库 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check`、`./scripts/smoke.sh` 绿灯；
+- [x] `README.md` 与 `docs/` 不夸大未实现能力，清晰记录同步后端选型、沙箱档位风险与已知限制；
+- [ ] Linux 真实 `bwrap` 主机复验记录归档（完成前不宣称 Linux 真实 `bwrap` 已在真机执行）。
 
 ---
 

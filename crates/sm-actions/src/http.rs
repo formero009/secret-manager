@@ -139,6 +139,58 @@ pub fn expand_request<S: AsRef<str>>(
     Ok((url, hdrs, body))
 }
 
+/// Validate an unexpanded HTTP URL template BEFORE secret expansion and extract its host.
+///
+/// Secret placeholders (`{{secret:...}}`) are strictly forbidden in the URL scheme and
+/// authority (userinfo, host, port) so policy checks, error messages, and audit logs
+/// never observe or leak expanded secret plaintext. Placeholders are only permitted in
+/// the URL path, query, fragment, headers, and body.
+pub fn validate_http_url_template(raw_url: &str) -> Result<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("url must not be empty"));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(anyhow!("url must not contain control characters"));
+    }
+    let Some(scheme_sep) = trimmed.find("://") else {
+        return Err(anyhow!("invalid url: missing scheme '://'"));
+    };
+    let scheme = &trimmed[..scheme_sep];
+    if scheme.contains(SECRET_PLACEHOLDER_PREFIX) || scheme.contains('{') || scheme.contains('}') {
+        return Err(anyhow!(
+            "secret placeholders are not allowed in URL scheme or host/authority"
+        ));
+    }
+    let scheme_l = scheme.to_ascii_lowercase();
+    if !matches!(scheme_l.as_str(), "http" | "https") {
+        return Err(anyhow!("unsupported url scheme: {scheme}"));
+    }
+
+    let after_scheme = &trimmed[scheme_sep + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() {
+        return Err(anyhow!("url missing host"));
+    }
+    if authority.contains(SECRET_PLACEHOLDER_PREFIX)
+        || authority.contains('{')
+        || authority.contains('}')
+    {
+        return Err(anyhow!(
+            "secret placeholders are not allowed in URL scheme or host/authority (only path, query, headers, and body)"
+        ));
+    }
+    if authority.contains('\\') || authority.chars().any(char::is_whitespace) {
+        return Err(anyhow!("invalid characters in url authority"));
+    }
+
+    let origin = format!("{scheme_l}://{authority}/");
+    host_from_url(&origin)
+}
+
 /// Extract host from a URL string for policy checks.
 pub fn host_from_url(url: &str) -> Result<String> {
     let u = url::Url::parse(url).map_err(|e| anyhow!("invalid url: {e}"))?;
@@ -273,6 +325,24 @@ mod tests {
         assert!(host_from_url("file:///etc/passwd").is_err());
     }
 
+    #[test]
+    fn validate_http_url_template_blocks_authority_placeholders_and_allows_path_query() {
+        assert_eq!(
+            validate_http_url_template("https://api.example.com/v1/{{secret:tok}}?k={{secret:k}}")
+                .unwrap(),
+            "api.example.com"
+        );
+        assert_eq!(
+            validate_http_url_template("http://127.0.0.1:8080?token={{secret:tok}}").unwrap(),
+            "127.0.0.1"
+        );
+        assert!(validate_http_url_template("https://{{secret:foo}}.invalid/").is_err());
+        assert!(validate_http_url_template("https://user:{{secret:pass}}@example.com/").is_err());
+        assert!(validate_http_url_template("https://example.com:{{secret:port}}/").is_err());
+        assert!(validate_http_url_template("{{secret:scheme}}://example.com/").is_err());
+        assert!(validate_http_url_template("https://example.com\\@evil.com/").is_err());
+    }
+
     #[tokio::test]
     async fn mock_server_roundtrip() {
         // Minimal TCP HTTP server via std (avoid httptest version drift in unit test path).
@@ -283,9 +353,19 @@ mod tests {
         thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 use std::io::{Read, Write};
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                let req = String::from_utf8_lossy(&buf);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() >= 16384 {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_buf);
                 let body = if req.contains(token_c.as_str()) {
                     format!("{{\"ok\":true,\"echo\":\"{token_c}\"}}")
                 } else {
@@ -297,6 +377,7 @@ mod tests {
                     body
                 );
                 let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
             }
         });
 

@@ -425,22 +425,23 @@ pub struct ConfigProfileInput {
 impl SshProfile {
     pub fn validate(&self) -> Result<()> {
         validate_profile_name(&self.name)?;
-        if self.host.is_empty() {
-            return Err(Error::InvalidInput("host must not be empty".into()));
-        }
-        if self.user.is_empty() {
-            return Err(Error::InvalidInput("user must not be empty".into()));
-        }
+        validate_ssh_host(&self.host)?;
+        validate_ssh_user(&self.user)?;
         if self.port == 0 {
             return Err(Error::InvalidInput("port must be non-zero".into()));
         }
+        validate_strict_host_key_checking(&self.options.strict_host_key_checking)?;
         if self.auth.secret_ref().is_empty() {
             return Err(Error::InvalidInput("auth.secret must not be empty".into()));
         }
         for (i, j) in self.jumps.iter().enumerate() {
-            if j.host.is_empty() || j.user.is_empty() || j.auth.secret_ref().is_empty() {
+            validate_ssh_host(&j.host)
+                .map_err(|e| Error::InvalidInput(format!("jumps[{i}].host: {e}")))?;
+            validate_ssh_user(&j.user)
+                .map_err(|e| Error::InvalidInput(format!("jumps[{i}].user: {e}")))?;
+            if j.auth.secret_ref().is_empty() {
                 return Err(Error::InvalidInput(format!(
-                    "jumps[{i}] host/user/auth.secret must be non-empty"
+                    "jumps[{i}].auth.secret must be non-empty"
                 )));
             }
             if j.port == 0 {
@@ -594,6 +595,87 @@ pub fn validate_secret_ref_name(name: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Validate an SSH hostname or IP literal to prevent OpenSSH option injection
+/// and temporary `ssh_config` directive/newline injection.
+pub fn validate_ssh_host(host: &str) -> Result<()> {
+    if host.is_empty() || host.len() > 255 {
+        return Err(Error::InvalidInput(
+            "ssh host must be 1..=255 characters".into(),
+        ));
+    }
+    if host.starts_with('-') {
+        return Err(Error::InvalidInput(
+            "ssh host must not start with '-'".into(),
+        ));
+    }
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\'' | '"' | '`'))
+    {
+        return Err(Error::InvalidInput(
+            "ssh host must not contain whitespace, control characters, or quotes".into(),
+        ));
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']'))
+    {
+        return Err(Error::InvalidInput(
+            "ssh host contains disallowed characters".into(),
+        ));
+    }
+    if host.contains('[') || host.contains(']') {
+        let valid_bracket = host.starts_with('[')
+            && host.ends_with(']')
+            && host.len() > 2
+            && !host[1..host.len() - 1].contains(['[', ']']);
+        if !valid_bracket {
+            return Err(Error::InvalidInput(
+                "ssh host has malformed IPv6 brackets".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate an SSH username to prevent OpenSSH option injection and `ssh_config` injection.
+pub fn validate_ssh_user(user: &str) -> Result<()> {
+    if user.is_empty() || user.len() > 128 {
+        return Err(Error::InvalidInput(
+            "ssh user must be 1..=128 characters".into(),
+        ));
+    }
+    if user.starts_with('-') {
+        return Err(Error::InvalidInput(
+            "ssh user must not start with '-'".into(),
+        ));
+    }
+    if user.chars().any(|c| {
+        !c.is_ascii()
+            || c.is_whitespace()
+            || c.is_control()
+            || matches!(
+                c,
+                '\'' | '"' | '`' | '%' | '=' | '/' | '\\' | ';' | '#' | '*' | '?' | ',' | ':'
+            )
+    }) {
+        return Err(Error::InvalidInput(
+            "ssh user contains disallowed characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate `StrictHostKeyChecking` against the strict OpenSSH allowlist.
+pub fn validate_strict_host_key_checking(value: &str) -> Result<()> {
+    match value {
+        "yes" | "no" | "accept-new" => Ok(()),
+        _ => Err(Error::InvalidInput(
+            "strict_host_key_checking must be one of 'yes', 'no', or 'accept-new'".into(),
+        )),
+    }
 }
 
 pub fn validate_profile_name(name: &str) -> Result<()> {

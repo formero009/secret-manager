@@ -52,6 +52,10 @@ pub struct Policy {
     pub http: HttpPolicy,
     #[serde(default)]
     pub transfer: TransferPolicy,
+    /// Allow falling back to policy-only execution on Linux when `bwrap` is unavailable.
+    /// Defaults to `false` (fail-closed: Linux requires OS kernel sandbox by default).
+    #[serde(default)]
+    pub workspace_allow_unsandboxed_linux: bool,
 }
 
 fn default_version() -> u32 {
@@ -140,6 +144,7 @@ impl Default for Policy {
             run: RunPolicy::default(),
             http: HttpPolicy::default(),
             transfer: TransferPolicy::default(),
+            workspace_allow_unsandboxed_linux: false,
         }
     }
 }
@@ -259,13 +264,23 @@ impl Policy {
                 .unwrap_or_else(|_| path.clone())
         };
         if !self.transfer.local_path_prefixes.is_empty() {
-            let abs_s = abs.to_string_lossy();
+            let abs_canon = canonicalize_best_effort(&abs);
             let ok = self.transfer.local_path_prefixes.iter().any(|p| {
                 let pref = p.trim();
-                !pref.is_empty()
-                    && (abs_s == pref
-                        || abs_s.starts_with(&format!("{pref}/"))
-                        || abs_s.starts_with(pref))
+                if pref.is_empty() {
+                    return false;
+                }
+                let pref_path = Path::new(pref);
+                if abs.starts_with(pref_path) {
+                    return true;
+                }
+                let pref_canon = canonicalize_best_effort(pref_path);
+                match (&abs_canon, &pref_canon) {
+                    (Some(a), Some(pr)) => a.starts_with(pr),
+                    (Some(a), None) => a.starts_with(pref_path),
+                    (None, Some(pr)) => abs.starts_with(pr),
+                    (None, None) => false,
+                }
             });
             if !ok {
                 return Err(
@@ -318,6 +333,26 @@ impl Policy {
                     ))
                 }
             }
+        }
+    }
+}
+
+fn canonicalize_best_effort(path: &Path) -> Option<std::path::PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return Some(c);
+    }
+    let mut cur = path;
+    let mut tail = Vec::new();
+    loop {
+        let name = cur.file_name()?.to_os_string();
+        tail.push(name);
+        cur = cur.parent()?;
+        if let Ok(canon_parent) = std::fs::canonicalize(cur) {
+            let mut result = canon_parent;
+            for part in tail.into_iter().rev() {
+                result.push(part);
+            }
+            return Some(result);
         }
     }
 }
@@ -496,5 +531,7 @@ mod tests {
         p.transfer.local_path_prefixes = vec!["/work".into()];
         assert!(p.check_transfer_local_path("/work/a.tgz").is_ok());
         assert!(p.check_transfer_local_path("/other/a.tgz").is_err());
+        // Component boundary check: `/work` must NEVER allow `/work-secret/...`.
+        assert!(p.check_transfer_local_path("/work-secret/a.tgz").is_err());
     }
 }

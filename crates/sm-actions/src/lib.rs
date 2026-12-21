@@ -12,7 +12,8 @@ pub mod workspace_fs;
 
 pub use http::{
     collect_all_refs, collect_secret_refs, expand_request, expand_templates, host_from_url,
-    run_http, HttpOutput, HttpSpec, DEFAULT_HTTP_TIMEOUT_MS, DEFAULT_MAX_BODY_BYTES,
+    run_http, validate_http_url_template, HttpOutput, HttpSpec, DEFAULT_HTTP_TIMEOUT_MS,
+    DEFAULT_MAX_BODY_BYTES,
 };
 pub use platform_ssh::{
     default_known_hosts, open_ssh_environment, open_ssh_environment_with_tools, OpenSshEnvironment,

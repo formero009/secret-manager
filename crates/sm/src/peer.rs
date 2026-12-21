@@ -2,25 +2,27 @@
 //! (`sync_exchange`), and private transfer staging for `via_machine` relays.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use fs_err as fs;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sm_actions::{
-    open_ssh_environment, open_ssh_environment_with_tools, redact_bytes, render_remote_command,
-    run_scp, run_ssh, sha256_hex, OpenSshEnvironment, PlatformOpenSshEnvironment, ScpDirection,
-    ScpOutput, ScpSpec, SecretText, SshAuthMaterial, SshHop, SshSpec,
+    open_ssh_environment, open_ssh_environment_with_tools, redact_bytes, redact_str,
+    render_remote_command, run_scp, run_ssh, sha256_hex, OpenSshEnvironment,
+    PlatformOpenSshEnvironment, ScpDirection, ScpOutput, ScpSpec, SecretText, SshAuthMaterial,
+    SshHop, SshSpec,
 };
 use sm_core::platform::private_fs;
 use sm_core::{
-    audit_append, export_sync_bundle, merge_sync_bundle, open_sync_bundle, seal_sync_bundle,
-    AuditEvent, HubAuthToken, LocalMachineIdentity, MachineRecord, MachineSshEndpoint, ProfileAuth,
-    SmPaths, SyncConfig, SyncMergeSummary, Vault, MAX_SYNC_BUNDLE_BYTES,
+    audit_append, export_sync_bundle, merge_sync_bundle, new_hub_request_id, open_e2ee_frame,
+    open_sync_bundle, seal_e2ee_frame, seal_sync_bundle, validate_machine_id, AuditEvent,
+    HubAuthToken, LocalMachineIdentity, MachineRecord, MachineSshEndpoint, ProfileAuth, SmPaths,
+    SyncConfig, SyncMergeSummary, Vault, MAX_SYNC_BUNDLE_BYTES,
 };
-use sm_rpc::{Principal, RpcError, RpcErrorCode, SyncPeerReport};
+use sm_rpc::{RpcError, RpcErrorCode, SyncPeerReport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -43,6 +45,9 @@ pub const HUB_TRANSFER_STAGE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Chunk size (raw bytes) per E2EE Hub staging RPC frame (4 MiB raw ~= 5.3 MiB base64,
 /// well below `MAX_HUB_E2EE_FRAME_BYTES`).
 pub const HUB_TRANSFER_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum lifetime (seconds) for orphaned staging directories under `$SM_HOME/runtime/transfer-stage/`.
+pub const TRANSFER_STAGE_TTL_SECS: u64 = 600;
 
 /// Strict allowlist of non-privileged RPC methods permitted across `sm peer-rpc`.
 ///
@@ -72,6 +77,13 @@ pub fn is_peer_rpc_allowed(method: &str) -> bool {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PeerWireRequest {
+    /// End-to-end cluster-key authenticated & encrypted peer wire envelope (`SME2EE1\0`).
+    Sealed {
+        from_machine_id: String,
+        to_machine_id: String,
+        request_id: String,
+        e2ee_frame: String,
+    },
     /// Invoke an allowlisted non-privileged RPC method on the peer's local daemon as `Principal::Agent`.
     PeerRpc {
         method: String,
@@ -225,6 +237,160 @@ pub fn transfer_stage_root(paths: &SmPaths) -> PathBuf {
     paths.runtime_dir().join("transfer-stage")
 }
 
+/// Remove expired (`> TRANSFER_STAGE_TTL_SECS`) or malformed staging entries under
+/// `$SM_HOME/runtime/transfer-stage/`. Best-effort and never fails callers.
+pub fn sweep_expired_transfer_stages(paths: &SmPaths) {
+    let root = transfer_stage_root(paths);
+    let Ok(rd) = fs::read_dir(&root) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let ttl = Duration::from_secs(TRANSFER_STAGE_TTL_SECS);
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let invalid_name = validate_stage_id(&name_str).is_err();
+        let is_expired = fs::symlink_metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age > ttl);
+        if invalid_name || is_expired {
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+/// Strictly validate a forwarded `use.transfer` staging path:
+/// must resolve to EXACTLY `<canon_stage_root>/<32-hex-stage-id>/<entry>` (never the stage root
+/// itself, never a stage directory itself, never traversing `..` or symlinks).
+///
+/// Returns `(resolved_path, stage_id)` so the relay daemon can immediately delete the stage
+/// directory after a `Put` completes.
+pub fn validate_forwarded_stage_path(
+    paths: &SmPaths,
+    candidate: &Path,
+    recursive: bool,
+) -> Result<(PathBuf, String), RpcError> {
+    if candidate.as_os_str().is_empty()
+        || candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(RpcError::policy_denied(
+            "invalid transfer stage path (empty or contains '..')",
+        ));
+    }
+    let stage_root = transfer_stage_root(paths);
+    let canon_root = fs::canonicalize(&stage_root).map_err(|_| {
+        RpcError::policy_denied("transfer-stage root does not exist for forwarded transfer")
+    })?;
+
+    let resolved = match fs::symlink_metadata(candidate) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(RpcError::policy_denied(
+                    "transfer stage target must not be a symlink",
+                ));
+            }
+            if !recursive && !meta.file_type().is_file() {
+                return Err(RpcError::policy_denied(
+                    "non-recursive transfer stage target must be a regular file",
+                ));
+            }
+            fs::canonicalize(candidate).map_err(|_| {
+                RpcError::policy_denied("failed to canonicalize transfer stage path")
+            })?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let parent = candidate.parent().ok_or_else(|| {
+                RpcError::policy_denied("transfer stage path missing parent directory")
+            })?;
+            let file_name = candidate
+                .file_name()
+                .ok_or_else(|| RpcError::policy_denied("transfer stage path missing file name"))?;
+            let parent_meta = fs::symlink_metadata(parent)
+                .map_err(|_| RpcError::policy_denied("transfer stage directory does not exist"))?;
+            if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+                return Err(RpcError::policy_denied(
+                    "transfer stage parent is not a regular directory",
+                ));
+            }
+            let canon_parent = fs::canonicalize(parent).map_err(|_| {
+                RpcError::policy_denied("failed to canonicalize transfer stage directory")
+            })?;
+            canon_parent.join(file_name)
+        }
+        Err(_) => {
+            return Err(RpcError::policy_denied(
+                "transfer stage path is not accessible",
+            ));
+        }
+    };
+
+    let rel = resolved.strip_prefix(&canon_root).map_err(|_| {
+        RpcError::policy_denied("forwarded transfer path must reside inside transfer-stage")
+    })?;
+    let parts: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.len() != 2 {
+        return Err(RpcError::policy_denied(
+            "forwarded transfer path must target a single allocated stage entry",
+        ));
+    }
+
+    let stage_id = &parts[0];
+    let entry_name = &parts[1];
+    validate_stage_id(stage_id).map_err(|_| {
+        RpcError::policy_denied("forwarded transfer path has invalid stage_id directory")
+    })?;
+
+    let stage_dir = canon_root.join(stage_id);
+    let dir_meta = fs::symlink_metadata(&stage_dir)
+        .map_err(|_| RpcError::policy_denied("transfer stage directory does not exist"))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(RpcError::policy_denied(
+            "transfer stage directory is not a private regular directory",
+        ));
+    }
+
+    if recursive {
+        if entry_name != "tree" {
+            return Err(RpcError::policy_denied(
+                "recursive forwarded transfer must target allocated 'tree' stage path",
+            ));
+        }
+    } else if sanitize_stage_filename(Some(entry_name)) != *entry_name {
+        return Err(RpcError::policy_denied(
+            "forwarded transfer stage filename is invalid",
+        ));
+    }
+
+    Ok((resolved, stage_id.clone()))
+}
+
+/// Remove a specific stage directory by `stage_id` (best-effort cleanup).
+pub fn remove_stage_dir_best_effort(paths: &SmPaths, stage_id: &str) {
+    if validate_stage_id(stage_id).is_ok() {
+        let stage_dir = transfer_stage_root(paths).join(stage_id);
+        if stage_dir.exists() {
+            let _ = fs::remove_dir_all(&stage_dir);
+        }
+    }
+}
+
 /// Returns true if `candidate` is strictly inside `$SM_HOME/runtime/transfer-stage/`
 /// with no `..` components.
 pub fn is_inside_transfer_stage(paths: &SmPaths, candidate: &Path) -> bool {
@@ -292,6 +458,7 @@ pub(crate) fn handle_stage_prepare(
     recursive: bool,
     file_name: Option<&str>,
 ) -> Result<serde_json::Value, RpcError> {
+    sweep_expired_transfer_stages(paths);
     let root = transfer_stage_root(paths);
     private_fs()
         .ensure_private_dir(&root)
@@ -597,7 +764,146 @@ pub async fn run_peer_rpc_stdio(paths: SmPaths) -> anyhow::Result<()> {
 }
 
 async fn handle_peer_wire_request(paths: &SmPaths, req: PeerWireRequest) -> PeerWireResponse {
+    let local_identity = LocalMachineIdentity::load_optional(paths).ok().flatten();
     match req {
+        PeerWireRequest::Sealed {
+            from_machine_id,
+            to_machine_id,
+            request_id,
+            e2ee_frame,
+        } => {
+            let Some(local) = local_identity else {
+                return PeerWireResponse::failure(RpcError::new(
+                    RpcErrorCode::NotInitialized,
+                    "peer local machine identity is not initialized",
+                ));
+            };
+            if validate_machine_id(&from_machine_id).is_err() || to_machine_id != local.machine_id {
+                return PeerWireResponse::failure(RpcError::sync_auth_failed(
+                    "sealed peer-rpc target machine mismatch",
+                ));
+            }
+            let cluster_key = match local.cluster_key_bytes() {
+                Ok(k) => k,
+                Err(e) => return PeerWireResponse::failure(RpcError::from_core(&e)),
+            };
+            let plaintext = match open_e2ee_frame(
+                &cluster_key,
+                &request_id,
+                &from_machine_id,
+                &local.machine_id,
+                false,
+                &e2ee_frame,
+            ) {
+                Ok(pt) => pt,
+                Err(_) => {
+                    return PeerWireResponse::failure(RpcError::sync_auth_failed(
+                        "peer-rpc E2EE authentication failed",
+                    ));
+                }
+            };
+            let inner_req: PeerWireRequest = match serde_json::from_slice(&plaintext) {
+                Ok(r) => r,
+                Err(e) => {
+                    return PeerWireResponse::failure(RpcError::invalid_params(format!(
+                        "invalid inner peer-rpc request: {e}"
+                    )));
+                }
+            };
+            if matches!(inner_req, PeerWireRequest::Sealed { .. }) {
+                return PeerWireResponse::failure(RpcError::invalid_params(
+                    "nested sealed peer-rpc envelopes are forbidden",
+                ));
+            }
+            let inner_resp =
+                handle_authenticated_peer_wire_request(paths, inner_req, Some(&local)).await;
+            let resp_bytes = match serde_json::to_vec(&inner_resp) {
+                Ok(b) => b,
+                Err(e) => {
+                    return PeerWireResponse::failure(RpcError::new(
+                        RpcErrorCode::Internal,
+                        format!("encode inner peer response: {e}"),
+                    ));
+                }
+            };
+            match seal_e2ee_frame(
+                &cluster_key,
+                &request_id,
+                &local.machine_id,
+                &from_machine_id,
+                true,
+                &resp_bytes,
+            ) {
+                Ok(sealed) => {
+                    PeerWireResponse::success(serde_json::json!({ "sealed_e2ee_frame": sealed }))
+                }
+                Err(e) => PeerWireResponse::failure(RpcError::from_core(&e)),
+            }
+        }
+        // `SyncExchange` is self-authenticated via `SMSYNC1\0` AEAD envelope.
+        PeerWireRequest::SyncExchange {
+            sealed_bundle_b64,
+            from_machine,
+        } => match handle_sync_exchange_local(paths, &sealed_bundle_b64, from_machine.as_deref()) {
+            Ok(res) => PeerWireResponse::success(serde_json::to_value(res).unwrap()),
+            Err(e) => PeerWireResponse::failure(e),
+        },
+        PeerWireRequest::PeerRpc {
+            method,
+            params,
+            from_machine,
+        } => {
+            // Always reject non-allowlisted privileged methods with `permission_denied` first.
+            if !is_peer_rpc_allowed(&method) {
+                let denied_method = format!("peer-rpc:{method}");
+                let mut ev = AuditEvent::new("agent", &denied_method)
+                    .with_result("permission_denied")
+                    .with_error_code("permission_denied");
+                if let Some(from) = from_machine {
+                    ev = ev.with_host(from);
+                }
+                let _ = audit_append(paths, &ev);
+                return PeerWireResponse::failure(RpcError::permission_denied(format!(
+                    "method '{method}' is not allowed over peer-rpc"
+                )));
+            }
+            // When local cluster identity exists, require cluster_key E2EE envelope authentication.
+            if local_identity.is_some() {
+                return PeerWireResponse::failure(RpcError::sync_auth_failed(
+                    "unauthenticated peer-rpc rejected; cluster_key E2EE envelope required",
+                ));
+            }
+            handle_authenticated_peer_wire_request(
+                paths,
+                PeerWireRequest::PeerRpc {
+                    method,
+                    params,
+                    from_machine,
+                },
+                None,
+            )
+            .await
+        }
+        other => {
+            if local_identity.is_some() {
+                return PeerWireResponse::failure(RpcError::sync_auth_failed(
+                    "unauthenticated transfer-stage peer-rpc rejected; cluster_key E2EE envelope required",
+                ));
+            }
+            handle_authenticated_peer_wire_request(paths, other, None).await
+        }
+    }
+}
+
+async fn handle_authenticated_peer_wire_request(
+    paths: &SmPaths,
+    req: PeerWireRequest,
+    local_identity: Option<&LocalMachineIdentity>,
+) -> PeerWireResponse {
+    match req {
+        PeerWireRequest::Sealed { .. } => {
+            PeerWireResponse::failure(RpcError::invalid_params("unexpected sealed frame"))
+        }
         PeerWireRequest::PeerRpc {
             method,
             params,
@@ -617,12 +923,11 @@ async fn handle_peer_wire_request(paths: &SmPaths, req: PeerWireRequest) -> Peer
                 )));
             }
 
-            let local_identity = LocalMachineIdentity::load_optional(paths).ok().flatten();
-            let sanitized_params =
-                match sanitize_forwarded_params(&method, params, local_identity.as_ref()) {
-                    Ok(p) => p,
-                    Err(e) => return PeerWireResponse::failure(e),
-                };
+            let sanitized_params = match sanitize_forwarded_params(&method, params, local_identity)
+            {
+                Ok(p) => p,
+                Err(e) => return PeerWireResponse::failure(e),
+            };
 
             if let Err(e) = crate::daemon::ensure_daemon_running(paths) {
                 return PeerWireResponse::failure(RpcError::exec_failed(format!(
@@ -638,18 +943,29 @@ async fn handle_peer_wire_request(paths: &SmPaths, req: PeerWireRequest) -> Peer
                     )));
                 }
             };
+            let peer_fwd_token = match auth_tokens::read_peer_forward_token(paths) {
+                Ok(t) => t,
+                Err(e) => {
+                    return PeerWireResponse::failure(RpcError::exec_failed(format!(
+                        "read peer forward token: {e}"
+                    )));
+                }
+            };
 
-            let mut client =
-                match RpcClient::connect(&paths.socket_path(), Principal::Agent, token.as_str())
-                    .await
-                {
-                    Ok(c) => c,
-                    Err(e) => {
-                        return PeerWireResponse::failure(RpcError::exec_failed(format!(
-                            "connect peer daemon: {e}"
-                        )));
-                    }
-                };
+            let mut client = match RpcClient::connect_peer_forwarded(
+                &paths.socket_path(),
+                token.as_str(),
+                peer_fwd_token.as_str(),
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    return PeerWireResponse::failure(RpcError::exec_failed(format!(
+                        "connect peer daemon: {e}"
+                    )));
+                }
+            };
 
             match client.call_raw(&method, sanitized_params).await {
                 Ok(result) => PeerWireResponse::success(result),
@@ -747,6 +1063,7 @@ pub async fn send_peer_wire_request(
     timeout_ms: u64,
 ) -> Result<serde_json::Value, RpcError> {
     let endpoint = require_ssh_endpoint(machine)?;
+    endpoint.validate().map_err(|e| RpcError::from_core(&e))?;
     let environment = resolve_ssh_environment(paths)?;
     let remote_bin = endpoint
         .remote_sm_bin
@@ -755,8 +1072,51 @@ pub async fn send_peer_wire_request(
         .unwrap_or("sm")
         .to_string();
     let command = vec![remote_bin, "peer-rpc".to_string()];
-    let stdin_bytes = serde_json::to_vec(request)
-        .map_err(|e| RpcError::new(RpcErrorCode::Internal, format!("encode peer request: {e}")))?;
+
+    // When local cluster identity is initialized, authenticate & encrypt all non-SyncExchange
+    // peer wire frames end-to-end with `cluster_key` (`SME2EE1\0`).
+    let sealed_ctx: Option<(Zeroizing<[u8; 32]>, String, String)> = if !matches!(
+        request,
+        PeerWireRequest::SyncExchange { .. } | PeerWireRequest::Sealed { .. }
+    ) {
+        if let Some(local) =
+            LocalMachineIdentity::load_optional(paths).map_err(|e| RpcError::from_core(&e))?
+        {
+            let ck = local
+                .cluster_key_bytes()
+                .map_err(|e| RpcError::from_core(&e))?;
+            let req_id = new_hub_request_id();
+            Some((ck, local.machine_id.clone(), req_id))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let stdin_bytes = if let Some((ref ck, ref from_id, ref req_id)) = sealed_ctx {
+        let inner = Zeroizing::new(serde_json::to_vec(request).map_err(|e| {
+            RpcError::new(RpcErrorCode::Internal, format!("encode peer request: {e}"))
+        })?);
+        let frame = seal_e2ee_frame(ck, req_id, from_id, &machine.machine_id, false, &inner)
+            .map_err(|e| RpcError::from_core(&e))?;
+        let envelope = PeerWireRequest::Sealed {
+            from_machine_id: from_id.clone(),
+            to_machine_id: machine.machine_id.clone(),
+            request_id: req_id.clone(),
+            e2ee_frame: frame,
+        };
+        serde_json::to_vec(&envelope).map_err(|e| {
+            RpcError::new(
+                RpcErrorCode::Internal,
+                format!("encode sealed peer request: {e}"),
+            )
+        })?
+    } else {
+        serde_json::to_vec(request).map_err(|e| {
+            RpcError::new(RpcErrorCode::Internal, format!("encode peer request: {e}"))
+        })?
+    };
 
     let (stdout_bytes, stderr_bytes, exit_code, timed_out, secret_values) = if let Some(auth) =
         &endpoint.auth
@@ -793,8 +1153,9 @@ pub async fn send_peer_wire_request(
         })
         .await
         .map_err(|e| {
+            let (clean_err, _) = redact_str(&e.to_string(), &secret_values);
             RpcError::peer_unreachable(format!(
-                "failed to reach peer '{}' over SSH: {e}",
+                "failed to reach peer '{}' over SSH: {clean_err}",
                 machine.name
             ))
         })?;
@@ -837,6 +1198,7 @@ pub async fn send_peer_wire_request(
     };
 
     let (stderr_redacted, _) = redact_bytes(&stderr_bytes, &secret_values);
+    let (stdout_redacted, _) = redact_bytes(&stdout_bytes, &secret_values);
     drop(secret_values);
 
     if timed_out {
@@ -850,6 +1212,58 @@ pub async fn send_peer_wire_request(
     let stdout_str = String::from_utf8_lossy(&stdout_bytes);
     let trimmed = stdout_str.trim();
     if let Ok(wire_resp) = serde_json::from_str::<PeerWireResponse>(trimmed) {
+        if let Some((ck, from_id, req_id)) = sealed_ctx {
+            if !wire_resp.ok {
+                return Err(wire_resp.error.unwrap_or_else(|| {
+                    RpcError::exec_failed(format!(
+                        "peer '{}' returned error without details",
+                        machine.name
+                    ))
+                }));
+            }
+            let frame = wire_resp
+                .result
+                .as_ref()
+                .and_then(|v| v.get("sealed_e2ee_frame"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    RpcError::sync_auth_failed(format!(
+                        "peer '{}' returned unauthenticated response to sealed request",
+                        machine.name
+                    ))
+                })?;
+            let inner_bytes =
+                open_e2ee_frame(&ck, &req_id, &machine.machine_id, &from_id, true, frame).map_err(
+                    |_| {
+                        RpcError::sync_auth_failed(format!(
+                            "peer '{}' response E2EE verification failed",
+                            machine.name
+                        ))
+                    },
+                )?;
+            let inner_resp: PeerWireResponse =
+                serde_json::from_slice(&inner_bytes).map_err(|e| {
+                    RpcError::new(
+                        RpcErrorCode::Internal,
+                        format!("invalid inner peer response from '{}': {e}", machine.name),
+                    )
+                })?;
+            if inner_resp.ok {
+                return inner_resp.result.ok_or_else(|| {
+                    RpcError::new(
+                        RpcErrorCode::Internal,
+                        format!("peer '{}' returned empty result", machine.name),
+                    )
+                });
+            }
+            return Err(inner_resp.error.unwrap_or_else(|| {
+                RpcError::exec_failed(format!(
+                    "peer '{}' returned error without details",
+                    machine.name
+                ))
+            }));
+        }
+
         if wire_resp.ok {
             return wire_resp.result.ok_or_else(|| {
                 RpcError::new(
@@ -866,10 +1280,16 @@ pub async fn send_peer_wire_request(
         }));
     }
 
+    let safe_stdout_snippet: String = stdout_redacted
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(256)
+        .collect();
     let detail = if !stderr_redacted.trim().is_empty() {
-        stderr_redacted.trim().to_string()
-    } else if !trimmed.is_empty() {
-        trimmed.chars().take(512).collect()
+        stderr_redacted.trim().chars().take(512).collect()
+    } else if !safe_stdout_snippet.is_empty() {
+        format!("non-JSON peer output (exit_code={exit_code:?}): {safe_stdout_snippet}")
     } else {
         format!("exit_code={exit_code:?}")
     };
@@ -1272,13 +1692,39 @@ pub async fn download_stage_file_via_hub(
         }
     }
 
-    if let Some(parent) = local_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| {
-            RpcError::invalid_params(format!("cannot create local destination: {e}"))
-        })?;
+    let parent = local_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| RpcError::invalid_params(format!("cannot create local destination: {e}")))?;
+
+    // Atomic write via sibling random temporary file so partial or failed writes never
+    // leave truncated/oversized debris at `local_path`.
+    let tmp_path = parent.join(format!(".sm-hub-get-{}.tmp", generate_stage_id()));
+    struct TmpCleanup(Option<PathBuf>);
+    impl Drop for TmpCleanup {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = fs::remove_file(p);
+            }
+        }
     }
-    fs::write(local_path, &out)
-        .map_err(|e| RpcError::exec_failed(format!("write local destination: {e}")))?;
+    let mut cleanup = TmpCleanup(Some(tmp_path.clone()));
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| RpcError::exec_failed(format!("create temp destination: {e}")))?;
+        f.write_all(&out)
+            .map_err(|e| RpcError::exec_failed(format!("write temp destination: {e}")))?;
+        f.sync_all()
+            .map_err(|e| RpcError::exec_failed(format!("sync temp destination: {e}")))?;
+    }
+    fs::rename(&tmp_path, local_path)
+        .map_err(|e| RpcError::exec_failed(format!("commit local destination: {e}")))?;
+    cleanup.0 = None;
 
     let digest = sha256_hex(&out);
     Ok((out.len() as u64, digest))
@@ -1538,6 +1984,9 @@ async fn run_ssh_default_auth(
     timeout_ms: u64,
     max_output_bytes: usize,
 ) -> anyhow::Result<sm_actions::RunOutput> {
+    endpoint
+        .validate()
+        .map_err(|e| anyhow::anyhow!("invalid machine ssh endpoint: {e}"))?;
     let mut cmd = Command::new(environment.ssh_program());
     cmd.arg("-o")
         .arg("BatchMode=yes")
@@ -1552,6 +2001,7 @@ async fn run_ssh_default_auth(
         .arg("ConnectTimeout=15")
         .arg("-p")
         .arg(endpoint.port.to_string())
+        .arg("--")
         .arg(format!("{}@{}", endpoint.user, endpoint.host))
         .arg(render_remote_command(command))
         .stdin(Stdio::piped())
@@ -1594,6 +2044,15 @@ async fn run_ssh_default_auth(
     })
 }
 
+fn safe_local_scp_arg(path: &Path) -> String {
+    let s = path.display().to_string();
+    if s.starts_with('-') {
+        format!("./{s}")
+    } else {
+        s
+    }
+}
+
 async fn run_scp_default_auth(
     environment: &PlatformOpenSshEnvironment,
     endpoint: &MachineSshEndpoint,
@@ -1603,6 +2062,12 @@ async fn run_scp_default_auth(
     recursive: bool,
     timeout_ms: u64,
 ) -> anyhow::Result<ScpOutput> {
+    endpoint
+        .validate()
+        .map_err(|e| anyhow::anyhow!("invalid machine ssh endpoint: {e}"))?;
+    if remote_path.trim().is_empty() || remote_path.chars().any(|c| c.is_control()) {
+        anyhow::bail!("remote_path must be non-empty without control characters");
+    }
     let mut cmd = Command::new(environment.scp_program());
     cmd.arg("-o")
         .arg("BatchMode=yes")
@@ -1620,13 +2085,15 @@ async fn run_scp_default_auth(
     if recursive {
         cmd.arg("-r");
     }
+    cmd.arg("--");
+    let local_spec = safe_local_scp_arg(local_path);
     let remote_spec = format!("{}@{}:{}", endpoint.user, endpoint.host, remote_path);
     match direction {
         ScpDirection::Put => {
-            cmd.arg(local_path).arg(remote_spec);
+            cmd.arg(local_spec).arg(remote_spec);
         }
         ScpDirection::Get => {
-            cmd.arg(remote_spec).arg(local_path);
+            cmd.arg(remote_spec).arg(local_spec);
         }
     }
     cmd.stdin(Stdio::null())
