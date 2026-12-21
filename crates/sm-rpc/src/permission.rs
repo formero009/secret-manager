@@ -61,7 +61,8 @@ pub fn allowed(principal: Principal, method: Method) -> bool {
         | Method::WorkspaceRead
         | Method::WorkspaceEdit
         | Method::WorkspaceWrite
-        | Method::WorkspaceExec => true,
+        | Method::WorkspaceExec
+        | Method::HubOnline => true,
         Method::SessionUnlock | Method::SessionLock => principal == Principal::Human,
         Method::SecretGet | Method::SecretSet | Method::SecretDelete => {
             principal == Principal::Human
@@ -137,6 +138,7 @@ mod tests {
         assert!(allowed(Principal::Agent, Method::WorkspaceEdit));
         assert!(allowed(Principal::Agent, Method::WorkspaceWrite));
         assert!(allowed(Principal::Agent, Method::WorkspaceExec));
+        assert!(allowed(Principal::Agent, Method::HubOnline));
     }
 
     #[test]
@@ -174,6 +176,7 @@ mod tests {
             Method::WorkspaceExec,
             Method::SyncRun,
             Method::SyncStatus,
+            Method::HubOnline,
         ] {
             assert!(allowed(Principal::Human, m), "{m:?}");
         }

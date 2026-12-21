@@ -37,6 +37,7 @@ sm 的答案：**保管与使用分离，Agent 可用而不可见。**
 - 👤 **Config profile** — 整套非敏感配置（如 LLM 的 base_url/model）统一托管，敏感字段只存
   `{"$secret":"…"}` 引用：Agent 可读、不可展开
 - 🔌 **MCP 即插即用** — `sm mcp` 直接接入 Claude Code / Claude Desktop 等 MCP 客户端
+- 🌐 **多机密文同步与跨机安全协作** — 支持 `Direct SSH` / `Git` / `S3 (SigV4)` / 内置零信任 `sm hub` 四种通道同步 `SMSYNC1\0` 密文包；通过授权代码工作区与 OS 沙箱安全跨机读写/执行代码，并支持 `via` 借道触达仅内网可达的外部服务器
 - 📦 **跨机安全迁移** — 独立迁移密钥的 `.smpkg` 加密包，整目录原子导入；运行时状态不出本机
 - 🖥️ **本地优先** — 数据与 daemon 全部在本机，零云依赖
 
@@ -115,9 +116,13 @@ Agent ──MCP/RPC（agent token）▶ │  sm daemon  │ ── run / ssh / h
 |------|------|
 | `sm init` | 创建 vault，口令 + base32 恢复密钥 |
 | `sm unlock` / `lock` / `status` | 会话管理 |
-| `sm set` / `get` / `list` / `rm` | 人用 CRUD（get 仅 human） |
+| `sm set` / `get` / `list` / `rm` | 人用 CRUD（支持 `--desc` 非敏感备注；get 仅 human） |
 | `sm run --with NAME[=ENV] -- cmd…` | 注入 env 后执行（策略 allowlist） |
-| `sm profile …` / `sm ssh` / `sm http` | profile 管理与 action 执行 |
+| `sm profile …` / `sm ssh` / `sm http` / `sm transfer` | profile 管理（支持 `--desc`/`--via`）与远程命令/HTTP/文件传输 |
+| `sm machine init\|join-init\|set\|list\|rm` | 多机集群身份与受控机名册管理 |
+| `sm workspace add\|list\|rm` | 本机授权代码工作区与沙箱档位管理 |
+| `sm sync [status\|config]` | 多机密文增量同步（Direct / Git / S3 / Hub） |
+| `sm hub keygen\|run\|online` | 内置零信任中控服务与在线受控机查看 |
 | `sm migrate keygen\|export\|import\|convert-v1` | 安全迁移（`.smpkg`） |
 | `sm passwd` | 改口令（保留恢复密钥 slot） |
 | `sm audit [-n N]` | 最近审计行（仅元数据） |
@@ -152,11 +157,106 @@ Agent 连接：先 `rpc.hello`（`principal=agent` + agent token），再 `secre
 [`docs/rpc-schema.md`](docs/rpc-schema.md)。
 
 MCP 工具集：`secret_list`、`secret_describe`、`profile_list`、`profile_get`、`use_run`、
-`use_ssh`、`use_http`；`profile_get` 对 config 返回完整非敏感 JSON，敏感字段保持
-`{"$secret":"name"}`。示例客户端：`python3 examples/agent_client.py`（list 成功；get →
-permission_denied）。
+`use_ssh`、`use_transfer`、`use_http`、`machine_list`、`workspace_list`、`workspace_ls`、
+`workspace_search`、`workspace_read`、`workspace_edit`、`workspace_write`、`workspace_exec`；
+`profile_get` 对 config 返回完整非敏感 JSON，敏感字段保持 `{"$secret":"name"}`。示例客户端：
+`python3 examples/agent_client.py`（list 成功；get → permission_denied）。
 
 可选环境变量：`SM_SOCKET`、`SM_AGENT_TOKEN`；仅用进程内会话（不启 daemon）：`SM_NO_DAEMON=1`。
+
+## 多机加密同步、跨机工作区安全沙箱与 `via` 借道触达
+
+在多台个人电脑 / 开发机（均安装 `sm` 的「受控机」）之间，`sm` 可以在**不暴露任何明文秘钥给第三方存储或中转节点**的前提下，实现密文增量同步、跨机改代码/跑测试，以及借道内网受控机触达没有安装 `sm` 的外部服务器。
+
+### 四种同步与互联通道
+
+| 通道 | 适用场景 | 实时跨机 / `via` | 零信任保障 |
+|------|----------|------------------|------------|
+| **Direct SSH** | 两台受控机之间可 SSH 直连（含局域网/Tailscale） | 支持 | 经现有 OpenSSH 调对端 `sm peer-rpc`，强制 `agent` 边界 |
+| **Git** | 离线/异步跨设备同步（私有 Git 仓库） | 仅同步 | 仅存 `bundles/<machine_id>.smsync`（`SMSYNC1\0` AEAD），无明文条目名/备注 |
+| **S3 (SigV4)** | AWS S3 / MinIO / R2 / OSS 离线同步 | 仅同步 | AK/SK 仅存 secret ref，不落盘于 `sync.json`，对象全密文 |
+| **`sm hub`** | **双端都在内网（无公网 IP / 无 Tailscale）** | **支持（反向长连接）** | Hub 仅持 `smhub1_` 接入令牌，无 `cluster_key`；跨机 RPC 全程 `SME2EE1\0` 端到端加密 |
+
+### 1. 组建多机集群
+
+```bash
+# 机器 A：初始化集群并导出 0600 集群密钥（切勿写入公开仓库）
+sm machine init --name mac-office --hub-enabled --cluster-key-out /secure/cluster.key
+sm migrate keygen /secure/migration.key
+sm migrate export /secure/seed.smpkg --migration-key-file /secure/migration.key
+
+# 机器 B（空的 SM_HOME）：导入同主密钥并加入同一集群
+sm machine join-init --name linux-home --hub-enabled \
+  --cluster-key-file /secure/cluster.key \
+  --migrate-package /secure/seed.smpkg \
+  --migration-key-file /secure/migration.key
+sm unlock
+```
+
+### 2. 配置同步后端并执行 `sm sync`
+
+```bash
+# 方式 A：私有 Git 仓库（locked 状态也可直接密文同步）
+sm sync config --git-enabled true \
+  --git-repo-path ~/.sm-sync-repo \
+  --git-remote git@example.com:you/sm-vault-sync.git \
+  --git-branch main
+sm sync
+
+# 方式 B：S3 兼容对象存储（凭据仅存 secret ref）
+printf '%s' "$AK" | sm set s3/ak --kind token
+printf '%s' "$SK" | sm set s3/sk --kind password
+sm sync config --s3-enabled true \
+  --s3-endpoint https://s3.example.com --s3-region us-east-1 \
+  --s3-bucket my-sm-bucket --s3-prefix prod --s3-path-style true \
+  --s3-access-key-secret s3/ak --s3-secret-key-secret s3/sk
+sm sync
+
+# 方式 C：自托管零信任 sm hub（公网小机运行，双内网机器出站反向建连）
+sm hub keygen /etc/sm-hub/hub.token
+sm hub run --listen 0.0.0.0:8443 --data-dir /var/lib/sm-hub --token-file /etc/sm-hub/hub.token
+
+# 在每台内网受控机上导入 hub token 并启用（解锁后自动建立反向长连接）
+sm set hub/token --kind token < /secure/hub.token
+sm sync config --hub-enabled true \
+  --hub-url smhub://hub.example.com:8443 \
+  --hub-auth-token-secret hub/token
+sm hub online       # 查看当前在线受控机（由 daemon 代查，CLI 不读取明文 token）
+sm sync             # 经 Hub 盲存储完成双向增量密文同步
+```
+
+### 3. 授权代码工作区与安全沙箱
+
+仅人类可在目标机本地注册授权目录，Agent（本机或跨机 MCP）只能在授权目录内调用 `workspace_*`：
+
+```bash
+# 在目标受控机（如 linux-home）上授权代码目录
+sm workspace add ~/projects/my-app --name my-app --mode workspace-dev --desc "后端服务仓库"
+sm workspace list
+```
+
+- **三档沙箱**：`readonly`（只读白名单、禁写与禁多行脚本）、`workspace-dev`（默认，仅工作区内可写，封锁工作区外写与 `.git/hooks`/`.git/config` 改写、拦截提权/破坏性命令）、`full`（放开执行限制，仍保留敏感路径黑名单与输出脱敏）
+- **敏感文件硬黑名单**：无论何种模式均禁止读写 `.env`（豁免 `.env.example`/`.env.sample`/`.env.template`）、`*.pem`、`*.key`、`id_rsa*`、`$SM_HOME`、`~/.ssh`、`~/.aws` 等敏感路径；所有返回文本与命令输出自动对已知 secret 做 `***REDACTED***` 脱敏
+- **OS 内核隔离**：macOS 已启用 `sandbox-exec`（Seatbelt）内核沙箱并实测；Linux 已实现 `bwrap` 隔离；Windows 多机内核沙箱按延期清单另行验收
+
+### 4. 外部服务器 `via` 借道触达
+
+当某台外部服务器仅能从受控机 `linux-home` 所在内网访问时，可直接在 Profile 或命令中指定 `--via`（支持经 Direct SSH 或 `sm hub` E2EE 反向隧道自动路由，强制 `max_hops = 1` 防环）：
+
+```bash
+# 为外部服务器 Profile 绑定默认借道受控机
+sm profile set prod-db-box --host 10.20.0.8 --user ops \
+  --auth-type private_key --secret ssh/prod-key \
+  --via linux-home --desc "仅办公内网可达的生产跳板"
+
+# 本机执行，自动经 linux-home 借道（也可单次用 --via <machine> 或 --via local 覆盖）
+sm ssh prod-db-box -- uptime
+sm http --url 'http://10.20.0.8:8080/health' --header 'Authorization: Bearer {{secret:api/internal}}' --via linux-home
+sm transfer put -p prod-db-box --local ./release.tar.gz --remote /tmp/release.tar.gz
+```
+
+- `use.http` 借道时，`{{secret:...}}` 占位符仅在目标受控机本地展开，响应脱敏后回传；
+- `use.transfer` 借道时，中间机在独占 `0700` 临时目录安全中转并在成功/失败路径下彻底清理，对外仅返回字节数与哈希摘要（无文件正文）。
 
 ## SSH 细节
 
@@ -224,7 +324,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-冒烟测试（临时 `SM_HOME`：init → set → list → run → migrate，不触碰真实 vault）：
+冒烟测试（临时 `SM_HOME`：init → set/desc → list → run → workspace 沙箱读写与拦截 → 双 `SM_HOME` 密文同步 → migrate v2，不触碰真实 vault）：
 
 ```bash
 ./scripts/smoke.sh
@@ -253,6 +353,8 @@ docs/              # 规格与设计文档
 - [`docs/02-vault-layout.md`](docs/02-vault-layout.md) — vault 存储布局
 - [`docs/03-rpc-and-cli.md`](docs/03-rpc-and-cli.md) — RPC 与 CLI
 - [`docs/04-ssh-action.md`](docs/04-ssh-action.md) — SSH action
+- [`docs/FEATURE-MULTI-MACHINE.md`](docs/FEATURE-MULTI-MACHINE.md) — 多机同步、工作区沙箱与借道触达架构
+- [`docs/MILESTONES-MULTI-MACHINE.md`](docs/MILESTONES-MULTI-MACHINE.md) — 多机里程碑看板
 - [`docs/rpc-schema.md`](docs/rpc-schema.md) — RPC 契约
 
 ## License

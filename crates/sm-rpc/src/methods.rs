@@ -35,6 +35,7 @@ pub enum Method {
     WorkspaceExec,
     SyncRun,
     SyncStatus,
+    HubOnline,
 }
 
 pub const METHOD_NAMES: &[&str] = &[
@@ -71,6 +72,7 @@ pub const METHOD_NAMES: &[&str] = &[
     "workspace.exec",
     "sync.run",
     "sync.status",
+    "hub.online",
 ];
 
 impl Method {
@@ -109,6 +111,7 @@ impl Method {
             Self::WorkspaceExec => "workspace.exec",
             Self::SyncRun => "sync.run",
             Self::SyncStatus => "sync.status",
+            Self::HubOnline => "hub.online",
         }
     }
 
@@ -147,6 +150,7 @@ impl Method {
             "workspace.exec" => Some(Self::WorkspaceExec),
             "sync.run" => Some(Self::SyncRun),
             "sync.status" => Some(Self::SyncStatus),
+            "hub.online" => Some(Self::HubOnline),
             _ => None,
         }
     }

@@ -971,6 +971,12 @@ pub struct SyncPeerReport {
     pub local_merged: Option<sm_core::SyncMergeSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_merged: Option<sm_core::SyncMergeSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pulled_peers: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_pushed: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -992,7 +998,33 @@ pub struct SyncStatusResult {
     pub git_enabled: bool,
     pub s3_enabled: bool,
     pub hub_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_url: Option<String>,
+    #[serde(default)]
+    pub hub_tunnel_connected: bool,
     pub peer_count: usize,
+}
+
+// --- hub.* (MM5) ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubOnlinePeerItem {
+    pub machine_id: String,
+    pub machine_name: String,
+    pub platform: String,
+    pub connected_at: String,
+    #[serde(default)]
+    pub is_local: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubOnlineResult {
+    pub hub_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_url: Option<String>,
+    #[serde(default)]
+    pub tunnel_connected: bool,
+    pub peers: Vec<HubOnlinePeerItem>,
 }
 
 #[cfg(test)]
@@ -1026,6 +1058,19 @@ mod tests {
         let h: UseHttpParams = serde_json::from_str(r#"{"url":"https://example.com"}"#).unwrap();
         assert!(h.via.is_none());
         assert!(!h.forwarded_via);
+
+        let sr: SyncPeerReport =
+            serde_json::from_str(r#"{"backend":"direct","target":"node-b","ok":true}"#).unwrap();
+        assert!(sr.pulled_peers.is_none());
+        assert!(sr.pushed.is_none());
+        assert!(sr.bytes_pushed.is_none());
+
+        let ss: SyncStatusResult = serde_json::from_str(
+            r#"{"machine_initialized":true,"direct_enabled":false,"git_enabled":false,"s3_enabled":false,"hub_enabled":false,"peer_count":0}"#,
+        )
+        .unwrap();
+        assert!(ss.hub_url.is_none());
+        assert!(!ss.hub_tunnel_connected);
     }
 
     #[test]

@@ -1269,10 +1269,12 @@ async fn handle_tunnel_session(
         }
     }
 
-    // Drop channel and wake writer, then clean up registry and fail any in-flight relays.
+    // Unregister from the Hub registry FIRST so the peer immediately stops
+    // receiving new relays and its stored `tx`/`cancel_tx` clones are dropped,
+    // waking `writer_task` without waiting for the next keepalive tick.
+    state.registry.lock().await.unregister(&machine_id, conn_id);
     drop(tx);
     let _ = writer_task.await;
-    state.registry.lock().await.unregister(&machine_id, conn_id);
     pending.lock().await.clear();
     tracing::info!(machine_id = %machine_id, conn_id, "hub tunnel disconnected");
     Ok(())
@@ -1851,6 +1853,7 @@ async fn run_single_tunnel_connection(
 ) -> anyhow::Result<()> {
     let (mut reader, mut writer) = stream.into_split();
     let (out_tx, mut out_rx) = mpsc::channel::<TunnelToHubFrame>(TUNNEL_CHANNEL_CAPACITY);
+    let (conn_cancel_tx, mut conn_cancel_rx) = watch::channel(false);
 
     let mut writer_shutdown = shutdown_rx.clone();
     let writer_task = tokio::spawn(async move {
@@ -1862,6 +1865,11 @@ async fn run_single_tunnel_connection(
             tokio::select! {
                 changed = writer_shutdown.changed() => {
                     if changed.is_err() || *writer_shutdown.borrow() {
+                        break;
+                    }
+                }
+                changed = conn_cancel_rx.changed() => {
+                    if changed.is_err() || *conn_cancel_rx.borrow() {
                         break;
                     }
                 }
@@ -2022,6 +2030,7 @@ async fn run_single_tunnel_connection(
         }
     }
 
+    let _ = conn_cancel_tx.send(true);
     drop(out_tx);
     let _ = writer_task.await;
     Ok(())

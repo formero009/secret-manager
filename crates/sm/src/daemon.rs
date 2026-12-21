@@ -9,31 +9,32 @@ use anyhow::{anyhow, Context};
 use fs_err as fs;
 use sm_actions::{
     classify_ssh_failure, collect_all_refs, expand_request, hop_label, host_from_url, redact_bytes,
-    redact_str, run_command, run_http, run_scp, run_ssh, workspace_edit, workspace_exec,
-    workspace_ls, workspace_read, workspace_search, workspace_write, HttpSpec, RunSpec,
-    SandboxExecSpec, SandboxMode, ScpDirection, ScpSpec, SecretText, SshAuthMaterial, SshHop,
-    SshSpec, WorkspaceContext, WorkspaceError, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_OUTPUT_BYTES,
-    DEFAULT_TIMEOUT_MS,
+    redact_str, run_command, run_http, run_scp, run_ssh, sha256_digest, sync_via_git, sync_via_s3,
+    workspace_edit, workspace_exec, workspace_ls, workspace_read, workspace_search,
+    workspace_write, HttpSpec, RunSpec, S3Credentials, SandboxExecSpec, SandboxMode, ScpDirection,
+    ScpSpec, SecretText, SshAuthMaterial, SshHop, SshSpec, WorkspaceContext, WorkspaceError,
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS,
 };
 use sm_core::platform::private_fs;
 use sm_core::{
-    audit_append, current_platform, AuditEvent, ConfigProfileInput, LocalMachineIdentity,
-    MachineRecord, MachineStore, Policy, Profile, ProfileAction, ProfileAuth, ProfileStore,
-    SecretKind, SmPaths, SshProfileInput, SyncConfig, Vault, WorkspaceMode, WorkspaceStore,
+    audit_append, current_platform, AuditEvent, ConfigProfileInput, HubAuthToken,
+    LocalMachineIdentity, MachineRecord, MachineStore, Policy, Profile, ProfileAction, ProfileAuth,
+    ProfileStore, SecretKind, SmPaths, SshProfileInput, SyncConfig, Vault, WorkspaceMode,
+    WorkspaceStore,
 };
 use sm_rpc::{
-    allowed, AuthParams, HelloResult, JsonRpcRequest, JsonRpcResponse, MachineDeleteParams,
-    MachineInitParams, MachineInitResult, MachineListItem, MachineListResult, MachineSetParams,
-    MachineSetResult, Method, NameParams, OkResult, Principal, ProfileCloneParams,
-    ProfileGetResult, ProfileListItem, ProfileListParams, ProfileListResult, ProfileSetParams,
-    ProfileSetResult, RpcError, SecretDescribeResult, SecretGetResult, SecretListEntry,
-    SecretListResult, SecretSetParams, SecretSetResult, SessionStatusResult, SyncPeerReport,
-    SyncRunParams, SyncRunResult, SyncStatusResult, TransferDirection, UnlockParams, UseHttpParams,
-    UseHttpResult, UseRunParams, UseRunResult, UseSshAuth, UseSshParams, UseSshResult,
-    UseTransferParams, UseTransferResult, WorkspaceAddParams, WorkspaceAddResult,
-    WorkspaceEditParams, WorkspaceExecParams, WorkspaceItem, WorkspaceListParams,
-    WorkspaceListResult, WorkspaceLsParams, WorkspaceReadParams, WorkspaceRemoveParams,
-    WorkspaceSearchParams, WorkspaceWriteParams, DAEMON_API_ID,
+    allowed, AuthParams, HelloResult, HubOnlinePeerItem, HubOnlineResult, JsonRpcRequest,
+    JsonRpcResponse, MachineDeleteParams, MachineInitParams, MachineInitResult, MachineListItem,
+    MachineListResult, MachineSetParams, MachineSetResult, Method, NameParams, OkResult, Principal,
+    ProfileCloneParams, ProfileGetResult, ProfileListItem, ProfileListParams, ProfileListResult,
+    ProfileSetParams, ProfileSetResult, RpcError, SecretDescribeResult, SecretGetResult,
+    SecretListEntry, SecretListResult, SecretSetParams, SecretSetResult, SessionStatusResult,
+    SyncPeerReport, SyncRunParams, SyncRunResult, SyncStatusResult, TransferDirection,
+    UnlockParams, UseHttpParams, UseHttpResult, UseRunParams, UseRunResult, UseSshAuth,
+    UseSshParams, UseSshResult, UseTransferParams, UseTransferResult, WorkspaceAddParams,
+    WorkspaceAddResult, WorkspaceEditParams, WorkspaceExecParams, WorkspaceItem,
+    WorkspaceListParams, WorkspaceListResult, WorkspaceLsParams, WorkspaceReadParams,
+    WorkspaceRemoveParams, WorkspaceSearchParams, WorkspaceWriteParams, DAEMON_API_ID,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
@@ -45,10 +46,26 @@ use crate::platform::{
     local_rpc_transport, process_control, validate_server_identity, LocalRpcTransport,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveHubTunnelKey {
+    hub_url: String,
+    token_fingerprint: [u8; 32],
+    machine_id: String,
+    machine_name: String,
+    platform: String,
+    cluster_key_fingerprint: [u8; 32],
+}
+
+struct ActiveHubTunnel {
+    key: ActiveHubTunnelKey,
+    handle: crate::hub::HubTunnelHandle,
+}
+
 pub struct DaemonState {
     pub paths: SmPaths,
     pub vault: Vault,
     pub build_id: String,
+    hub_tunnel: Arc<Mutex<Option<ActiveHubTunnel>>>,
 }
 
 impl DaemonState {
@@ -58,8 +75,293 @@ impl DaemonState {
             paths,
             vault,
             build_id,
+            hub_tunnel: Arc::new(Mutex::new(None)),
         }
     }
+}
+
+/// Idempotently synchronize the background Hub reverse-tunnel worker with
+/// `$SM_HOME/sync.json`, `$SM_HOME/machine.json`, and the unlocked vault.
+///
+/// Never holds the main `DaemonState` lock across network/shutdown awaits.
+async fn refresh_hub_tunnel_if_configured(state: &Arc<Mutex<DaemonState>>) {
+    let (hub_tunnel_slot, desired) = {
+        let st = state.lock().await;
+        let slot = Arc::clone(&st.hub_tunnel);
+        let desired = compute_desired_hub_tunnel(&st.paths, &st.vault);
+        (slot, desired)
+    };
+
+    let mut slot_guard = hub_tunnel_slot.lock().await;
+    match desired {
+        Some((key, hub_url, hub_token, local_identity)) => {
+            if slot_guard.as_ref().is_some_and(|active| active.key == key) {
+                return;
+            }
+            if let Some(old) = slot_guard.take() {
+                let _ = old.handle.shutdown().await;
+            }
+            let state_for_handler = Arc::clone(state);
+            let handler: crate::hub::HubTunnelHandler =
+                Arc::new(move |from_machine_id, req_val| {
+                    let st = Arc::clone(&state_for_handler);
+                    Box::pin(async move {
+                        handle_hub_tunnel_request(st, from_machine_id, req_val).await
+                    })
+                });
+            let handle =
+                crate::hub::spawn_hub_tunnel_worker(hub_url, hub_token, local_identity, handler);
+            *slot_guard = Some(ActiveHubTunnel { key, handle });
+        }
+        None => {
+            if let Some(old) = slot_guard.take() {
+                let _ = old.handle.shutdown().await;
+            }
+        }
+    }
+}
+
+async fn stop_hub_tunnel(state: &Arc<Mutex<DaemonState>>) {
+    let hub_tunnel_slot = {
+        let st = state.lock().await;
+        Arc::clone(&st.hub_tunnel)
+    };
+    let mut slot_guard = hub_tunnel_slot.lock().await;
+    if let Some(old) = slot_guard.take() {
+        let _ = old.handle.shutdown().await;
+    }
+}
+
+async fn is_hub_tunnel_connected(state: &Arc<Mutex<DaemonState>>) -> bool {
+    let hub_tunnel_slot = {
+        let st = state.lock().await;
+        Arc::clone(&st.hub_tunnel)
+    };
+    let slot_guard = hub_tunnel_slot.lock().await;
+    slot_guard
+        .as_ref()
+        .is_some_and(|active| active.handle.is_connected())
+}
+
+fn compute_desired_hub_tunnel(
+    paths: &SmPaths,
+    vault: &Vault,
+) -> Option<(
+    ActiveHubTunnelKey,
+    String,
+    HubAuthToken,
+    LocalMachineIdentity,
+)> {
+    if !vault.is_unlocked() {
+        return None;
+    }
+    let sync_cfg = SyncConfig::load(paths).ok()?;
+    if !sync_cfg.hub.enabled {
+        return None;
+    }
+    let hub_url = sync_cfg
+        .hub
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let token_secret = sync_cfg
+        .hub
+        .auth_token_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let local_identity = LocalMachineIdentity::load_optional(paths).ok().flatten()?;
+    let cluster_key = local_identity.cluster_key_bytes().ok()?;
+    let payload = vault.get(token_secret).ok()?;
+    let hub_token = HubAuthToken::parse(payload.value()).ok()?;
+
+    let key = ActiveHubTunnelKey {
+        hub_url: hub_url.clone(),
+        token_fingerprint: sha256_digest(hub_token.as_bytes()),
+        machine_id: local_identity.machine_id.clone(),
+        machine_name: local_identity.name.clone(),
+        platform: local_identity.platform.clone(),
+        cluster_key_fingerprint: sha256_digest(&cluster_key[..]),
+    };
+    Some((key, hub_url, hub_token, local_identity))
+}
+
+/// Handle a decrypted & E2EE-authenticated request arriving over the Hub reverse tunnel.
+///
+/// Enforces the exact same security boundaries as `sm peer-rpc`:
+/// - Strictly allowlisted non-privileged methods only (`PEER_RPC_ALLOWLIST`);
+/// - Forced `Principal::Agent` privilege boundary (no `secret.get` / mutations);
+/// - Forced `max_hops = 1` anti-loop (`forwarded_via = true`).
+async fn handle_hub_tunnel_request(
+    state: Arc<Mutex<DaemonState>>,
+    from_machine_id: String,
+    req_val: serde_json::Value,
+) -> serde_json::Value {
+    let req: crate::peer::PeerWireRequest = match serde_json::from_value(req_val) {
+        Ok(r) => r,
+        Err(e) => {
+            return serde_json::to_value(crate::peer::PeerWireResponse::failure(
+                RpcError::invalid_params(format!("invalid hub peer request: {e}")),
+            ))
+            .unwrap();
+        }
+    };
+
+    let paths = {
+        let st = state.lock().await;
+        st.paths.clone()
+    };
+
+    let resp = match req {
+        crate::peer::PeerWireRequest::PeerRpc { method, params, .. } => {
+            if !crate::peer::is_peer_rpc_allowed(&method) {
+                let denied_method = format!("hub-peer-rpc:{method}");
+                let _ = audit_append(
+                    &paths,
+                    &AuditEvent::new("agent", &denied_method)
+                        .with_host(&from_machine_id)
+                        .with_result("permission_denied")
+                        .with_error_code("permission_denied"),
+                );
+                crate::peer::PeerWireResponse::failure(RpcError::permission_denied(format!(
+                    "method '{method}' is not allowed over hub peer tunnel"
+                )))
+            } else {
+                match Method::parse(&method) {
+                    None => {
+                        crate::peer::PeerWireResponse::failure(RpcError::method_not_found(&method))
+                    }
+                    Some(parsed_method) if !allowed(Principal::Agent, parsed_method) => {
+                        let denied_method = format!("hub-peer-rpc:{method}");
+                        let _ = audit_append(
+                            &paths,
+                            &AuditEvent::new("agent", &denied_method)
+                                .with_host(&from_machine_id)
+                                .with_result("permission_denied")
+                                .with_error_code("permission_denied"),
+                        );
+                        crate::peer::PeerWireResponse::failure(RpcError::permission_denied(
+                            format!("principal 'agent' is not allowed to call '{method}'"),
+                        ))
+                    }
+                    Some(parsed_method) => {
+                        let local_identity =
+                            LocalMachineIdentity::load_optional(&paths).ok().flatten();
+                        match crate::peer::sanitize_forwarded_params(
+                            &method,
+                            params,
+                            local_identity.as_ref(),
+                        ) {
+                            Err(e) => crate::peer::PeerWireResponse::failure(e),
+                            Ok(sanitized) => {
+                                let res = match parsed_method {
+                                    Method::MachineList => handle_machine_list(&state).await,
+                                    Method::WorkspaceList => {
+                                        handle_workspace_list(&state, Principal::Agent, sanitized)
+                                            .await
+                                    }
+                                    Method::WorkspaceLs => {
+                                        handle_workspace_ls(&state, Principal::Agent, sanitized)
+                                            .await
+                                    }
+                                    Method::WorkspaceSearch => {
+                                        handle_workspace_search(&state, Principal::Agent, sanitized)
+                                            .await
+                                    }
+                                    Method::WorkspaceRead => {
+                                        handle_workspace_read(&state, Principal::Agent, sanitized)
+                                            .await
+                                    }
+                                    Method::WorkspaceEdit => {
+                                        handle_workspace_edit(&state, Principal::Agent, sanitized)
+                                            .await
+                                    }
+                                    Method::WorkspaceWrite => {
+                                        handle_workspace_write(&state, Principal::Agent, sanitized)
+                                            .await
+                                    }
+                                    Method::WorkspaceExec => {
+                                        handle_workspace_exec(&state, Principal::Agent, sanitized)
+                                            .await
+                                    }
+                                    Method::UseSsh => {
+                                        handle_use_ssh(&state, Principal::Agent, sanitized).await
+                                    }
+                                    Method::UseHttp => {
+                                        handle_use_http(&state, Principal::Agent, sanitized).await
+                                    }
+                                    Method::UseTransfer => {
+                                        handle_use_transfer(&state, Principal::Agent, sanitized)
+                                            .await
+                                    }
+                                    _ => Err(RpcError::permission_denied(format!(
+                                        "method '{method}' is not allowed over hub peer tunnel"
+                                    ))),
+                                };
+                                match res {
+                                    Ok(v) => crate::peer::PeerWireResponse::success(v),
+                                    Err(e) => crate::peer::PeerWireResponse::failure(e),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        crate::peer::PeerWireRequest::SyncExchange {
+            sealed_bundle_b64, ..
+        } => {
+            match crate::peer::handle_sync_exchange_local(
+                &paths,
+                &sealed_bundle_b64,
+                Some(&from_machine_id),
+            ) {
+                Ok(res) => {
+                    crate::peer::PeerWireResponse::success(serde_json::to_value(res).unwrap())
+                }
+                Err(e) => crate::peer::PeerWireResponse::failure(e),
+            }
+        }
+        crate::peer::PeerWireRequest::TransferStagePrepare {
+            recursive,
+            file_name,
+        } => match crate::peer::handle_stage_prepare(&paths, recursive, file_name.as_deref()) {
+            Ok(res) => crate::peer::PeerWireResponse::success(res),
+            Err(e) => crate::peer::PeerWireResponse::failure(e),
+        },
+        crate::peer::PeerWireRequest::TransferStagePutChunk {
+            stage_id,
+            file_name,
+            chunk_b64,
+            append,
+        } => match crate::peer::handle_stage_put_chunk(
+            &paths, &stage_id, &file_name, &chunk_b64, append,
+        ) {
+            Ok(res) => crate::peer::PeerWireResponse::success(res),
+            Err(e) => crate::peer::PeerWireResponse::failure(e),
+        },
+        crate::peer::PeerWireRequest::TransferStageGetChunk {
+            stage_id,
+            file_name,
+            offset,
+            max_bytes,
+        } => match crate::peer::handle_stage_get_chunk(
+            &paths, &stage_id, &file_name, offset, max_bytes,
+        ) {
+            Ok(res) => crate::peer::PeerWireResponse::success(res),
+            Err(e) => crate::peer::PeerWireResponse::failure(e),
+        },
+        crate::peer::PeerWireRequest::TransferStageCleanup { stage_id } => {
+            match crate::peer::handle_stage_cleanup(&paths, &stage_id) {
+                Ok(res) => crate::peer::PeerWireResponse::success(res),
+                Err(e) => crate::peer::PeerWireResponse::failure(e),
+            }
+        }
+    };
+
+    serde_json::to_value(resp).unwrap()
 }
 
 pub async fn run_foreground(paths: SmPaths) -> anyhow::Result<()> {
@@ -98,6 +400,8 @@ pub async fn run_foreground(paths: SmPaths) -> anyhow::Result<()> {
     tracing::info!(socket = %sock.display(), "sm daemon listening");
 
     let state = Arc::new(Mutex::new(DaemonState::new(paths.clone(), build_id)));
+    // Auto-start Hub reverse tunnel if session is already unlocked and hub.enabled == true.
+    refresh_hub_tunnel_if_configured(&state).await;
 
     loop {
         let stream = transport.accept(&mut listener).await?;
@@ -224,20 +528,26 @@ async fn handle_method(
     match method {
         Method::RpcHello => unreachable!(),
         Method::SessionUnlock => {
-            let st = state.lock().await;
-            let p: UnlockParams = serde_json::from_value(params)
-                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-            let secret = p
-                .secret()
-                .ok_or_else(|| RpcError::invalid_params("password or recovery_key required"))?;
-            st.vault
-                .unlock(secret)
-                .map_err(|e| RpcError::from_core(&e))?;
+            {
+                let st = state.lock().await;
+                let p: UnlockParams = serde_json::from_value(params)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                let secret = p
+                    .secret()
+                    .ok_or_else(|| RpcError::invalid_params("password or recovery_key required"))?;
+                st.vault
+                    .unlock(secret)
+                    .map_err(|e| RpcError::from_core(&e))?;
+            }
+            refresh_hub_tunnel_if_configured(state).await;
             Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
         }
         Method::SessionLock => {
-            let st = state.lock().await;
-            st.vault.lock().map_err(|e| RpcError::from_core(&e))?;
+            {
+                let st = state.lock().await;
+                st.vault.lock().map_err(|e| RpcError::from_core(&e))?;
+            }
+            stop_hub_tunnel(state).await;
             Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
         }
         Method::SessionStatus => {
@@ -298,19 +608,22 @@ async fn handle_method(
             Ok(serde_json::to_value(result).unwrap())
         }
         Method::SecretSet => {
-            let st = state.lock().await;
-            let mut p: SecretSetParams = serde_json::from_value(params)
-                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-            let value = std::mem::take(&mut p.value);
-            let meta = st
-                .vault
-                .set_with_description(&p.name, p.kind, value, p.description.clone())
-                .map_err(|e| RpcError::from_core(&e))?;
-            let result = SecretSetResult {
-                name: meta.name,
-                kind: meta.kind,
-                id: meta.id,
+            let result = {
+                let st = state.lock().await;
+                let mut p: SecretSetParams = serde_json::from_value(params)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                let value = std::mem::take(&mut p.value);
+                let meta = st
+                    .vault
+                    .set_with_description(&p.name, p.kind, value, p.description.clone())
+                    .map_err(|e| RpcError::from_core(&e))?;
+                SecretSetResult {
+                    name: meta.name,
+                    kind: meta.kind,
+                    id: meta.id,
+                }
             };
+            refresh_hub_tunnel_if_configured(state).await;
             Ok(serde_json::to_value(result).unwrap())
         }
         Method::SecretDelete => {
@@ -490,6 +803,7 @@ async fn handle_method(
         Method::WorkspaceExec => handle_workspace_exec(state, principal, params).await,
         Method::SyncRun => handle_sync_run(state, params).await,
         Method::SyncStatus => handle_sync_status(state).await,
+        Method::HubOnline => handle_hub_online(state).await,
     }
 }
 
@@ -707,7 +1021,7 @@ async fn handle_use_ssh(
         forwarded.forwarded_via = true;
         let timeout_ms = p.timeout_ms.unwrap_or(120_000).saturating_add(10_000);
         let vault_copy = Vault::new(paths.clone());
-        let forward_res = crate::peer::call_remote_rpc(
+        let forward_res = crate::peer::call_remote_rpc_auto(
             &paths,
             &vault_copy,
             &target_machine,
@@ -1345,7 +1659,7 @@ async fn handle_use_http(
         forwarded.forwarded_via = true;
         let timeout_ms = p.timeout_ms.unwrap_or(60_000).saturating_add(10_000);
         let vault_copy = Vault::new(paths.clone());
-        let forward_res = crate::peer::call_remote_rpc(
+        let forward_res = crate::peer::call_remote_rpc_auto(
             &paths,
             &vault_copy,
             &target_machine,
@@ -1705,7 +2019,7 @@ async fn handle_use_transfer_via_machine(
         .and_then(|s| s.to_str())
         .map(str::to_string);
 
-    let stage = crate::peer::prepare_remote_stage(
+    let (stage, transport) = crate::peer::prepare_remote_stage_auto(
         paths,
         &vault_copy,
         target_machine,
@@ -1721,123 +2035,223 @@ async fn handle_use_transfer_via_machine(
         forwarded.via = None;
         forwarded.forwarded_via = true;
 
-        match p.direction {
-            TransferDirection::Put => {
-                let (scp_out, scp_stderr, scp_redacted) = crate::peer::scp_with_machine(
-                    paths,
-                    &vault_copy,
-                    target_machine,
-                    ScpDirection::Put,
-                    local_path,
-                    &stage.stage_path,
-                    p.recursive,
-                    timeout_ms,
-                )
-                .await?;
-                if scp_out.timed_out {
-                    return Ok(UseTransferResult {
-                        exit_code: None,
-                        bytes: local_path_size(local_path).unwrap_or(0),
-                        sha256: None,
-                        stderr_redacted: scp_stderr,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        timed_out: true,
-                        redacted: scp_redacted,
-                    });
+        match transport {
+            crate::peer::PeerTransportUsed::DirectSsh => match p.direction {
+                TransferDirection::Put => {
+                    let (scp_out, scp_stderr, scp_redacted) = crate::peer::scp_with_machine(
+                        paths,
+                        &vault_copy,
+                        target_machine,
+                        ScpDirection::Put,
+                        local_path,
+                        &stage.stage_path,
+                        p.recursive,
+                        timeout_ms,
+                    )
+                    .await?;
+                    if scp_out.timed_out {
+                        return Ok(UseTransferResult {
+                            exit_code: None,
+                            bytes: local_path_size(local_path).unwrap_or(0),
+                            sha256: None,
+                            stderr_redacted: scp_stderr,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            timed_out: true,
+                            redacted: scp_redacted,
+                        });
+                    }
+                    if scp_out.exit_code != Some(0) {
+                        return Ok(UseTransferResult {
+                            exit_code: scp_out.exit_code,
+                            bytes: local_path_size(local_path).unwrap_or(0),
+                            sha256: None,
+                            stderr_redacted: scp_stderr,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            timed_out: false,
+                            redacted: scp_redacted,
+                        });
+                    }
+
+                    let remote_val = crate::peer::call_remote_rpc_with_transport(
+                        paths,
+                        &vault_copy,
+                        target_machine,
+                        transport,
+                        "use.transfer",
+                        serde_json::to_value(&forwarded).unwrap(),
+                        timeout_ms.saturating_add(10_000),
+                    )
+                    .await?;
+                    let mut res: UseTransferResult = serde_json::from_value(remote_val)
+                        .map_err(|e| RpcError::exec_failed(format!("invalid relay result: {e}")))?;
+                    res.bytes = local_path_size(local_path).unwrap_or(res.bytes);
+                    res.duration_ms = started.elapsed().as_millis() as u64;
+                    res.redacted |= scp_redacted;
+                    Ok(res)
                 }
-                if scp_out.exit_code != Some(0) {
-                    return Ok(UseTransferResult {
+                TransferDirection::Get => {
+                    let remote_val = crate::peer::call_remote_rpc_with_transport(
+                        paths,
+                        &vault_copy,
+                        target_machine,
+                        transport,
+                        "use.transfer",
+                        serde_json::to_value(&forwarded).unwrap(),
+                        timeout_ms.saturating_add(10_000),
+                    )
+                    .await?;
+                    let remote_res: UseTransferResult = serde_json::from_value(remote_val)
+                        .map_err(|e| RpcError::exec_failed(format!("invalid relay result: {e}")))?;
+                    if remote_res.timed_out || remote_res.exit_code != Some(0) {
+                        return Ok(UseTransferResult {
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            ..remote_res
+                        });
+                    }
+
+                    let (scp_out, scp_stderr, scp_redacted) = crate::peer::scp_with_machine(
+                        paths,
+                        &vault_copy,
+                        target_machine,
+                        ScpDirection::Get,
+                        local_path,
+                        &stage.stage_path,
+                        p.recursive,
+                        timeout_ms,
+                    )
+                    .await?;
+                    let bytes = if local_path.exists() {
+                        local_path_size(local_path)?
+                    } else {
+                        0
+                    };
+                    if scp_out.exit_code == Some(0) && bytes > max_bytes {
+                        return Err(RpcError::policy_denied(format!(
+                            "received transfer size {bytes} exceeds allowed maximum {max_bytes}"
+                        )));
+                    }
+                    let combined_stderr = match (
+                        remote_res.stderr_redacted.trim().is_empty(),
+                        scp_stderr.trim().is_empty(),
+                    ) {
+                        (true, _) => scp_stderr,
+                        (false, true) => remote_res.stderr_redacted,
+                        (false, false) => format!("{}\n{}", remote_res.stderr_redacted, scp_stderr),
+                    };
+                    Ok(UseTransferResult {
                         exit_code: scp_out.exit_code,
-                        bytes: local_path_size(local_path).unwrap_or(0),
+                        bytes,
                         sha256: None,
-                        stderr_redacted: scp_stderr,
+                        stderr_redacted: combined_stderr,
                         duration_ms: started.elapsed().as_millis() as u64,
-                        timed_out: false,
-                        redacted: scp_redacted,
-                    });
+                        timed_out: scp_out.timed_out,
+                        redacted: remote_res.redacted || scp_redacted,
+                    })
                 }
-
-                let remote_val = crate::peer::call_remote_rpc(
-                    paths,
-                    &vault_copy,
-                    target_machine,
-                    "use.transfer",
-                    serde_json::to_value(&forwarded).unwrap(),
-                    timeout_ms.saturating_add(10_000),
-                )
-                .await?;
-                let mut res: UseTransferResult = serde_json::from_value(remote_val)
-                    .map_err(|e| RpcError::exec_failed(format!("invalid relay result: {e}")))?;
-                res.bytes = local_path_size(local_path).unwrap_or(res.bytes);
-                res.duration_ms = started.elapsed().as_millis() as u64;
-                res.redacted |= scp_redacted;
-                Ok(res)
-            }
-            TransferDirection::Get => {
-                let remote_val = crate::peer::call_remote_rpc(
-                    paths,
-                    &vault_copy,
-                    target_machine,
-                    "use.transfer",
-                    serde_json::to_value(&forwarded).unwrap(),
-                    timeout_ms.saturating_add(10_000),
-                )
-                .await?;
-                let remote_res: UseTransferResult = serde_json::from_value(remote_val)
-                    .map_err(|e| RpcError::exec_failed(format!("invalid relay result: {e}")))?;
-                if remote_res.timed_out || remote_res.exit_code != Some(0) {
-                    return Ok(UseTransferResult {
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        ..remote_res
-                    });
-                }
-
-                let (scp_out, scp_stderr, scp_redacted) = crate::peer::scp_with_machine(
-                    paths,
-                    &vault_copy,
-                    target_machine,
-                    ScpDirection::Get,
-                    local_path,
-                    &stage.stage_path,
-                    p.recursive,
-                    timeout_ms,
-                )
-                .await?;
-                let bytes = if local_path.exists() {
-                    local_path_size(local_path)?
-                } else {
-                    0
-                };
-                if scp_out.exit_code == Some(0) && bytes > max_bytes {
+            },
+            crate::peer::PeerTransportUsed::HubTunnel => {
+                if p.recursive {
                     return Err(RpcError::policy_denied(format!(
-                        "received transfer size {bytes} exceeds allowed maximum {max_bytes}"
+                        "recursive directory transfer via Hub tunnel is not supported; configure a direct SSH endpoint on relay machine '{}'",
+                        target_machine.name
                     )));
                 }
-                let combined_stderr = match (
-                    remote_res.stderr_redacted.trim().is_empty(),
-                    scp_stderr.trim().is_empty(),
-                ) {
-                    (true, _) => scp_stderr,
-                    (false, true) => remote_res.stderr_redacted,
-                    (false, false) => format!("{}\n{}", remote_res.stderr_redacted, scp_stderr),
-                };
-                Ok(UseTransferResult {
-                    exit_code: scp_out.exit_code,
-                    bytes,
-                    sha256: None,
-                    stderr_redacted: combined_stderr,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    timed_out: scp_out.timed_out,
-                    redacted: remote_res.redacted || scp_redacted,
-                })
+                match p.direction {
+                    TransferDirection::Put => {
+                        let (bytes, sha256) = crate::peer::upload_stage_file_via_hub(
+                            paths,
+                            &vault_copy,
+                            target_machine,
+                            &stage,
+                            local_path,
+                            max_bytes,
+                            timeout_ms,
+                        )
+                        .await?;
+
+                        let remote_val = crate::peer::call_remote_rpc_with_transport(
+                            paths,
+                            &vault_copy,
+                            target_machine,
+                            transport,
+                            "use.transfer",
+                            serde_json::to_value(&forwarded).unwrap(),
+                            timeout_ms.saturating_add(10_000),
+                        )
+                        .await?;
+                        let mut res: UseTransferResult = serde_json::from_value(remote_val)
+                            .map_err(|e| {
+                                RpcError::exec_failed(format!("invalid relay result: {e}"))
+                            })?;
+                        res.bytes = bytes;
+                        res.sha256 = Some(sha256);
+                        res.duration_ms = started.elapsed().as_millis() as u64;
+                        Ok(res)
+                    }
+                    TransferDirection::Get => {
+                        let remote_val = crate::peer::call_remote_rpc_with_transport(
+                            paths,
+                            &vault_copy,
+                            target_machine,
+                            transport,
+                            "use.transfer",
+                            serde_json::to_value(&forwarded).unwrap(),
+                            timeout_ms.saturating_add(10_000),
+                        )
+                        .await?;
+                        let remote_res: UseTransferResult = serde_json::from_value(remote_val)
+                            .map_err(|e| {
+                                RpcError::exec_failed(format!("invalid relay result: {e}"))
+                            })?;
+                        if remote_res.timed_out || remote_res.exit_code != Some(0) {
+                            return Ok(UseTransferResult {
+                                duration_ms: started.elapsed().as_millis() as u64,
+                                ..remote_res
+                            });
+                        }
+                        let effective_limit =
+                            max_bytes.min(crate::peer::HUB_TRANSFER_STAGE_MAX_BYTES);
+                        if remote_res.bytes > effective_limit {
+                            return Err(RpcError::policy_denied(format!(
+                                "received transfer size {} exceeds Hub tunnel relay limit {effective_limit}; configure a direct SSH endpoint on relay machine '{}' for larger transfers",
+                                remote_res.bytes, target_machine.name
+                            )));
+                        }
+                        let (bytes, sha256) = crate::peer::download_stage_file_via_hub(
+                            paths,
+                            &vault_copy,
+                            target_machine,
+                            &stage,
+                            local_path,
+                            max_bytes,
+                            timeout_ms,
+                        )
+                        .await?;
+                        Ok(UseTransferResult {
+                            exit_code: remote_res.exit_code,
+                            bytes,
+                            sha256: Some(sha256),
+                            stderr_redacted: remote_res.stderr_redacted,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            timed_out: false,
+                            redacted: remote_res.redacted,
+                        })
+                    }
+                }
             }
         }
     }
     .await;
 
     // Unconditionally clean up staging directory on the relay peer regardless of success or error.
-    let _ = crate::peer::cleanup_remote_stage(paths, &vault_copy, target_machine, &stage.stage_id)
-        .await;
+    let _ = crate::peer::cleanup_remote_stage_with_transport(
+        paths,
+        &vault_copy,
+        target_machine,
+        transport,
+        &stage.stage_id,
+    )
+    .await;
 
     let mut ev = AuditEvent::new(principal.as_str(), "use.transfer")
         .with_jumps([format!("via:{}", target_machine.name)])
@@ -1912,38 +2326,42 @@ async fn handle_machine_init(
 ) -> Result<serde_json::Value, RpcError> {
     let p: MachineInitParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
-    let st = state.lock().await;
-    let (identity, joined) = if let Some(key) = p.cluster_key.as_deref().filter(|s| !s.is_empty()) {
-        (
-            LocalMachineIdentity::join_cluster(&st.paths, &p.name, key)
-                .map_err(|e| RpcError::from_core(&e))?,
-            true,
-        )
-    } else {
-        (
-            LocalMachineIdentity::init_cluster(&st.paths, &p.name)
-                .map_err(|e| RpcError::from_core(&e))?,
-            false,
-        )
+    let res = {
+        let st = state.lock().await;
+        let (identity, joined) =
+            if let Some(key) = p.cluster_key.as_deref().filter(|s| !s.is_empty()) {
+                (
+                    LocalMachineIdentity::join_cluster(&st.paths, &p.name, key)
+                        .map_err(|e| RpcError::from_core(&e))?,
+                    true,
+                )
+            } else {
+                (
+                    LocalMachineIdentity::init_cluster(&st.paths, &p.name)
+                        .map_err(|e| RpcError::from_core(&e))?,
+                    false,
+                )
+            };
+        let rec = identity
+            .to_machine_record(p.description.clone(), p.ssh.clone(), p.hub_enabled)
+            .map_err(|e| RpcError::from_core(&e))?;
+        let store = MachineStore::new(st.paths.clone());
+        store.upsert(rec).map_err(|e| RpcError::from_core(&e))?;
+        let _ = audit_append(
+            &st.paths,
+            &AuditEvent::new("human", "machine.init")
+                .with_host(&identity.name)
+                .with_result("ok"),
+        );
+        MachineInitResult {
+            machine_id: identity.machine_id.clone(),
+            name: identity.name.clone(),
+            platform: identity.platform.clone(),
+            joined,
+        }
     };
-    let rec = identity
-        .to_machine_record(p.description.clone(), p.ssh.clone(), p.hub_enabled)
-        .map_err(|e| RpcError::from_core(&e))?;
-    let store = MachineStore::new(st.paths.clone());
-    store.upsert(rec).map_err(|e| RpcError::from_core(&e))?;
-    let _ = audit_append(
-        &st.paths,
-        &AuditEvent::new("human", "machine.init")
-            .with_host(&identity.name)
-            .with_result("ok"),
-    );
-    Ok(serde_json::to_value(MachineInitResult {
-        machine_id: identity.machine_id.clone(),
-        name: identity.name.clone(),
-        platform: identity.platform.clone(),
-        joined,
-    })
-    .unwrap())
+    refresh_hub_tunnel_if_configured(state).await;
+    Ok(serde_json::to_value(res).unwrap())
 }
 
 fn generate_machine_id() -> String {
@@ -1959,63 +2377,68 @@ async fn handle_machine_set(
 ) -> Result<serde_json::Value, RpcError> {
     let p: MachineSetParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
-    let st = state.lock().await;
-    let store = MachineStore::new(st.paths.clone());
+    let saved = {
+        let st = state.lock().await;
+        let store = MachineStore::new(st.paths.clone());
 
-    let existing = if let Some(id) = p.machine_id.as_deref().filter(|s| !s.is_empty()) {
-        store.get_by_id(id).ok().or_else(|| store.get(&p.name).ok())
-    } else {
-        store.get(&p.name).ok()
+        let existing = if let Some(id) = p.machine_id.as_deref().filter(|s| !s.is_empty()) {
+            store.get_by_id(id).ok().or_else(|| store.get(&p.name).ok())
+        } else {
+            store.get(&p.name).ok()
+        };
+
+        let record = if let Some(mut rec) = existing {
+            rec.name = p.name.clone();
+            if let Some(platform) = p.platform.filter(|s| !s.trim().is_empty()) {
+                rec.platform = platform;
+            }
+            if p.description.is_some() {
+                rec.description = p.description;
+            }
+            if p.clear_ssh {
+                rec.ssh = None;
+            } else if p.ssh.is_some() {
+                rec.ssh = p.ssh;
+            }
+            if let Some(hub) = p.hub_enabled {
+                rec.hub_enabled = hub;
+            }
+            rec
+        } else {
+            let machine_id = p
+                .machine_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(generate_machine_id);
+            let platform = p
+                .platform
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(current_platform);
+            // MachineStore::upsert refreshes updated_at to Utc::now().
+            let epoch =
+                serde_json::from_str("\"1970-01-01T00:00:00Z\"").expect("valid rfc3339 epoch");
+            MachineRecord {
+                machine_id,
+                name: p.name,
+                platform,
+                description: p.description,
+                ssh: if p.clear_ssh { None } else { p.ssh },
+                hub_enabled: p.hub_enabled.unwrap_or(false),
+                revision: sm_core::default_revision(),
+                updated_at: epoch,
+                updated_by: None,
+            }
+        };
+
+        let saved = store.upsert(record).map_err(|e| RpcError::from_core(&e))?;
+        let _ = audit_append(
+            &st.paths,
+            &AuditEvent::new("human", "machine.set")
+                .with_host(&saved.name)
+                .with_result("ok"),
+        );
+        saved
     };
-
-    let record = if let Some(mut rec) = existing {
-        rec.name = p.name.clone();
-        if let Some(platform) = p.platform.filter(|s| !s.trim().is_empty()) {
-            rec.platform = platform;
-        }
-        if p.description.is_some() {
-            rec.description = p.description;
-        }
-        if p.clear_ssh {
-            rec.ssh = None;
-        } else if p.ssh.is_some() {
-            rec.ssh = p.ssh;
-        }
-        if let Some(hub) = p.hub_enabled {
-            rec.hub_enabled = hub;
-        }
-        rec
-    } else {
-        let machine_id = p
-            .machine_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(generate_machine_id);
-        let platform = p
-            .platform
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(current_platform);
-        // MachineStore::upsert refreshes updated_at to Utc::now().
-        let epoch = serde_json::from_str("\"1970-01-01T00:00:00Z\"").expect("valid rfc3339 epoch");
-        MachineRecord {
-            machine_id,
-            name: p.name,
-            platform,
-            description: p.description,
-            ssh: if p.clear_ssh { None } else { p.ssh },
-            hub_enabled: p.hub_enabled.unwrap_or(false),
-            revision: sm_core::default_revision(),
-            updated_at: epoch,
-            updated_by: None,
-        }
-    };
-
-    let saved = store.upsert(record).map_err(|e| RpcError::from_core(&e))?;
-    let _ = audit_append(
-        &st.paths,
-        &AuditEvent::new("human", "machine.set")
-            .with_host(&saved.name)
-            .with_result("ok"),
-    );
+    refresh_hub_tunnel_if_configured(state).await;
     Ok(serde_json::to_value(MachineSetResult { machine: saved }).unwrap())
 }
 
@@ -2062,7 +2485,7 @@ async fn forward_workspace_if_remote(
         obj.remove("machine");
     }
     let vault_copy = Vault::new(paths.clone());
-    let res = crate::peer::call_remote_rpc(
+    let res = crate::peer::call_remote_rpc_auto(
         &paths,
         &vault_copy,
         &target_machine,
@@ -2447,35 +2870,128 @@ async fn handle_workspace_exec(
     Ok(serde_json::to_value(res?).unwrap())
 }
 
-// --- sync.* handlers ---
+// --- sync.* & hub.* handlers ---
+
+async fn handle_hub_online(state: &Arc<Mutex<DaemonState>>) -> Result<serde_json::Value, RpcError> {
+    refresh_hub_tunnel_if_configured(state).await;
+
+    let (hub_ctx, hub_url_cfg) = {
+        let st = state.lock().await;
+        let sync_cfg = SyncConfig::load(&st.paths).map_err(|e| RpcError::from_core(&e))?;
+        if !sync_cfg.hub.enabled {
+            return Ok(serde_json::to_value(HubOnlineResult {
+                hub_enabled: false,
+                hub_url: sync_cfg.hub.url,
+                tunnel_connected: false,
+                peers: Vec::new(),
+            })
+            .unwrap());
+        }
+        let ctx = crate::peer::resolve_hub_client_context(&st.paths, &st.vault)?
+            .ok_or_else(|| RpcError::invalid_params("hub backend is not enabled"))?;
+        (ctx, sync_cfg.hub.url)
+    };
+
+    let online = crate::hub::hub_list_online(
+        &hub_ctx.hub_url,
+        &hub_ctx.hub_token,
+        &hub_ctx.local_identity.machine_id,
+    )
+    .await
+    .map_err(crate::peer::map_hub_error)?;
+
+    let tunnel_connected = is_hub_tunnel_connected(state).await;
+    let local_id = hub_ctx.local_identity.machine_id.as_str();
+    let peers = online
+        .into_iter()
+        .map(|p| HubOnlinePeerItem {
+            is_local: p.machine_id == local_id,
+            machine_id: p.machine_id,
+            machine_name: p.machine_name,
+            platform: p.platform,
+            connected_at: p.connected_at,
+        })
+        .collect();
+
+    Ok(serde_json::to_value(HubOnlineResult {
+        hub_enabled: true,
+        hub_url: hub_url_cfg.or(Some(hub_ctx.hub_url)),
+        tunnel_connected,
+        peers,
+    })
+    .unwrap())
+}
 
 async fn handle_sync_status(
     state: &Arc<Mutex<DaemonState>>,
 ) -> Result<serde_json::Value, RpcError> {
-    let st = state.lock().await;
-    let local =
-        LocalMachineIdentity::load_optional(&st.paths).map_err(|e| RpcError::from_core(&e))?;
-    let config = SyncConfig::load(&st.paths).map_err(|e| RpcError::from_core(&e))?;
-    let machines = MachineStore::new(st.paths.clone())
-        .list()
-        .map_err(|e| RpcError::from_core(&e))?;
-    let local_id = local.as_ref().map(|l| l.machine_id.clone());
-    let peer_count = machines
-        .iter()
-        .filter(|m| local_id.as_deref() != Some(m.machine_id.as_str()))
-        .count();
+    refresh_hub_tunnel_if_configured(state).await;
+    let (local, config, peer_count) = {
+        let st = state.lock().await;
+        let local =
+            LocalMachineIdentity::load_optional(&st.paths).map_err(|e| RpcError::from_core(&e))?;
+        let config = SyncConfig::load(&st.paths).map_err(|e| RpcError::from_core(&e))?;
+        let machines = MachineStore::new(st.paths.clone())
+            .list()
+            .map_err(|e| RpcError::from_core(&e))?;
+        let local_id = local.as_ref().map(|l| l.machine_id.clone());
+        let peer_count = machines
+            .iter()
+            .filter(|m| local_id.as_deref() != Some(m.machine_id.as_str()))
+            .count();
+        (local, config, peer_count)
+    };
+    let hub_tunnel_connected = is_hub_tunnel_connected(state).await;
     let result = SyncStatusResult {
         machine_initialized: local.is_some(),
-        local_machine_id: local_id,
+        local_machine_id: local.as_ref().map(|l| l.machine_id.clone()),
         local_machine_name: local.as_ref().map(|l| l.name.clone()),
         direct_enabled: config.direct.enabled,
         direct_peers: config.direct.peers,
         git_enabled: config.git.enabled,
         s3_enabled: config.s3.enabled,
         hub_enabled: config.hub.enabled,
+        hub_url: config.hub.url,
+        hub_tunnel_connected,
         peer_count,
     };
     Ok(serde_json::to_value(result).unwrap())
+}
+
+fn resolve_s3_credentials(
+    vault: &Vault,
+    s3_cfg: &sm_core::S3SyncConfig,
+) -> Result<S3Credentials, RpcError> {
+    let ak_ref = s3_cfg
+        .access_key_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            RpcError::invalid_params("s3 sync requires s3.access_key_secret in sync.json")
+        })?;
+    let sk_ref = s3_cfg
+        .secret_key_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            RpcError::invalid_params("s3 sync requires s3.secret_key_secret in sync.json")
+        })?;
+    if !vault.is_unlocked() {
+        return Err(RpcError::locked());
+    }
+    let ak_payload = vault.get(ak_ref).map_err(|e| RpcError::from_core(&e))?;
+    let sk_payload = vault.get(sk_ref).map_err(|e| RpcError::from_core(&e))?;
+    let ak = ak_payload
+        .value()
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    let sk = sk_payload
+        .value()
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    Ok(S3Credentials::new(ak, sk))
 }
 
 async fn handle_sync_run(
@@ -2483,7 +2999,7 @@ async fn handle_sync_run(
     params: serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
     let p: SyncRunParams = serde_json::from_value(params).unwrap_or_default();
-    let (paths, local_identity, sync_config, all_machines) = {
+    let (paths, local_identity, sync_config, all_machines, s3_creds, hub_sync_creds) = {
         let st = state.lock().await;
         let local_identity = LocalMachineIdentity::load(&st.paths).map_err(|e| match e {
             sm_core::Error::NotFound(_) => RpcError::invalid_params(
@@ -2495,13 +3011,39 @@ async fn handle_sync_run(
         let all_machines = MachineStore::new(st.paths.clone())
             .list()
             .map_err(|e| RpcError::from_core(&e))?;
-        (st.paths.clone(), local_identity, sync_config, all_machines)
+
+        let (s3_creds, hub_sync_creds) = if p.peer.is_none() {
+            let s3_creds = if sync_config.s3.enabled {
+                Some(resolve_s3_credentials(&st.vault, &sync_config.s3)?)
+            } else {
+                None
+            };
+            let hub_creds = if sync_config.hub.enabled {
+                let ctx = crate::peer::resolve_hub_client_context(&st.paths, &st.vault)?
+                    .ok_or_else(|| RpcError::invalid_params("hub sync backend is not enabled"))?;
+                Some((ctx.hub_url, ctx.hub_token))
+            } else {
+                None
+            };
+            (s3_creds, hub_creds)
+        } else {
+            (None, None)
+        };
+
+        (
+            st.paths.clone(),
+            local_identity,
+            sync_config,
+            all_machines,
+            s3_creds,
+            hub_sync_creds,
+        )
     };
 
     let vault_copy = Vault::new(paths.clone());
     let mut reports: Vec<SyncPeerReport> = Vec::new();
 
-    // Direct SSH peer sync backend (extensible for git/s3/hub backends).
+    // 1. Direct SSH peer sync backend.
     let should_run_direct = p.peer.is_some()
         || sync_config.direct.enabled
         || (!sync_config.git.enabled && !sync_config.s3.enabled && !sync_config.hub.enabled);
@@ -2518,6 +3060,169 @@ async fn handle_sync_run(
         .await?;
         reports.extend(direct_reports);
     }
+
+    // Only run store/hub backends for full `sm sync` (no single-peer filter).
+    if p.peer.is_none() {
+        // 2. Encrypted Git store sync backend.
+        if sync_config.git.enabled {
+            let target = sync_config
+                .git
+                .repo_path
+                .clone()
+                .unwrap_or_else(|| "git".into());
+            let report = match sync_via_git(&paths, &sync_config.git).await {
+                Ok(r) => {
+                    let _ = audit_append(
+                        &paths,
+                        &AuditEvent::new("human", "sync.run")
+                            .with_host(format!("git:{target}"))
+                            .with_result("ok"),
+                    );
+                    SyncPeerReport {
+                        backend: "git".to_string(),
+                        target,
+                        ok: true,
+                        error: None,
+                        local_merged: Some(r.total_merge),
+                        remote_merged: None,
+                        pulled_peers: Some(r.pulled_peers.len()),
+                        pushed: Some(r.pushed || r.committed),
+                        bytes_pushed: Some(r.bytes_written),
+                    }
+                }
+                Err(err) => {
+                    let _ = audit_append(
+                        &paths,
+                        &AuditEvent::new("human", "sync.run")
+                            .with_host(format!("git:{target}"))
+                            .with_result("error")
+                            .with_error_code("exec_failed"),
+                    );
+                    SyncPeerReport {
+                        backend: "git".to_string(),
+                        target,
+                        ok: false,
+                        error: Some(err.to_string()),
+                        local_merged: None,
+                        remote_merged: None,
+                        pulled_peers: None,
+                        pushed: Some(false),
+                        bytes_pushed: None,
+                    }
+                }
+            };
+            reports.push(report);
+        }
+
+        // 3. Encrypted S3 (SigV4) store sync backend.
+        if let Some(creds) = s3_creds {
+            let bucket = sync_config.s3.bucket.clone().unwrap_or_else(|| "s3".into());
+            let target = match sync_config
+                .s3
+                .prefix
+                .as_deref()
+                .map(|s| s.trim().trim_matches('/'))
+                .filter(|s| !s.is_empty())
+            {
+                Some(prefix) => format!("{bucket}/{prefix}"),
+                None => bucket,
+            };
+            let report = match sync_via_s3(&paths, &sync_config.s3, &creds).await {
+                Ok(r) => {
+                    let _ = audit_append(
+                        &paths,
+                        &AuditEvent::new("human", "sync.run")
+                            .with_host(format!("s3:{target}"))
+                            .with_result("ok"),
+                    );
+                    SyncPeerReport {
+                        backend: "s3".to_string(),
+                        target,
+                        ok: true,
+                        error: None,
+                        local_merged: Some(r.total_merge),
+                        remote_merged: None,
+                        pulled_peers: Some(r.pulled_peers.len()),
+                        pushed: Some(r.pushed),
+                        bytes_pushed: Some(r.bytes_uploaded),
+                    }
+                }
+                Err(err) => {
+                    let _ = audit_append(
+                        &paths,
+                        &AuditEvent::new("human", "sync.run")
+                            .with_host(format!("s3:{target}"))
+                            .with_result("error")
+                            .with_error_code("exec_failed"),
+                    );
+                    SyncPeerReport {
+                        backend: "s3".to_string(),
+                        target,
+                        ok: false,
+                        error: Some(err.to_string()),
+                        local_merged: None,
+                        remote_merged: None,
+                        pulled_peers: None,
+                        pushed: Some(false),
+                        bytes_pushed: None,
+                    }
+                }
+            };
+            drop(creds);
+            reports.push(report);
+        }
+
+        // 4. Zero-trust Hub blind storage sync backend.
+        if let Some((hub_url, hub_token)) = hub_sync_creds {
+            let report = match crate::hub::sync_via_hub(&paths, &hub_url, &hub_token).await {
+                Ok(r) => {
+                    let _ = audit_append(
+                        &paths,
+                        &AuditEvent::new("human", "sync.run")
+                            .with_host(format!("hub:{hub_url}"))
+                            .with_result("ok"),
+                    );
+                    SyncPeerReport {
+                        backend: "hub".to_string(),
+                        target: hub_url,
+                        ok: true,
+                        error: None,
+                        local_merged: Some(r.merged),
+                        remote_merged: None,
+                        pulled_peers: Some(r.pulled_peers),
+                        pushed: Some(r.pushed_bytes > 0),
+                        bytes_pushed: Some(r.pushed_bytes),
+                    }
+                }
+                Err(err) => {
+                    let mapped = crate::peer::map_hub_error(err);
+                    let _ = audit_append(
+                        &paths,
+                        &AuditEvent::new("human", "sync.run")
+                            .with_host(format!("hub:{hub_url}"))
+                            .with_result("error")
+                            .with_error_code(mapped.code.as_str()),
+                    );
+                    SyncPeerReport {
+                        backend: "hub".to_string(),
+                        target: hub_url,
+                        ok: false,
+                        error: Some(mapped.to_string()),
+                        local_merged: None,
+                        remote_merged: None,
+                        pulled_peers: None,
+                        pushed: Some(false),
+                        bytes_pushed: None,
+                    }
+                }
+            };
+            drop(hub_token);
+            reports.push(report);
+        }
+    }
+
+    // Refresh Hub reverse tunnel in case sync pulled new credentials/config.
+    refresh_hub_tunnel_if_configured(state).await;
 
     let ok = reports.iter().all(|r| r.ok);
     Ok(serde_json::to_value(SyncRunResult { ok, reports }).unwrap())

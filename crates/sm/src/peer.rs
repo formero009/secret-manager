@@ -1,7 +1,7 @@
 //! Direct SSH peer transport, `sm peer-rpc` bridge, bidirectional ciphertext sync
 //! (`sync_exchange`), and private transfer staging for `via_machine` relays.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -11,14 +11,14 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sm_actions::{
     open_ssh_environment, open_ssh_environment_with_tools, redact_bytes, render_remote_command,
-    run_scp, run_ssh, OpenSshEnvironment, PlatformOpenSshEnvironment, ScpDirection, ScpOutput,
-    ScpSpec, SecretText, SshAuthMaterial, SshHop, SshSpec,
+    run_scp, run_ssh, sha256_hex, OpenSshEnvironment, PlatformOpenSshEnvironment, ScpDirection,
+    ScpOutput, ScpSpec, SecretText, SshAuthMaterial, SshHop, SshSpec,
 };
 use sm_core::platform::private_fs;
 use sm_core::{
     audit_append, export_sync_bundle, merge_sync_bundle, open_sync_bundle, seal_sync_bundle,
-    AuditEvent, LocalMachineIdentity, MachineRecord, MachineSshEndpoint, ProfileAuth, SmPaths,
-    SyncMergeSummary, Vault, MAX_SYNC_BUNDLE_BYTES,
+    AuditEvent, HubAuthToken, LocalMachineIdentity, MachineRecord, MachineSshEndpoint, ProfileAuth,
+    SmPaths, SyncConfig, SyncMergeSummary, Vault, MAX_SYNC_BUNDLE_BYTES,
 };
 use sm_rpc::{Principal, RpcError, RpcErrorCode, SyncPeerReport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -32,8 +32,17 @@ use crate::rpc_client::RpcClient;
 /// Hard frame size limit for a single `sm peer-rpc` JSON frame (covers base64-encoded sync bundles).
 pub const MAX_PEER_FRAME_BYTES: usize = MAX_SYNC_BUNDLE_BYTES * 2;
 
-/// Default timeout for peer RPC calls over SSH (ms).
+/// Default timeout for peer RPC calls over SSH or Hub (ms).
 pub const DEFAULT_PEER_TIMEOUT_MS: u64 = 120_000;
+
+/// Maximum single-file payload size permitted when relaying `use.transfer` over the
+/// Hub E2EE tunnel without a direct SSH link (16 MiB). Larger transfers require a
+/// direct SSH endpoint on the relay machine.
+pub const HUB_TRANSFER_STAGE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Chunk size (raw bytes) per E2EE Hub staging RPC frame (4 MiB raw ~= 5.3 MiB base64,
+/// well below `MAX_HUB_E2EE_FRAME_BYTES`).
+pub const HUB_TRANSFER_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Strict allowlist of non-privileged RPC methods permitted across `sm peer-rpc`.
 ///
@@ -84,6 +93,21 @@ pub enum PeerWireRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file_name: Option<String>,
     },
+    /// Write a raw file chunk into a private `0600` staging file (internal E2EE node-to-node only).
+    TransferStagePutChunk {
+        stage_id: String,
+        file_name: String,
+        chunk_b64: String,
+        #[serde(default)]
+        append: bool,
+    },
+    /// Read a raw file chunk from a private staging file (internal E2EE node-to-node only).
+    TransferStageGetChunk {
+        stage_id: String,
+        file_name: String,
+        offset: u64,
+        max_bytes: usize,
+    },
     /// Remove a previously allocated staging directory under `$SM_HOME/runtime/transfer-stage/`.
     TransferStageCleanup { stage_id: String },
 }
@@ -128,6 +152,29 @@ pub struct SyncExchangeResult {
 pub struct TransferStageInfo {
     pub stage_id: String,
     pub stage_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferStageGetChunkResult {
+    pub chunk_b64: String,
+    pub total_bytes: u64,
+    pub eof: bool,
+}
+
+/// Transport actually used when reaching a managed peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerTransportUsed {
+    DirectSsh,
+    HubTunnel,
+}
+
+/// Resolved Hub client configuration and authenticated credentials from local vault.
+pub struct HubClientContext {
+    pub hub_url: String,
+    pub hub_token: HubAuthToken,
+    pub local_identity: LocalMachineIdentity,
 }
 
 /// Check if `selector` refers to the local machine (`""`, `"local"`, or matches local `machine_id`/`name`).
@@ -240,7 +287,7 @@ fn generate_stage_id() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn handle_stage_prepare(
+pub(crate) fn handle_stage_prepare(
     paths: &SmPaths,
     recursive: bool,
     file_name: Option<&str>,
@@ -255,19 +302,166 @@ fn handle_stage_prepare(
         .ensure_private_dir(&stage_dir)
         .map_err(|e| RpcError::exec_failed(format!("create transfer stage dir: {e}")))?;
     let canon_dir = fs::canonicalize(&stage_dir).unwrap_or(stage_dir);
-    let stage_path = if recursive {
-        canon_dir.join("tree")
+    let (stage_path, resolved_file_name) = if recursive {
+        (canon_dir.join("tree"), None)
     } else {
-        canon_dir.join(sanitize_stage_filename(file_name))
+        let clean = sanitize_stage_filename(file_name);
+        (canon_dir.join(&clean), Some(clean))
     };
     let info = TransferStageInfo {
         stage_id,
         stage_path: stage_path.to_string_lossy().into_owned(),
+        file_name: resolved_file_name,
     };
     Ok(serde_json::to_value(info).unwrap())
 }
 
-fn handle_stage_cleanup(paths: &SmPaths, stage_id: &str) -> Result<serde_json::Value, RpcError> {
+fn resolve_stage_file_path(
+    paths: &SmPaths,
+    stage_id: &str,
+    file_name: &str,
+) -> Result<PathBuf, RpcError> {
+    validate_stage_id(stage_id)?;
+    let clean = sanitize_stage_filename(Some(file_name));
+    if clean != file_name {
+        return Err(RpcError::invalid_params("invalid transfer stage file_name"));
+    }
+    let stage_dir = transfer_stage_root(paths).join(stage_id);
+    let dir_meta = fs::symlink_metadata(&stage_dir)
+        .map_err(|_| RpcError::not_found("transfer stage directory does not exist"))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(RpcError::policy_denied(
+            "transfer stage directory is not a private regular directory",
+        ));
+    }
+    let target_path = stage_dir.join(&clean);
+    if !is_inside_transfer_stage(paths, &target_path) {
+        return Err(RpcError::policy_denied(
+            "transfer stage path escaped transfer-stage root",
+        ));
+    }
+    Ok(target_path)
+}
+
+pub(crate) fn handle_stage_put_chunk(
+    paths: &SmPaths,
+    stage_id: &str,
+    file_name: &str,
+    chunk_b64: &str,
+    append: bool,
+) -> Result<serde_json::Value, RpcError> {
+    let target_path = resolve_stage_file_path(paths, stage_id, file_name)?;
+    let max_b64_len = HUB_TRANSFER_CHUNK_BYTES.div_ceil(3) * 4 + 8;
+    if chunk_b64.len() > max_b64_len {
+        return Err(RpcError::policy_denied(
+            "transfer stage chunk exceeds maximum chunk size",
+        ));
+    }
+    let chunk = base64_decode(chunk_b64)
+        .map_err(|msg| RpcError::invalid_params(format!("invalid stage chunk base64: {msg}")))?;
+    if chunk.len() > HUB_TRANSFER_CHUNK_BYTES {
+        return Err(RpcError::policy_denied(
+            "transfer stage chunk exceeds maximum chunk size",
+        ));
+    }
+
+    let current_len = if let Ok(meta) = fs::symlink_metadata(&target_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(RpcError::policy_denied(
+                "transfer stage target must be a regular file",
+            ));
+        }
+        if append {
+            meta.len()
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    let new_len = current_len.saturating_add(chunk.len() as u64);
+    if new_len > HUB_TRANSFER_STAGE_MAX_BYTES {
+        return Err(RpcError::policy_denied(format!(
+            "hub transfer staging size {new_len} exceeds safety limit {HUB_TRANSFER_STAGE_MAX_BYTES}"
+        )));
+    }
+
+    if !append {
+        private_fs()
+            .atomic_write_private(&target_path, &chunk)
+            .map_err(|e| RpcError::exec_failed(format!("write transfer stage file: {e}")))?;
+    } else {
+        private_fs()
+            .validate_private_regular_file(&target_path)
+            .map_err(|e| RpcError::policy_denied(format!("validate transfer stage file: {e}")))?;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&target_path)
+            .map_err(|e| RpcError::exec_failed(format!("append transfer stage file: {e}")))?;
+        f.write_all(&chunk)
+            .map_err(|e| RpcError::exec_failed(format!("write transfer stage chunk: {e}")))?;
+        f.flush()
+            .map_err(|e| RpcError::exec_failed(format!("flush transfer stage chunk: {e}")))?;
+    }
+
+    Ok(serde_json::json!({ "ok": true, "written_bytes": new_len }))
+}
+
+pub(crate) fn handle_stage_get_chunk(
+    paths: &SmPaths,
+    stage_id: &str,
+    file_name: &str,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<serde_json::Value, RpcError> {
+    let target_path = resolve_stage_file_path(paths, stage_id, file_name)?;
+    let meta = fs::symlink_metadata(&target_path)
+        .map_err(|_| RpcError::not_found("transfer stage file not found"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(RpcError::policy_denied(
+            "transfer stage source must be a regular file",
+        ));
+    }
+    let total_bytes = meta.len();
+    if total_bytes > HUB_TRANSFER_STAGE_MAX_BYTES {
+        return Err(RpcError::policy_denied(format!(
+            "hub transfer staging file size {total_bytes} exceeds safety limit {HUB_TRANSFER_STAGE_MAX_BYTES}"
+        )));
+    }
+
+    let read_cap = max_bytes.clamp(1, HUB_TRANSFER_CHUNK_BYTES);
+    let mut f = fs::File::open(&target_path)
+        .map_err(|e| RpcError::exec_failed(format!("open transfer stage file: {e}")))?;
+    f.seek(SeekFrom::Start(offset))
+        .map_err(|e| RpcError::exec_failed(format!("seek transfer stage file: {e}")))?;
+    let mut buf = vec![0u8; read_cap];
+    let mut total_read = 0usize;
+    while total_read < read_cap {
+        let n = f
+            .read(&mut buf[total_read..])
+            .map_err(|e| RpcError::exec_failed(format!("read transfer stage file: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        total_read += n;
+    }
+    buf.truncate(total_read);
+    let next_offset = offset.saturating_add(total_read as u64);
+    let eof = next_offset >= total_bytes || total_read == 0;
+
+    let res = TransferStageGetChunkResult {
+        chunk_b64: base64_encode(&buf),
+        total_bytes,
+        eof,
+    };
+    Ok(serde_json::to_value(res).unwrap())
+}
+
+pub(crate) fn handle_stage_cleanup(
+    paths: &SmPaths,
+    stage_id: &str,
+) -> Result<serde_json::Value, RpcError> {
     validate_stage_id(stage_id)?;
     let stage_dir = transfer_stage_root(paths).join(stage_id);
     if stage_dir.exists() {
@@ -482,6 +676,24 @@ async fn handle_peer_wire_request(paths: &SmPaths, req: PeerWireRequest) -> Peer
             Ok(res) => PeerWireResponse::success(res),
             Err(e) => PeerWireResponse::failure(e),
         },
+        PeerWireRequest::TransferStagePutChunk {
+            stage_id,
+            file_name,
+            chunk_b64,
+            append,
+        } => match handle_stage_put_chunk(paths, &stage_id, &file_name, &chunk_b64, append) {
+            Ok(res) => PeerWireResponse::success(res),
+            Err(e) => PeerWireResponse::failure(e),
+        },
+        PeerWireRequest::TransferStageGetChunk {
+            stage_id,
+            file_name,
+            offset,
+            max_bytes,
+        } => match handle_stage_get_chunk(paths, &stage_id, &file_name, offset, max_bytes) {
+            Ok(res) => PeerWireResponse::success(res),
+            Err(e) => PeerWireResponse::failure(e),
+        },
         PeerWireRequest::TransferStageCleanup { stage_id } => {
             match handle_stage_cleanup(paths, &stage_id) {
                 Ok(res) => PeerWireResponse::success(res),
@@ -667,7 +879,413 @@ pub async fn send_peer_wire_request(
     )))
 }
 
+/// Resolve Hub client URL, authenticated token from unlocked vault, and local cluster identity.
+///
+/// Returns `Ok(None)` when `sync.json` has `hub.enabled == false`.
+/// Returns `Err(RpcError::locked())` when `hub.enabled == true` but vault is locked.
+pub fn resolve_hub_client_context(
+    paths: &SmPaths,
+    vault: &Vault,
+) -> Result<Option<HubClientContext>, RpcError> {
+    let sync_cfg = SyncConfig::load(paths).map_err(|e| RpcError::from_core(&e))?;
+    if !sync_cfg.hub.enabled {
+        return Ok(None);
+    }
+    let hub_url = sync_cfg
+        .hub
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            RpcError::invalid_params("hub backend enabled but sync.json hub.url is empty")
+        })?
+        .to_string();
+    let token_secret = sync_cfg
+        .hub
+        .auth_token_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            RpcError::invalid_params(
+                "hub backend enabled but sync.json hub.auth_token_secret is not configured",
+            )
+        })?;
+    let local_identity = LocalMachineIdentity::load(paths).map_err(|e| match e {
+        sm_core::Error::NotFound(_) => RpcError::new(
+            RpcErrorCode::NotInitialized,
+            "local machine identity not initialized; run `sm machine init` or `sm machine join-init` first",
+        ),
+        other => RpcError::from_core(&other),
+    })?;
+    if !vault.is_unlocked() {
+        return Err(RpcError::locked());
+    }
+    let payload = vault
+        .get(token_secret)
+        .map_err(|e| RpcError::from_core(&e))?;
+    let hub_token = HubAuthToken::parse(payload.value()).map_err(|e| {
+        RpcError::invalid_params(format!(
+            "secret '{token_secret}' is not a valid smhub1_ hub auth token: {e}"
+        ))
+    })?;
+    Ok(Some(HubClientContext {
+        hub_url,
+        hub_token,
+        local_identity,
+    }))
+}
+
+/// Convert a Hub client transport error into a structured [`RpcError`].
+pub fn map_hub_error(err: anyhow::Error) -> RpcError {
+    if let Some(hub_err) = err.downcast_ref::<crate::hub::HubClientError>() {
+        return match hub_err {
+            crate::hub::HubClientError::AuthFailed(m) => RpcError::sync_auth_failed(m.clone()),
+            crate::hub::HubClientError::TargetOffline(m)
+            | crate::hub::HubClientError::RelayTimeout(m) => RpcError::peer_unreachable(m.clone()),
+            crate::hub::HubClientError::PayloadTooLarge(m) => RpcError::policy_denied(m.clone()),
+            crate::hub::HubClientError::InvalidRequest(m) => RpcError::invalid_params(m.clone()),
+            crate::hub::HubClientError::Protocol(m) => RpcError::exec_failed(m.clone()),
+        };
+    }
+    RpcError::peer_unreachable(format!("hub transport error: {err:#}"))
+}
+
+/// Send a single [`PeerWireRequest`] to a managed peer through the zero-trust E2EE Hub tunnel.
+pub async fn send_peer_wire_request_via_hub(
+    paths: &SmPaths,
+    vault: &Vault,
+    machine: &MachineRecord,
+    request: &PeerWireRequest,
+    timeout_ms: u64,
+) -> Result<serde_json::Value, RpcError> {
+    let Some(ctx) = resolve_hub_client_context(paths, vault)? else {
+        return Err(RpcError::peer_unreachable(format!(
+            "cannot reach peer '{}' via Hub because local hub backend is disabled",
+            machine.name
+        )));
+    };
+    let req_json = serde_json::to_value(request)
+        .map_err(|e| RpcError::new(RpcErrorCode::Internal, format!("encode peer request: {e}")))?;
+
+    // Always pass canonical `machine.machine_id` from local MachineStore so AAD binds
+    // strictly to the expected peer and an untrusted Hub cannot redirect routing by name.
+    let resp_val = crate::hub::call_peer_via_hub(
+        &ctx.hub_url,
+        &ctx.hub_token,
+        &ctx.local_identity,
+        &machine.machine_id,
+        &req_json,
+        timeout_ms,
+    )
+    .await
+    .map_err(map_hub_error)?;
+
+    let wire_resp: PeerWireResponse = serde_json::from_value(resp_val).map_err(|e| {
+        RpcError::new(
+            RpcErrorCode::Internal,
+            format!(
+                "invalid peer response over hub from '{}': {e}",
+                machine.name
+            ),
+        )
+    })?;
+    if wire_resp.ok {
+        wire_resp.result.ok_or_else(|| {
+            RpcError::new(
+                RpcErrorCode::Internal,
+                format!("peer '{}' returned empty result over hub", machine.name),
+            )
+        })
+    } else {
+        Err(wire_resp.error.unwrap_or_else(|| {
+            RpcError::exec_failed(format!(
+                "peer '{}' returned error without details over hub",
+                machine.name
+            ))
+        }))
+    }
+}
+
+/// Smart dual-channel peer wire transport:
+/// 1. If `machine` has an SSH endpoint, try direct SSH first. If direct SSH fails with
+///    `peer_unreachable` and both local `sync.json` (`hub.enabled`) and `machine.hub_enabled`
+///    are true, automatically fall back to the E2EE Hub tunnel.
+/// 2. If `machine` has no SSH endpoint (private NAT machine), route directly over the
+///    E2EE Hub tunnel when `machine.hub_enabled` and local `hub.enabled` are true.
+pub async fn send_peer_wire_request_auto(
+    paths: &SmPaths,
+    vault: &Vault,
+    machine: &MachineRecord,
+    request: &PeerWireRequest,
+    timeout_ms: u64,
+) -> Result<(serde_json::Value, PeerTransportUsed), RpcError> {
+    if machine.ssh.is_some() {
+        match send_peer_wire_request(paths, vault, machine, request, timeout_ms).await {
+            Ok(v) => return Ok((v, PeerTransportUsed::DirectSsh)),
+            Err(ssh_err) => {
+                let can_fallback_hub = ssh_err.code == RpcErrorCode::PeerUnreachable
+                    && machine.hub_enabled
+                    && SyncConfig::load(paths)
+                        .map(|cfg| cfg.hub.enabled)
+                        .unwrap_or(false);
+                if !can_fallback_hub {
+                    return Err(ssh_err);
+                }
+                tracing::debug!(
+                    peer = %machine.name,
+                    "direct SSH unreachable, falling back to Hub E2EE tunnel: {}",
+                    ssh_err.message
+                );
+                match send_peer_wire_request_via_hub(paths, vault, machine, request, timeout_ms)
+                    .await
+                {
+                    Ok(v) => return Ok((v, PeerTransportUsed::HubTunnel)),
+                    Err(hub_err) => {
+                        if hub_err.code != RpcErrorCode::PeerUnreachable {
+                            return Err(hub_err);
+                        }
+                        return Err(RpcError::peer_unreachable(format!(
+                            "peer '{}' unreachable via direct SSH ({}) and Hub tunnel ({})",
+                            machine.name, ssh_err.message, hub_err.message
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    if !machine.hub_enabled {
+        return Err(RpcError::peer_unreachable(format!(
+            "managed machine '{}' has no SSH endpoint configured and hub_enabled is false",
+            machine.name
+        )));
+    }
+    let val = send_peer_wire_request_via_hub(paths, vault, machine, request, timeout_ms).await?;
+    Ok((val, PeerTransportUsed::HubTunnel))
+}
+
+/// Forward an allowlisted RPC call to a managed peer using automatic Direct SSH / Hub E2EE routing.
+pub async fn call_remote_rpc_auto(
+    paths: &SmPaths,
+    vault: &Vault,
+    machine: &MachineRecord,
+    method: &str,
+    params: serde_json::Value,
+    timeout_ms: u64,
+) -> Result<serde_json::Value, RpcError> {
+    let from_machine = LocalMachineIdentity::load_optional(paths)
+        .ok()
+        .flatten()
+        .map(|id| id.machine_id.clone());
+    let req = PeerWireRequest::PeerRpc {
+        method: method.to_string(),
+        params,
+        from_machine,
+    };
+    let (val, _) = send_peer_wire_request_auto(paths, vault, machine, &req, timeout_ms).await?;
+    Ok(val)
+}
+
+/// Forward an allowlisted RPC call using a specific transport (e.g. pinned to the stage's channel).
+pub async fn call_remote_rpc_with_transport(
+    paths: &SmPaths,
+    vault: &Vault,
+    machine: &MachineRecord,
+    transport: PeerTransportUsed,
+    method: &str,
+    params: serde_json::Value,
+    timeout_ms: u64,
+) -> Result<serde_json::Value, RpcError> {
+    let from_machine = LocalMachineIdentity::load_optional(paths)
+        .ok()
+        .flatten()
+        .map(|id| id.machine_id.clone());
+    let req = PeerWireRequest::PeerRpc {
+        method: method.to_string(),
+        params,
+        from_machine,
+    };
+    match transport {
+        PeerTransportUsed::DirectSsh => {
+            send_peer_wire_request(paths, vault, machine, &req, timeout_ms).await
+        }
+        PeerTransportUsed::HubTunnel => {
+            send_peer_wire_request_via_hub(paths, vault, machine, &req, timeout_ms).await
+        }
+    }
+}
+
+/// Allocate a private staging path on a managed peer via automatic Direct SSH / Hub routing.
+pub async fn prepare_remote_stage_auto(
+    paths: &SmPaths,
+    vault: &Vault,
+    machine: &MachineRecord,
+    recursive: bool,
+    file_name: Option<String>,
+    timeout_ms: u64,
+) -> Result<(TransferStageInfo, PeerTransportUsed), RpcError> {
+    let req = PeerWireRequest::TransferStagePrepare {
+        recursive,
+        file_name,
+    };
+    let (val, transport) =
+        send_peer_wire_request_auto(paths, vault, machine, &req, timeout_ms).await?;
+    let info: TransferStageInfo = serde_json::from_value(val).map_err(|e| {
+        RpcError::new(
+            RpcErrorCode::Internal,
+            format!(
+                "invalid transfer stage response from '{}': {e}",
+                machine.name
+            ),
+        )
+    })?;
+    Ok((info, transport))
+}
+
+/// Clean up a staging directory on a managed peer over the matching transport.
+pub async fn cleanup_remote_stage_with_transport(
+    paths: &SmPaths,
+    vault: &Vault,
+    machine: &MachineRecord,
+    transport: PeerTransportUsed,
+    stage_id: &str,
+) -> Result<(), RpcError> {
+    let req = PeerWireRequest::TransferStageCleanup {
+        stage_id: stage_id.to_string(),
+    };
+    match transport {
+        PeerTransportUsed::DirectSsh => {
+            let _ = send_peer_wire_request(paths, vault, machine, &req, 15_000).await?;
+        }
+        PeerTransportUsed::HubTunnel => {
+            let _ = send_peer_wire_request_via_hub(paths, vault, machine, &req, 15_000).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Upload a local regular file into a remote peer's `0600` staging file over the cluster-key
+/// E2EE Hub tunnel. Never exposes file bytes in any Agent/MCP response; returns `(bytes, sha256)`.
+pub async fn upload_stage_file_via_hub(
+    paths: &SmPaths,
+    vault: &Vault,
+    machine: &MachineRecord,
+    stage: &TransferStageInfo,
+    local_path: &Path,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<(u64, String), RpcError> {
+    let stage_file_name = stage
+        .file_name
+        .as_deref()
+        .ok_or_else(|| RpcError::invalid_params("hub transfer staging requires a single file"))?;
+    let effective_limit = max_bytes.min(HUB_TRANSFER_STAGE_MAX_BYTES);
+    let data = fs::read(local_path)
+        .map_err(|e| RpcError::invalid_params(format!("failed to read local_path: {e}")))?;
+    let total_bytes = data.len() as u64;
+    if total_bytes > effective_limit {
+        return Err(RpcError::policy_denied(format!(
+            "transfer size {total_bytes} exceeds Hub tunnel relay limit {effective_limit}; configure a direct SSH endpoint on relay machine '{}' for larger transfers",
+            machine.name
+        )));
+    }
+    let digest = sha256_hex(&data);
+
+    if data.is_empty() {
+        let req = PeerWireRequest::TransferStagePutChunk {
+            stage_id: stage.stage_id.clone(),
+            file_name: stage_file_name.to_string(),
+            chunk_b64: String::new(),
+            append: false,
+        };
+        let _ = send_peer_wire_request_via_hub(paths, vault, machine, &req, timeout_ms).await?;
+    } else {
+        for (idx, chunk) in data.chunks(HUB_TRANSFER_CHUNK_BYTES).enumerate() {
+            let req = PeerWireRequest::TransferStagePutChunk {
+                stage_id: stage.stage_id.clone(),
+                file_name: stage_file_name.to_string(),
+                chunk_b64: base64_encode(chunk),
+                append: idx > 0,
+            };
+            let _ = send_peer_wire_request_via_hub(paths, vault, machine, &req, timeout_ms).await?;
+        }
+    }
+    Ok((total_bytes, digest))
+}
+
+/// Download a remote peer's `0600` staging file to `local_path` over the cluster-key E2EE
+/// Hub tunnel. Returns `(bytes, sha256)`.
+pub async fn download_stage_file_via_hub(
+    paths: &SmPaths,
+    vault: &Vault,
+    machine: &MachineRecord,
+    stage: &TransferStageInfo,
+    local_path: &Path,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<(u64, String), RpcError> {
+    let stage_file_name = stage
+        .file_name
+        .as_deref()
+        .ok_or_else(|| RpcError::invalid_params("hub transfer staging requires a single file"))?;
+    let effective_limit = max_bytes.min(HUB_TRANSFER_STAGE_MAX_BYTES);
+
+    let mut out = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let req = PeerWireRequest::TransferStageGetChunk {
+            stage_id: stage.stage_id.clone(),
+            file_name: stage_file_name.to_string(),
+            offset,
+            max_bytes: HUB_TRANSFER_CHUNK_BYTES,
+        };
+        let val = send_peer_wire_request_via_hub(paths, vault, machine, &req, timeout_ms).await?;
+        let chunk_res: TransferStageGetChunkResult = serde_json::from_value(val).map_err(|e| {
+            RpcError::new(
+                RpcErrorCode::Internal,
+                format!("invalid stage chunk response from '{}': {e}", machine.name),
+            )
+        })?;
+        if chunk_res.total_bytes > effective_limit {
+            return Err(RpcError::policy_denied(format!(
+                "received transfer size {} exceeds Hub tunnel relay limit {effective_limit}; configure a direct SSH endpoint on relay machine '{}' for larger transfers",
+                chunk_res.total_bytes, machine.name
+            )));
+        }
+        let chunk_bytes = base64_decode(&chunk_res.chunk_b64).map_err(|msg| {
+            RpcError::new(
+                RpcErrorCode::Internal,
+                format!("invalid stage chunk base64 from '{}': {msg}", machine.name),
+            )
+        })?;
+        if (out.len() as u64).saturating_add(chunk_bytes.len() as u64) > effective_limit {
+            return Err(RpcError::policy_denied(format!(
+                "received transfer size exceeds Hub tunnel relay limit {effective_limit}"
+            )));
+        }
+        offset = offset.saturating_add(chunk_bytes.len() as u64);
+        out.extend_from_slice(&chunk_bytes);
+        if chunk_res.eof || offset >= chunk_res.total_bytes {
+            break;
+        }
+    }
+
+    if let Some(parent) = local_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| {
+            RpcError::invalid_params(format!("cannot create local destination: {e}"))
+        })?;
+    }
+    fs::write(local_path, &out)
+        .map_err(|e| RpcError::exec_failed(format!("write local destination: {e}")))?;
+
+    let digest = sha256_hex(&out);
+    Ok((out.len() as u64, digest))
+}
+
 /// Forward an allowlisted RPC call to a managed peer over SSH (`sm peer-rpc`).
+#[allow(dead_code)]
 pub async fn call_remote_rpc(
     paths: &SmPaths,
     vault: &Vault,
@@ -689,6 +1307,7 @@ pub async fn call_remote_rpc(
 }
 
 /// Allocate a private staging path on a managed peer for `via_machine` `use.transfer`.
+#[allow(dead_code)]
 pub async fn prepare_remote_stage(
     paths: &SmPaths,
     vault: &Vault,
@@ -714,6 +1333,7 @@ pub async fn prepare_remote_stage(
 }
 
 /// Clean up a staging directory on a managed peer (best-effort; errors are returned to caller).
+#[allow(dead_code)]
 pub async fn cleanup_remote_stage(
     paths: &SmPaths,
     vault: &Vault,
@@ -837,6 +1457,9 @@ pub async fn sync_with_peer_direct(
                 error: None,
                 local_merged: Some(local_merged),
                 remote_merged: Some(remote_merged),
+                pulled_peers: Some(1),
+                pushed: Some(true),
+                bytes_pushed: None,
             }
         }
         Err(err) => {
@@ -854,6 +1477,9 @@ pub async fn sync_with_peer_direct(
                 error: Some(err.to_string()),
                 local_merged: None,
                 remote_merged: None,
+                pulled_peers: None,
+                pushed: Some(false),
+                bytes_pushed: None,
             }
         }
     }

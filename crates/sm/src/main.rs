@@ -2,6 +2,8 @@
 
 mod auth_tokens;
 mod daemon;
+#[allow(dead_code)]
+mod hub;
 mod mcp;
 mod migration_cli;
 mod peer;
@@ -16,19 +18,19 @@ use clap::{Parser, Subcommand, ValueEnum};
 use sm_core::platform::private_fs;
 use sm_core::{
     audit_tail, convert_legacy_v1, decode_cluster_key, export_package, generate_cluster_key,
-    import_package, Error, ExportOptions, JumpHop, LocalMachineIdentity, MachineSshEndpoint,
-    MachineStore, Profile, ProfileAuth, SecretKind, SmPaths, SyncConfig, Vault, WorkspaceMode,
-    WorkspaceStore,
+    import_package, Error, ExportOptions, HubAuthToken, JumpHop, LocalMachineIdentity,
+    MachineSshEndpoint, MachineStore, Profile, ProfileAuth, SecretKind, SmPaths, SyncConfig, Vault,
+    WorkspaceMode, WorkspaceStore,
 };
 use sm_rpc::{
-    MachineDeleteParams, MachineInitParams, MachineInitResult, MachineListResult, MachineSetParams,
-    MachineSetResult, NameParams, OkResult, Principal, ProfileCloneParams, ProfileGetResult,
-    ProfileListResult, ProfileSetParams, ProfileSetResult, SecretDescribeResult, SecretEnvBinding,
-    SecretGetResult, SecretListResult, SecretSetParams, SecretSetResult, SessionStatusResult,
-    SyncRunParams, SyncRunResult, SyncStatusResult, TransferDirection, UnlockParams, UseHttpParams,
-    UseHttpResult, UseRunParams, UseRunResult, UseSshAuth, UseSshParams, UseSshResult,
-    UseTransferParams, UseTransferResult, WorkspaceAddParams, WorkspaceAddResult,
-    WorkspaceListParams, WorkspaceListResult, WorkspaceRemoveParams,
+    HubOnlineResult, MachineDeleteParams, MachineInitParams, MachineInitResult, MachineListResult,
+    MachineSetParams, MachineSetResult, NameParams, OkResult, Principal, ProfileCloneParams,
+    ProfileGetResult, ProfileListResult, ProfileSetParams, ProfileSetResult, SecretDescribeResult,
+    SecretEnvBinding, SecretGetResult, SecretListResult, SecretSetParams, SecretSetResult,
+    SessionStatusResult, SyncRunParams, SyncRunResult, SyncStatusResult, TransferDirection,
+    UnlockParams, UseHttpParams, UseHttpResult, UseRunParams, UseRunResult, UseSshAuth,
+    UseSshParams, UseSshResult, UseTransferParams, UseTransferResult, WorkspaceAddParams,
+    WorkspaceAddResult, WorkspaceListParams, WorkspaceListResult, WorkspaceRemoveParams,
 };
 use zeroize::Zeroizing;
 
@@ -229,6 +231,11 @@ enum Commands {
         json: bool,
         #[command(subcommand)]
         cmd: Option<SyncCmd>,
+    },
+    /// Zero-trust central Hub server and online peer inspection
+    Hub {
+        #[command(subcommand)]
+        cmd: HubCmd,
     },
     /// Internal SSH peer-rpc bridge (invoked by remote peers over SSH)
     #[command(name = "peer-rpc", hide = true)]
@@ -616,6 +623,32 @@ enum SyncCmd {
     Config(Box<SyncConfigArgs>),
 }
 
+#[derive(Subcommand, Debug)]
+enum HubCmd {
+    /// Generate a 0600 smhub1_ authentication token file (never overwrites)
+    Keygen {
+        /// Destination token file path
+        token_file: PathBuf,
+    },
+    /// Run the zero-trust central Hub server in foreground
+    Run {
+        /// TCP listen address (e.g. 0.0.0.0:8443 or 127.0.0.1:8443)
+        #[arg(long)]
+        listen: String,
+        /// Directory for opaque encrypted sync bundles
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// Path to private 0600 Hub auth token file (auto-generated if absent)
+        #[arg(long)]
+        token_file: PathBuf,
+    },
+    /// List managed machines currently connected to the configured Hub
+    Online {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum KindArg {
     Password,
@@ -815,6 +848,21 @@ fn run() -> anyhow::Result<()> {
         } => {
             return run_sync_config(&paths, *args);
         }
+        Commands::Hub {
+            cmd: HubCmd::Keygen { token_file },
+        } => {
+            return run_hub_keygen(&token_file);
+        }
+        Commands::Hub {
+            cmd:
+                HubCmd::Run {
+                    listen,
+                    data_dir,
+                    token_file,
+                },
+        } => {
+            return run_hub_run(&listen, &data_dir, &token_file);
+        }
         _ => {}
     }
 
@@ -1006,6 +1054,59 @@ fn run_mcp(paths: SmPaths) -> anyhow::Result<()> {
     rt.block_on(mcp::run_mcp_stdio(paths))
 }
 
+fn run_hub_keygen(token_file: &Path) -> anyhow::Result<()> {
+    if fs_err::symlink_metadata(token_file).is_ok() {
+        anyhow::bail!(Error::InvalidInput(format!(
+            "hub auth token file already exists: {}",
+            token_file.display()
+        )));
+    }
+    if let Some(parent) = token_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs_err::create_dir_all(parent)?;
+    }
+    let token = HubAuthToken::generate();
+    token.write_to_file(token_file)?;
+    private_fs().validate_private_regular_file(token_file)?;
+    println!("hub auth token file created at {}", token_file.display());
+    Ok(())
+}
+
+fn run_hub_run(listen: &str, data_dir: &Path, token_file: &Path) -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::from_default_env()
+                .add_directive("sm=info".parse().unwrap()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(hub::run_hub_server(listen, data_dir, token_file))
+}
+
+/// Best-effort nudge to a running local daemon so it refreshes Hub reverse tunnel
+/// state immediately after local `sync.json` or `machine.json` changes.
+fn notify_running_daemon_refresh(paths: &SmPaths) {
+    if std::env::var_os("SM_NO_DAEMON").is_some() {
+        return;
+    }
+    let sock = paths.socket_path();
+    if !rpc_client::socket_alive(&sock) {
+        return;
+    }
+    let Ok(token) = auth_tokens::read_human_token(paths) else {
+        return;
+    };
+    let Ok(rt) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let _ = rt.block_on(async {
+        let mut client =
+            rpc_client::RpcClient::connect(&sock, Principal::Human, token.as_str()).await?;
+        let _: SyncStatusResult = client.call("sync.status", serde_json::json!({})).await?;
+        Ok::<(), anyhow::Error>(())
+    });
+}
+
 fn run_peer_rpc(paths: SmPaths) -> anyhow::Result<()> {
     // peer-rpc speaks single-frame JSON on stdout; keep logs on stderr only.
     tracing_subscriber::fmt()
@@ -1152,6 +1253,7 @@ fn run_machine_join_init(
     let identity = LocalMachineIdentity::join_cluster(paths, &name, &cluster_key)?;
     let rec = identity.to_machine_record(desc, ssh, hub_enabled)?;
     MachineStore::new(paths.clone()).upsert(rec)?;
+    notify_running_daemon_refresh(paths);
 
     let res = MachineInitResult {
         machine_id: identity.machine_id.clone(),
@@ -1260,6 +1362,7 @@ fn run_sync_config(paths: &SmPaths, u: SyncConfigArgs) -> anyhow::Result<()> {
 
     if mutated {
         cfg.save(paths)?;
+        notify_running_daemon_refresh(paths);
     }
 
     if json {
@@ -2265,7 +2368,15 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         println!("direct:   {}", res.direct_enabled);
                         println!("git:      {}", res.git_enabled);
                         println!("s3:       {}", res.s3_enabled);
-                        println!("hub:      {}", res.hub_enabled);
+                        if res.hub_enabled {
+                            println!(
+                                "hub:      true (url={} tunnel_connected={})",
+                                res.hub_url.as_deref().unwrap_or("-"),
+                                res.hub_tunnel_connected
+                            );
+                        } else {
+                            println!("hub:      false");
+                        }
                     }
                 }
                 Some(SyncCmd::Config(_)) => unreachable!(),
@@ -2276,7 +2387,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&res)?);
                     } else if res.reports.is_empty() {
-                        println!("(no sync peers configured)");
+                        println!("(no sync backends or peers configured)");
                     } else {
                         for r in &res.reports {
                             if r.ok {
@@ -2285,15 +2396,25 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                     .as_ref()
                                     .map(|s| s.total_changes())
                                     .unwrap_or(0);
-                                let remote_n = r
-                                    .remote_merged
-                                    .as_ref()
-                                    .map(|s| s.total_changes())
-                                    .unwrap_or(0);
-                                println!(
-                                    "[{}] {} ok (local_changes={} remote_changes={})",
-                                    r.backend, r.target, local_n, remote_n
-                                );
+                                if r.backend == "direct" {
+                                    let remote_n = r
+                                        .remote_merged
+                                        .as_ref()
+                                        .map(|s| s.total_changes())
+                                        .unwrap_or(0);
+                                    println!(
+                                        "[{}] {} ok (local_changes={} remote_changes={})",
+                                        r.backend, r.target, local_n, remote_n
+                                    );
+                                } else {
+                                    let pulled = r.pulled_peers.unwrap_or(0);
+                                    let pushed = r.pushed.unwrap_or(false);
+                                    let bytes = r.bytes_pushed.unwrap_or(0);
+                                    println!(
+                                        "[{}] {} ok (pulled_peers={} merged_changes={} pushed={} bytes={})",
+                                        r.backend, r.target, pulled, local_n, pushed, bytes
+                                    );
+                                }
                             } else {
                                 eprintln!(
                                     "[{}] {} failed: {}",
@@ -2309,6 +2430,40 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     }
                 }
             },
+            Commands::Hub {
+                cmd: HubCmd::Online { json },
+            } => {
+                let res: HubOnlineResult =
+                    client.call("hub.online", serde_json::json!({})).await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else if !res.hub_enabled {
+                    println!("(hub backend is not enabled)");
+                } else if res.peers.is_empty() {
+                    println!(
+                        "(no online machines on hub {})",
+                        res.hub_url.as_deref().unwrap_or("-")
+                    );
+                } else {
+                    println!(
+                        "{:<20} {:<36} {:<10} {:<6} CONNECTED_AT",
+                        "NAME", "MACHINE_ID", "PLATFORM", "LOCAL"
+                    );
+                    for p in res.peers {
+                        println!(
+                            "{:<20} {:<36} {:<10} {:<6} {}",
+                            p.machine_name,
+                            p.machine_id,
+                            p.platform,
+                            if p.is_local { "yes" } else { "no" },
+                            p.connected_at
+                        );
+                    }
+                }
+            }
+            Commands::Hub {
+                cmd: HubCmd::Keygen { .. } | HubCmd::Run { .. },
+            } => unreachable!(),
             Commands::Init { .. }
             | Commands::Daemon { .. }
             | Commands::Mcp
@@ -2528,6 +2683,16 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 "sm sync requires the daemon; unset SM_NO_DAEMON or use default RPC path"
             );
         }
+        Commands::Hub {
+            cmd: HubCmd::Online { .. },
+        } => {
+            anyhow::bail!(
+                "sm hub online requires the daemon; unset SM_NO_DAEMON or use default RPC path"
+            );
+        }
+        Commands::Hub {
+            cmd: HubCmd::Keygen { .. } | HubCmd::Run { .. },
+        } => unreachable!(),
         Commands::Run { .. } => {
             anyhow::bail!("sm run requires the daemon; unset SM_NO_DAEMON or use default RPC path");
         }

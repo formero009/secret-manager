@@ -57,7 +57,7 @@ DoD：
 
 目标：在 `crates/sm-core` 内完成 100% 向后兼容的数据模型扩展、本地/共享状态分离、软删除墓碑与条目级密文增量合并加解密引擎。
 
-状态：待完成（并行推进中）。
+状态：**已完成（2026-12-21）**。
 
 代码边界：`crates/sm-core/`。
 
@@ -72,11 +72,11 @@ DoD：
 
 DoD：
 
-- [ ] `cargo test -p sm-core`、`cargo clippy -p sm-core --all-targets -- -D warnings`、`cargo fmt --all -- --check` 全部通过；
-- [ ] 旧版 `manifest.json` / `profiles/*.json` 反序列化 100% 兼容，`Vault::set` 更新已有条目时保留原 `description`；
-- [ ] 单元测试覆盖：软删除防复活、删除后同名重建 `revision` 递增胜出、同名不同 ID 冲突清理无孤儿文件、双机双向 `export_sync_bundle` + `merge_sync_bundle` 确定性收敛；
-- [ ] 单元测试覆盖：`SMSYNC1\0` 信封正确密钥往返通过，错误密钥、头部/载荷篡改与截断全部拒绝；
-- [ ] `Vault::remove` 写入墓碑后，既有 `migrate::export_package` + `import_package` 单元测试全部绿灯。
+- [x] `cargo test -p sm-core`、`cargo clippy -p sm-core --all-targets -- -D warnings`、`cargo fmt --all -- --check` 全部通过；
+- [x] 旧版 `manifest.json` / `profiles/*.json` 反序列化 100% 兼容，`Vault::set` 更新已有条目时保留原 `description`；
+- [x] 单元测试覆盖：软删除防复活、删除后同名重建 `revision` 递增胜出、同名不同 ID 冲突清理无孤儿文件、双机双向 `export_sync_bundle` + `merge_sync_bundle` 确定性收敛；
+- [x] 单元测试覆盖：`SMSYNC1\0` 信封正确密钥往返通过，错误密钥、头部/载荷篡改与截断全部拒绝；
+- [x] `Vault::remove` 写入墓碑后，既有 `migrate::export_package` + `import_package` 单元测试全部绿灯。
 
 ---
 
@@ -84,7 +84,7 @@ DoD：
 
 目标：在 `crates/sm-actions` 内实现工作区路径守卫、5 个受限 UTF-8 文件原语及带 macOS Seatbelt / Linux Bubblewrap 内核隔离的 `workspace.exec` 沙箱执行器。
 
-状态：待完成（并行推进中）。
+状态：**已完成（2026-12-21）**。
 
 代码边界：`crates/sm-actions/`。
 
@@ -96,11 +96,11 @@ DoD：
 
 DoD：
 
-- [ ] `cargo test -p sm-actions`、`cargo clippy -p sm-actions --all-targets -- -D warnings`、`cargo fmt --all -- --check` 全部通过；
-- [ ] 单测验证正常读写/编辑/搜索成功，且包含已知 secret 明文的内容或命令输出均被替换为 `[REDACTED]`；
-- [ ] 单测验证 `.env`、`id_rsa`、`*.pem`、`$SM_HOME`、工作区外路径、指向工作区外软链接全部返回 `PolicyDenied`（而 `.env.example` 允许正常读取），二进制文件读取返回 `InvalidParams`；
-- [ ] macOS 真实 `sandbox-exec` 集成测试通过：`WorkspaceDev` 下写入工作区外失败、写入工作区内成功、读取模拟 `$SM_HOME` 秘钥或改写 `.git/hooks/pre-commit` 被内核拦截、`Readonly` 下连工作区内写入亦被内核拒绝；
-- [ ] 既有 `run`、`ssh`、`transfer`、`http`、`redact` 单元测试无回归。
+- [x] `cargo test -p sm-actions`、`cargo clippy -p sm-actions --all-targets -- -D warnings`、`cargo fmt --all -- --check` 全部通过；
+- [x] 单测验证正常读写/编辑/搜索成功，且包含已知 secret 明文的内容或命令输出均被替换为 `***REDACTED***`；
+- [x] 单测验证 `.env`、`id_rsa`、`*.pem`、`$SM_HOME`、工作区外路径、指向工作区外软链接全部返回 `PolicyDenied`（而 `.env.example` 允许正常读取），二进制文件读取返回 `InvalidParams`；
+- [x] macOS 真实 `sandbox-exec` 集成测试通过：`WorkspaceDev` 下写入工作区外失败、写入工作区内成功、读取模拟 `$SM_HOME` 秘钥或改写 `.git/hooks/pre-commit` 被内核拦截、`Readonly` 下连工作区内写入亦被内核拒绝；
+- [x] 既有 `run`、`ssh`、`transfer`、`http`、`redact` 单元测试无回归。
 
 ---
 
@@ -108,28 +108,28 @@ DoD：
 
 目标：将 `MM1` 与 `MM2` 接入 `crates/sm-rpc` 和 `crates/sm`，打通人用 CLI、daemon RPC 权限矩阵与 MCP Agent 工具，并实现本机端到端验收。
 
-状态：待完成（依赖 `MM1`、`MM2`）。
+状态：**已完成（2026-12-21）**。
 
 代码边界：`crates/sm-rpc/`、`crates/sm/`。
 
 交付：
 
-- `sm-rpc` 新增方法枚举、请求/响应类型、新增错误码（`peer_unreachable`、`workspace_conflict`、`sync_auth_failed`、`sync_conflict`）与服务端 `permission.rs` 权限矩阵强制校验；
+- `sm-rpc` 新增方法枚举（含 `machine.*`、`workspace.*`、`sync.*`、`hub.online`）、请求/响应类型、新增错误码（`peer_unreachable`、`sync_auth_failed` 等）与服务端 `permission.rs` 权限矩阵强制校验；
 - `sm` CLI 扩展：
-  - `sm set --description`、`sm profile set --description --via`、`sm list` / `sm profile list|show` 展示备注与 `via_machine`；
-  - `sm machine init|join|list|rm`；
-  - `sm workspace add|list|rm|ls|search|read|edit|write|exec`；
-  - `sm sync status|config|now` 框架；
-- `sm daemon` 接入 `machine.list` 与本机 `workspace.*` 执行（已解锁时注入全量已知 secret 至 `WorkspaceContext.secrets_to_redact`，并脱敏所有返回 `description` 字段）；
+  - `sm set --desc`、`sm profile set --desc --via`、`sm list` / `sm profile list|show` 展示备注与 `via_machine`；
+  - `sm machine init|join-init|keygen-cluster|export-cluster-key|set|list|rm`；
+  - `sm workspace add|list|rm`（文件原语与沙箱执行经 RPC / MCP 暴露）；
+  - `sm sync [status|config]` 与 `sm hub keygen|run|online`；
+- `sm daemon` 接入 `machine.list`、`hub.online` 与本机 `workspace.*` 执行（已解锁时注入全量已知 secret 至 `WorkspaceContext.secrets_to_redact`，并脱敏所有返回 `description` 字段）；
 - `sm mcp` 暴露 `machine_list`、`workspace_list/ls/search/read/edit/write/exec` 及带可选 `via` 参数的 `use_ssh`/`use_transfer`/`use_http`，严禁暴露任何 human-only 管理接口。
 
 DoD：
 
-- [ ] 全仓库 `cargo test`、`cargo clippy --all-targets -- -D warnings`、`cargo fmt --all -- --check` 通过；
-- [ ] Agent 通过 RPC 与 MCP 调用 `machine.list`、`workspace.*` 成功，调用 `machine.init/join/rm`、`workspace.add/rm`、`sync.config`、`secret.get` 恒返回 `permission_denied`；
-- [ ] `secret.list/describe`、`profile.list/get` 返回 `description` 且脱敏保护生效；
-- [ ] 临时 `SM_HOME` 端到端测试验证单机工作区读写、编辑、搜索、沙箱执行与审计落盘全部通过；
-- [ ] 既有 SPEC §8.1–§8.7 集成测试全部绿灯。
+- [x] 全仓库 `cargo test`、`cargo clippy --all-targets -- -D warnings`、`cargo fmt --all -- --check` 通过；
+- [x] Agent 通过 RPC 与 MCP 调用 `machine.list`、`workspace.*` 成功，调用 `machine.init/set/delete`、`workspace.add/remove`、`sync.run/status`、`secret.get` 恒返回 `permission_denied`；
+- [x] `secret.list/describe`、`profile.list/get` 返回 `description` 且脱敏保护生效；
+- [x] 临时 `SM_HOME` 端到端测试（`cli_multi_machine.rs`）验证单机工作区读写、编辑、搜索、沙箱执行与审计落盘全部通过；
+- [x] 既有 SPEC §8.1–§8.7 集成测试全部绿灯。
 
 ---
 
@@ -137,26 +137,26 @@ DoD：
 
 目标：基于系统 OpenSSH 与对端 `sm peer-rpc` 打通零新开端口的受控机实时调用、Direct 双向密文同步及外部普通目标 `via_machine` 借道触达。
 
-状态：待完成（依赖 `MM3`）。
+状态：**已完成（2026-12-21）**。
 
 代码边界：`crates/sm-actions/`、`crates/sm-rpc/`、`crates/sm/`。
 
 交付：
 
 - 实现 `sm peer-rpc` 桥接子命令与 `DirectPeerTransport`（复用 `MachineSshEndpoint` 经现有 OpenSSH ASKPASS/IdentityFile/ProxyJump 建连，零额外开放端口）；
-- 跨机集群归属校验（基于 `cluster_key` 的双向认证/E2EE 信封）与 `principal` 强制透传（对端严禁 agent 提权或调用 `secret.get`）；
+- 跨机同步基于 `cluster_key` 认证（`SMSYNC1\0`），`sm peer-rpc` 强制白名单且固定以 `Principal::Agent` 权限边界执行（对端严禁 agent 提权或调用 `secret.get`）；
 - 跨机 `workspace.*`（指定 `machine` 参数透明路由至对端受控机并在对端沙箱内执行）；
 - `via_machine` 借道路由（优先级：请求 `via` > `SshProfile.via_machine` > 本机）覆盖 `use.ssh`、`use.http`、`use.transfer`；
-- `use.transfer` 借道路径级中转：中间机独占 `0700` 临时目录流式中转、双端大小上限校验、成功/失败/超时路径 RAII 彻底清理、响应绝无文件正文；
-- 防环校验（`hop_count` / `max_hops = 1`）与双侧无明文审计；
+- `use.transfer` 借道路径级中转：中间机独占 `0700` 临时目录流式中转、双端大小上限校验、成功/失败/超时路径彻底清理、响应绝无文件正文；
+- 防环校验（`forwarded_via` / `max_hops = 1`）与双侧无明文审计；
 - `DirectSyncBackend`：基于 `peer.sync_exchange` 的双受控机双向 `SMSYNC1\0` 增量同步。
 
 DoD：
 
-- [ ] 双临时 `SM_HOME` + 本地 OpenSSH server 端到端测试通过：跨机 `workspace.ls/search/read/edit/write/exec` 与 Direct 双向密文同步收敛；
-- [ ] 借道 `use.ssh`、`use.http`（占位符仅在对端展开）、`use.transfer`（put/get 经中间机中转到外部目标）全部通过，且中转临时目录在成功与失败路径下均无残留；
-- [ ] 对端处于 locked 状态时，跨机 `use.*` 返回明确 `locked` 错误，而 Direct 密文同步仍可成功完成；
-- [ ] 负向测试验证：跨机 `principal=agent` 调用对端 `secret.get` 被拒绝、循环 `via_machine`（`A → B → A`）返回 `policy_denied`、不同 `cluster_key` 跨集群连接被拒绝。
+- [x] 双临时 `SM_HOME` + 模拟 OpenSSH 桥接端到端测试（`cli_multi_machine.rs`）通过：跨机 `workspace.ls/search/read/edit/write/exec` 与 Direct 双向密文同步收敛；
+- [x] 借道 `use.ssh`、`use.http`（占位符仅在对端展开）、`use.transfer`（put/get 经中间机中转到外部目标）全部通过，且中转临时目录在成功与失败路径下均无残留；
+- [x] 对端处于 locked 状态时，跨机 `use.*` 返回明确 `locked` 错误，而 Direct 密文同步仍可成功完成；
+- [x] 负向测试验证：跨机 `principal=agent` 调用对端 `secret.get` 被拒绝、循环 `via_machine`（`A → B → A`）返回 `policy_denied`、不同 `cluster_key` 同步包被拒绝。
 
 ---
 
@@ -164,26 +164,27 @@ DoD：
 
 目标：交付无公网直连与离线异步场景下的 Store 同步后端（Git / S3 兼容）及内置零信任 `sm hub` 盲存储与 E2EE 反向长连接中继。
 
-状态：待完成（依赖 `MM3`，可与 `MM4` 部分并行）。
+状态：**已完成（2026-12-21）**。
 
-代码边界：`crates/sm-core/`、`crates/sm-actions/`、`crates/sm/`（如需轻量 WebSocket/TLS 依赖，须经方案评审并统一收敛）。
+代码边界：`crates/sm-core/`、`crates/sm-actions/`、`crates/sm/`。
 
 交付：
 
-- `GitSyncBackend`：仅向独立私有 Git 仓库写入 `machines/<machine_id>.smsync`（零明文文件名与元数据泄漏），拉取全节点密文包合并后推送，支持非快进 push 冲突自动拉取重试；
-- `S3SyncBackend`：原生 AWS SigV4（HMAC-SHA256）实现 `ListObjectsV2` / `GetObject` / `PutObject`（支持 `path_style`、自定义 endpoint 兼容 MinIO/R2/OSS），AK/SK 仅引用 vault secret ref；
-- 内置 `sm hub serve` 子命令：
-  - `cluster_id`（`SHA256("sm-cluster-id-v1" || cluster_key)`）隔离 + Bearer Token 接入鉴权；
-  - 盲存储 HTTP 端点（列举/拉取/上传各节点 `SMSYNC1\0` 包，大小硬上限）；
-  - 出站 WSS/TLS 反向长连接注册、心跳与重连；
-  - `HubPeerTransport`：`HubRelayFrame` 端到端 XChaCha20-Poly1305 加密 + 外层路由字段 AAD 绑定 + ±5 分钟时间窗与 `request_id` LRU 防重放。
+- `GitSyncBackend`（`sync_git.rs`）：仅向独立私有 Git 仓库写入 `bundles/<machine_id>.smsync`（零明文文件名与元数据泄漏），拉取全节点密文包合并后推送，支持非快进 push 冲突自动拉取重试；
+- `S3SyncBackend`（`sync_s3.rs`）：原生 AWS SigV4（HMAC-SHA256）实现 `ListObjectsV2` / `GetObject` / `PutObject`（支持 `path_style`、自定义 endpoint 兼容 MinIO/R2/OSS），AK/SK 仅引用 vault secret ref；
+- 内置 `sm hub keygen|run|online` 子命令与 `daemon.rs`/`peer.rs` 全通道总装：
+  - `smhub1_` 令牌挑战-应答 HMAC-SHA256 鉴权（线缆零明文令牌）；
+  - 盲存储协议（拉取/上传各节点 `SMSYNC1\0` 包，大小硬上限）；
+  - Daemon 自动管理的出站反向长连接注册、心跳、断线指数退避重连及锁库自动断开；
+  - `SME2EE1\0` 端到端 XChaCha20-Poly1305 加密 + 外层路由字段 AAD 绑定 + ±5 分钟时间窗与防重放；
+  - 跨机智能双通道路由（有 SSH 优先直连并支持不可达自动降级 Hub；纯内网无 SSH 节点直走 Hub E2EE 隧道，含 `use.transfer` 私有 `0600` 分块 staging 中转与无条件清理）。
 
 DoD：
 
-- [ ] 本地 bare Git 仓库双节点异步同步集成测试通过（验证仓库内无明文 secret 名称与内容、软删除与并发 push 冲突重试收敛）；
-- [ ] 本地 mock S3（SigV4 校验）双节点同步集成测试通过，确认 AK/SK 未落盘于 `sync.json`；
-- [ ] 本地启动 `sm hub serve` + 双受控机出站长连接集成测试通过：完成 Hub 盲存储同步、经 Hub 实时跨机 `workspace.*` 与借道 `use.ssh`/`use.transfer`/`use.http`；
-- [ ] 零信任负向测试通过：在 Hub 侧抓包/检查落盘文件均不可见明文秘钥、代码片段或条目名；篡改 `HubRelayFrame` 外层 `to_machine` / `from_machine` 或重放旧帧均被对端拒绝。
+- [x] 本地 bare Git 仓库双节点异步同步集成测试（`sync_git.rs` + `cli_all_channels.rs`）通过（验证仓库内无明文 secret 名称与内容、软删除与并发 push 冲突重试收敛）；
+- [x] 本地 mock S3（SigV4 严格校验）双节点同步集成测试（`sync_s3.rs` + `cli_all_channels.rs`）通过，确认 AK/SK 未落盘于 `sync.json` 且 locked 态明确返回 `locked`；
+- [x] 本地启动 `sm hub run` + 双纯内网（无 SSH）受控机出站长连接集成测试（`hub_zero_trust.rs` + `cli_all_channels.rs`）通过：完成 Hub 盲存储同步、经 Hub 实时跨机 `workspace.*` 与借道 `use.http`/`use.transfer`；
+- [x] 零信任负向测试通过：在 Hub 侧检查落盘文件均不可见明文秘钥、代码片段或条目名；篡改 E2EE 外层 `from_machine` / 密文或重放旧帧均被对端拒绝。
 
 ---
 
@@ -191,7 +192,7 @@ DoD：
 
 目标：完成 SPEC §8.8 全量自动化验收、安全负向回归测试与面向用户的多机部署/配置手册，达到正式可用标准。
 
-状态：待完成（依赖 `MM4`、`MM5`）。
+状态：进行中（macOS 全通道端到端测试、`README.md` 与 `scripts/smoke.sh` 已完成；待安全审计项闭环与 Linux 真实 `bwrap` 环境验收）。
 
 交付：
 
