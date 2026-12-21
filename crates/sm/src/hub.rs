@@ -1,20 +1,27 @@
 //! Built-in zero-trust central Hub server (`sm hub`), blind ciphertext bundle
-//! storage, challenge-response HMAC authentication, reverse-tunnel peer
-//! registry, and end-to-end encrypted (E2EE) peer RPC client & worker APIs.
+//! storage with retired-machine garbage collection, mutual challenge-response
+//! HMAC authentication (`v2`), full-connection AEAD transport encryption,
+//! reverse-tunnel peer registry, and end-to-end encrypted (E2EE) peer RPC
+//! client & worker APIs.
 //!
 //! # Zero-trust security model
 //! - The Hub server only holds `HubAuthToken` (access control) and stores
 //!   opaque `SMSYNC1\0` sealed bundles on disk (`<data_dir>/bundles/`).
 //! - The Hub server NEVER possesses `cluster_key`, vault master keys, or secret
 //!   plaintext.
-//! - Clients authenticate via challenge-response HMAC-SHA256 (`sm/hub/auth-v1`)
-//!   so `HubAuthToken` is never transmitted in plaintext on the wire.
-//! - Real-time peer RPC frames are end-to-end encrypted (`SME2EE1\0`, HKDF +
+//! - Clients and the Hub perform mutual challenge-response HMAC-SHA256
+//!   authentication (`sm/hub/client-auth-v2` and `sm/hub/server-auth-v2`) with
+//!   independent 32-byte server & client nonces, so `HubAuthToken` is never
+//!   transmitted on the wire and rogue/spoofed Hubs cannot forge `{ ok: true }`.
+//! - Immediately after handshake, both sides derive directional session keys
+//!   (`c2s_key`, `s2c_key`) via RFC 5869 HKDF-SHA256 and wrap every subsequent
+//!   frame in XChaCha20-Poly1305 AEAD bound to `sm/hub/frame-v2:{dir}:{seq}`.
+//! - Real-time peer RPC frames remain end-to-end encrypted (`SME2EE1\0`, HKDF +
 //!   XChaCha20-Poly1305) between managed machines using `cluster_key`, with
 //!   strict AAD binding on `(request_id, from_machine, to_machine, direction)`
 //!   plus an encrypted UTC timestamp window and in-memory replay guard.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -26,26 +33,28 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context};
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
+use sm_core::crypto::{decrypt_entry, encrypt_entry, MasterKey, NONCE_LEN};
 use sm_core::hub_e2ee::{
-    compute_hub_auth_mac_b64, decode_base64, derive_cluster_id, encode_base64,
-    generate_challenge_nonce, new_hub_request_id, now_rfc3339, now_unix_secs, open_e2ee_frame,
-    open_e2ee_frame_with_ts, seal_e2ee_frame, verify_hub_auth_mac, E2eeReplayGuard, HubAuthToken,
-    HUB_CHALLENGE_NONCE_LEN,
+    ct_eq, decode_base64, derive_cluster_id, encode_base64, generate_challenge_nonce, hmac_sha256,
+    new_hub_request_id, now_rfc3339, now_unix_secs, open_e2ee_frame, open_e2ee_frame_with_ts,
+    seal_e2ee_frame, E2eeReplayGuard, HubAuthToken, HUB_CHALLENGE_NONCE_LEN,
 };
 use sm_core::platform::private_fs;
 use sm_core::{
     export_sync_bundle, merge_sync_bundle, open_sync_bundle, seal_sync_bundle, validate_machine_id,
     validate_machine_name, validate_machine_selector, LocalMachineIdentity, MachineStore, SmPaths,
-    SyncMergeSummary, MAX_SYNC_BUNDLE_BYTES, SYNC_ENVELOPE_MAGIC,
+    SyncItemKind, SyncMergeSummary, TombstoneStore, MAX_SYNC_BUNDLE_BYTES, SYNC_ENVELOPE_MAGIC,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time;
+use zeroize::Zeroizing;
 
 /// Wire protocol version spoken by `sm hub`.
-pub const HUB_PROTOCOL_VERSION: u32 = 1;
+pub const HUB_PROTOCOL_VERSION: u32 = 2;
 /// Maximum wire frame size before authentication completes (prevents unauth OOM DoS).
 pub const MAX_AUTH_FRAME_BYTES: usize = 16 * 1024;
 /// Maximum wire frame size after authentication completes.
@@ -66,6 +75,13 @@ pub const DEFAULT_HUB_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 pub const DEFAULT_HUB_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(45);
 
 const DEFAULT_CLUSTER_NAMESPACE: &str = "default";
+const HUB_CLIENT_AUTH_V2_DOMAIN: &[u8] = b"sm/hub/client-auth-v2";
+const HUB_SERVER_AUTH_V2_DOMAIN: &[u8] = b"sm/hub/server-auth-v2";
+const HUB_TRANSPORT_HKDF_INFO_V2: &[u8] = b"sm/hub/transport-session-v2";
+/// Overhead added by `sm_core::crypto::encrypt_entry`: 1B version + 24B XNonce + 16B Poly1305 tag.
+const HUB_ENCRYPTED_FRAME_OVERHEAD: usize = 1 + NONCE_LEN + 16;
+/// Maximum machine IDs accepted in a single `SyncPrune` request.
+const MAX_HUB_PRUNE_BATCH: usize = 1024;
 
 const TUNNEL_CHANNEL_CAPACITY: usize = 64;
 const TUNNEL_BACKOFF_INITIAL: Duration = Duration::from_millis(100);
@@ -221,6 +237,8 @@ pub struct HubAuthFrame {
     /// Non-sensitive derived cluster namespace (`hex(SHA256("sm-cluster-id-v1" || cluster_key))`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_id: Option<String>,
+    /// Fresh 32-byte client CSPRNG nonce (Base64) for mutual authentication and session HKDF.
+    pub client_nonce_b64: String,
     pub mac_b64: String,
 }
 
@@ -232,6 +250,9 @@ pub struct HubAuthResultFrame {
     pub error_code: Option<HubErrorCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Mutual-authentication MAC computed by the Hub server over `(server_nonce, client_nonce, role, machine_id, cluster_namespace)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_mac_b64: Option<String>,
 }
 
 /// Opaque sealed sync bundle returned from Hub blind storage.
@@ -272,6 +293,9 @@ pub enum HubRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exclude_machine_id: Option<String>,
     },
+    SyncPrune {
+        machine_ids: Vec<String>,
+    },
     ListOnline,
     RelayRpc {
         request_id: String,
@@ -295,6 +319,9 @@ pub enum HubResponse {
         peers: Option<Vec<HubOnlinePeer>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         relay: Option<HubRelayResult>,
+    },
+    SyncPruneAck {
+        pruned_machine_ids: Vec<String>,
     },
     Error {
         code: HubErrorCode,
@@ -403,6 +430,523 @@ where
     let frame: T = serde_json::from_slice(&buf)
         .map_err(|e| HubClientError::Protocol(format!("decode hub frame json: {e}")))?;
     Ok(Some(frame))
+}
+
+fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) -> anyhow::Result<()> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| anyhow!("canonical hub auth field exceeds u32 length"))?;
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// Compute the v2 client authentication MAC:
+/// `HMAC-SHA256(hub_token, "sm/hub/client-auth-v2" || LP(server_nonce, client_nonce, role, machine_id, machine_name, platform, cluster_namespace))`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_hub_client_auth_v2_mac(
+    token: &HubAuthToken,
+    server_nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
+    client_nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
+    role: &str,
+    machine_id: &str,
+    machine_name: Option<&str>,
+    platform: Option<&str>,
+    cluster_namespace: &str,
+) -> anyhow::Result<[u8; 32]> {
+    let name_s = machine_name.unwrap_or("");
+    let plat_s = platform.unwrap_or("");
+    let mut buf = Vec::with_capacity(
+        HUB_CLIENT_AUTH_V2_DOMAIN.len()
+            + 28
+            + HUB_CHALLENGE_NONCE_LEN * 2
+            + role.len()
+            + machine_id.len()
+            + name_s.len()
+            + plat_s.len()
+            + cluster_namespace.len(),
+    );
+    buf.extend_from_slice(HUB_CLIENT_AUTH_V2_DOMAIN);
+    push_len_prefixed(&mut buf, server_nonce)?;
+    push_len_prefixed(&mut buf, client_nonce)?;
+    push_len_prefixed(&mut buf, role.as_bytes())?;
+    push_len_prefixed(&mut buf, machine_id.as_bytes())?;
+    push_len_prefixed(&mut buf, name_s.as_bytes())?;
+    push_len_prefixed(&mut buf, plat_s.as_bytes())?;
+    push_len_prefixed(&mut buf, cluster_namespace.as_bytes())?;
+    Ok(hmac_sha256(token.as_bytes(), &buf))
+}
+
+/// Compute the Base64-encoded v2 client authentication MAC.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_hub_client_auth_v2_mac_b64(
+    token: &HubAuthToken,
+    server_nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
+    client_nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
+    role: &str,
+    machine_id: &str,
+    machine_name: Option<&str>,
+    platform: Option<&str>,
+    cluster_namespace: &str,
+) -> anyhow::Result<String> {
+    let mac = compute_hub_client_auth_v2_mac(
+        token,
+        server_nonce,
+        client_nonce,
+        role,
+        machine_id,
+        machine_name,
+        platform,
+        cluster_namespace,
+    )?;
+    Ok(encode_base64(&mac))
+}
+
+/// Constant-time verify a Base64-encoded v2 client authentication MAC.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_hub_client_auth_v2_mac(
+    token: &HubAuthToken,
+    server_nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
+    client_nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
+    role: &str,
+    machine_id: &str,
+    machine_name: Option<&str>,
+    platform: Option<&str>,
+    cluster_namespace: &str,
+    response_b64: &str,
+) -> bool {
+    let Ok(provided) = decode_base64(response_b64) else {
+        return false;
+    };
+    if provided.len() != 32 {
+        return false;
+    }
+    let Ok(expected) = compute_hub_client_auth_v2_mac(
+        token,
+        server_nonce,
+        client_nonce,
+        role,
+        machine_id,
+        machine_name,
+        platform,
+        cluster_namespace,
+    ) else {
+        return false;
+    };
+    ct_eq(&provided, &expected)
+}
+
+/// Compute the v2 server mutual-authentication MAC:
+/// `HMAC-SHA256(hub_token, "sm/hub/server-auth-v2" || LP(server_nonce, client_nonce, role, machine_id, cluster_namespace))`.
+pub fn compute_hub_server_auth_v2_mac(
+    token: &HubAuthToken,
+    server_nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
+    client_nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
+    role: &str,
+    machine_id: &str,
+    cluster_namespace: &str,
+) -> anyhow::Result<[u8; 32]> {
+    let mut buf = Vec::with_capacity(
+        HUB_SERVER_AUTH_V2_DOMAIN.len()
+            + 20
+            + HUB_CHALLENGE_NONCE_LEN * 2
+            + role.len()
+            + machine_id.len()
+            + cluster_namespace.len(),
+    );
+    buf.extend_from_slice(HUB_SERVER_AUTH_V2_DOMAIN);
+    push_len_prefixed(&mut buf, server_nonce)?;
+    push_len_prefixed(&mut buf, client_nonce)?;
+    push_len_prefixed(&mut buf, role.as_bytes())?;
+    push_len_prefixed(&mut buf, machine_id.as_bytes())?;
+    push_len_prefixed(&mut buf, cluster_namespace.as_bytes())?;
+    Ok(hmac_sha256(token.as_bytes(), &buf))
+}
+
+/// Compute the Base64-encoded v2 server mutual-authentication MAC.
+pub fn compute_hub_server_auth_v2_mac_b64(
+    token: &HubAuthToken,
+    server_nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
+    client_nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
+    role: &str,
+    machine_id: &str,
+    cluster_namespace: &str,
+) -> anyhow::Result<String> {
+    let mac = compute_hub_server_auth_v2_mac(
+        token,
+        server_nonce,
+        client_nonce,
+        role,
+        machine_id,
+        cluster_namespace,
+    )?;
+    Ok(encode_base64(&mac))
+}
+
+/// Constant-time verify a Base64-encoded v2 server mutual-authentication MAC.
+pub fn verify_hub_server_auth_v2_mac(
+    token: &HubAuthToken,
+    server_nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
+    client_nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
+    role: &str,
+    machine_id: &str,
+    cluster_namespace: &str,
+    server_mac_b64: &str,
+) -> bool {
+    let Ok(provided) = decode_base64(server_mac_b64) else {
+        return false;
+    };
+    if provided.len() != 32 {
+        return false;
+    }
+    let Ok(expected) = compute_hub_server_auth_v2_mac(
+        token,
+        server_nonce,
+        client_nonce,
+        role,
+        machine_id,
+        cluster_namespace,
+    ) else {
+        return false;
+    };
+    ct_eq(&provided, &expected)
+}
+
+/// RFC 5869 HKDF-SHA256 Extract step using `sm_core::hub_e2ee::hmac_sha256`.
+fn hkdf_sha256_extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<[u8; 32]> {
+    let zero_salt = [0u8; 32];
+    let effective_salt = if salt.is_empty() {
+        &zero_salt[..]
+    } else {
+        salt
+    };
+    Zeroizing::new(hmac_sha256(effective_salt, ikm))
+}
+
+/// RFC 5869 HKDF-SHA256 Expand step using `sm_core::hub_e2ee::hmac_sha256`.
+fn hkdf_sha256_expand(prk: &[u8; 32], info: &[u8], okm: &mut [u8]) -> anyhow::Result<()> {
+    const HASH_LEN: usize = 32;
+    let blocks = okm.len().div_ceil(HASH_LEN);
+    if blocks > 255 {
+        bail!("HKDF-SHA256 output length exceeds 255 * HashLen");
+    }
+    let mut prev = Zeroizing::new([0u8; HASH_LEN]);
+    let mut prev_len = 0usize;
+    let mut input = Zeroizing::new(Vec::with_capacity(HASH_LEN + info.len() + 1));
+    for (idx, chunk) in okm.chunks_mut(HASH_LEN).enumerate() {
+        input.clear();
+        input.extend_from_slice(&prev[..prev_len]);
+        input.extend_from_slice(info);
+        input.push((idx + 1) as u8);
+        let block = hmac_sha256(prk, &input);
+        chunk.copy_from_slice(&block[..chunk.len()]);
+        *prev = block;
+        prev_len = HASH_LEN;
+    }
+    Ok(())
+}
+
+/// Directional transport session keys derived via RFC 5869 HKDF-SHA256 and
+/// automatically zeroized on drop.
+pub struct HubSessionKeys {
+    pub c2s_key: Zeroizing<[u8; 32]>,
+    pub s2c_key: Zeroizing<[u8; 32]>,
+}
+
+/// Derive independent directional session keys `(c2s_key, s2c_key)` from
+/// `(hub_token, server_nonce, client_nonce)` via RFC 5869 HKDF-SHA256 with
+/// `info = b"sm/hub/transport-session-v2"`.
+pub fn derive_hub_session_keys(
+    token: &HubAuthToken,
+    server_nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
+    client_nonce: &[u8; HUB_CHALLENGE_NONCE_LEN],
+) -> HubSessionKeys {
+    let mut salt = [0u8; HUB_CHALLENGE_NONCE_LEN * 2];
+    salt[..HUB_CHALLENGE_NONCE_LEN].copy_from_slice(server_nonce);
+    salt[HUB_CHALLENGE_NONCE_LEN..].copy_from_slice(client_nonce);
+    let prk = hkdf_sha256_extract(&salt, token.as_bytes());
+    let mut okm = Zeroizing::new([0u8; 64]);
+    hkdf_sha256_expand(&prk, HUB_TRANSPORT_HKDF_INFO_V2, &mut *okm)
+        .expect("64-byte HKDF-SHA256 output is always valid");
+    let mut c2s_key = Zeroizing::new([0u8; 32]);
+    let mut s2c_key = Zeroizing::new([0u8; 32]);
+    c2s_key.copy_from_slice(&okm[..32]);
+    s2c_key.copy_from_slice(&okm[32..64]);
+    HubSessionKeys { c2s_key, s2c_key }
+}
+
+/// Endpoint role of an encrypted Hub transport session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HubTransportSide {
+    Client,
+    Server,
+}
+
+async fn write_encrypted_frame_raw<W, T>(
+    writer: &mut W,
+    key: &Zeroizing<[u8; 32]>,
+    dir: &'static str,
+    seq: &mut u64,
+    frame: &T,
+    max_plaintext_len: usize,
+) -> anyhow::Result<()>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let next_seq = seq
+        .checked_add(1)
+        .ok_or_else(|| HubClientError::Protocol("hub transport tx sequence exhausted".into()))?;
+    let plaintext = Zeroizing::new(serde_json::to_vec(frame).context("encode hub frame json")?);
+    if plaintext.is_empty() || plaintext.len() > max_plaintext_len {
+        return Err(HubClientError::PayloadTooLarge(format!(
+            "hub frame size {} exceeds limit {}",
+            plaintext.len(),
+            max_plaintext_len
+        ))
+        .into());
+    }
+    let aad = format!("sm/hub/frame-v2:{dir}:{}", *seq);
+    let mk = MasterKey::from_bytes(**key);
+    let ciphertext = encrypt_entry(&mk, &aad, &plaintext)
+        .map_err(|e| HubClientError::Protocol(format!("encrypt hub transport frame: {e}")))?;
+    let len = u32::try_from(ciphertext.len())
+        .map_err(|_| HubClientError::PayloadTooLarge("hub frame length exceeds u32".into()))?;
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(&ciphertext).await?;
+    writer.flush().await?;
+    *seq = next_seq;
+    Ok(())
+}
+
+async fn read_encrypted_frame_raw<R, T>(
+    reader: &mut R,
+    key: &Zeroizing<[u8; 32]>,
+    dir: &'static str,
+    seq: &mut u64,
+    max_plaintext_len: usize,
+) -> anyhow::Result<Option<T>>
+where
+    R: AsyncRead + Unpin,
+    T: for<'de> Deserialize<'de>,
+{
+    let next_seq = seq
+        .checked_add(1)
+        .ok_or_else(|| HubClientError::Protocol("hub transport rx sequence exhausted".into()))?;
+    let mut len_buf = [0u8; 4];
+    let mut read = 0usize;
+    while read < 4 {
+        let n = reader.read(&mut len_buf[read..]).await?;
+        if n == 0 {
+            if read == 0 {
+                return Ok(None);
+            }
+            return Err(HubClientError::Protocol(
+                "unexpected EOF reading encrypted frame length".into(),
+            )
+            .into());
+        }
+        read += n;
+    }
+
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 {
+        return Err(HubClientError::Protocol("zero-length encrypted hub frame".into()).into());
+    }
+    let max_wire_len = max_plaintext_len.saturating_add(HUB_ENCRYPTED_FRAME_OVERHEAD);
+    if len > max_wire_len {
+        return Err(HubClientError::PayloadTooLarge(format!(
+            "encrypted hub frame length {len} exceeds maximum {max_wire_len}"
+        ))
+        .into());
+    }
+
+    let mut ciphertext = vec![0u8; len];
+    reader.read_exact(&mut ciphertext).await?;
+
+    let aad = format!("sm/hub/frame-v2:{dir}:{}", *seq);
+    let mk = MasterKey::from_bytes(**key);
+    let plaintext = Zeroizing::new(decrypt_entry(&mk, &aad, &ciphertext).map_err(|_| {
+        HubClientError::AuthFailed("hub transport frame AEAD verification failed".into())
+    })?);
+    if plaintext.is_empty() || plaintext.len() > max_plaintext_len {
+        return Err(HubClientError::PayloadTooLarge(format!(
+            "decrypted hub frame size {} exceeds limit {}",
+            plaintext.len(),
+            max_plaintext_len
+        ))
+        .into());
+    }
+
+    *seq = next_seq;
+    let frame: T = serde_json::from_slice(&plaintext)
+        .map_err(|e| HubClientError::Protocol(format!("decode hub frame json: {e}")))?;
+    Ok(Some(frame))
+}
+
+/// Full-connection AEAD-encrypted Hub transport wrapping an authenticated stream.
+///
+/// Every frame is encrypted with XChaCha20-Poly1305 using directional HKDF keys
+/// (`c2s_key` / `s2c_key`) and strictly monotonic sequence numbers bound in AAD
+/// (`sm/hub/frame-v2:{dir}:{seq}`), defeating eavesdropping, tampering, replay,
+/// reordering, and direction reflection.
+pub struct HubEncryptedTransport<S> {
+    stream: S,
+    tx_key: Zeroizing<[u8; 32]>,
+    rx_key: Zeroizing<[u8; 32]>,
+    tx_dir: &'static str,
+    rx_dir: &'static str,
+    tx_seq: u64,
+    rx_seq: u64,
+}
+
+impl<S> HubEncryptedTransport<S> {
+    pub fn new(stream: S, side: HubTransportSide, keys: HubSessionKeys) -> Self {
+        match side {
+            HubTransportSide::Client => Self {
+                stream,
+                tx_key: keys.c2s_key,
+                rx_key: keys.s2c_key,
+                tx_dir: "c2s",
+                rx_dir: "s2c",
+                tx_seq: 0,
+                rx_seq: 0,
+            },
+            HubTransportSide::Server => Self {
+                stream,
+                tx_key: keys.s2c_key,
+                rx_key: keys.c2s_key,
+                tx_dir: "s2c",
+                rx_dir: "c2s",
+                tx_seq: 0,
+                rx_seq: 0,
+            },
+        }
+    }
+}
+
+impl<S> HubEncryptedTransport<S>
+where
+    S: AsyncWrite + Unpin,
+{
+    pub async fn write_frame<T: Serialize>(
+        &mut self,
+        frame: &T,
+        max_plaintext_len: usize,
+    ) -> anyhow::Result<()> {
+        write_encrypted_frame_raw(
+            &mut self.stream,
+            &self.tx_key,
+            self.tx_dir,
+            &mut self.tx_seq,
+            frame,
+            max_plaintext_len,
+        )
+        .await
+    }
+}
+
+impl<S> HubEncryptedTransport<S>
+where
+    S: AsyncRead + Unpin,
+{
+    pub async fn read_frame<T: for<'de> Deserialize<'de>>(
+        &mut self,
+        max_plaintext_len: usize,
+    ) -> anyhow::Result<Option<T>> {
+        read_encrypted_frame_raw(
+            &mut self.stream,
+            &self.rx_key,
+            self.rx_dir,
+            &mut self.rx_seq,
+            max_plaintext_len,
+        )
+        .await
+    }
+}
+
+/// Read half of a split [`HubEncryptedTransport<TcpStream>`].
+pub struct HubEncryptedReader<R> {
+    reader: R,
+    rx_key: Zeroizing<[u8; 32]>,
+    rx_dir: &'static str,
+    rx_seq: u64,
+}
+
+impl<R> HubEncryptedReader<R>
+where
+    R: AsyncRead + Unpin,
+{
+    pub async fn read_frame<T: for<'de> Deserialize<'de>>(
+        &mut self,
+        max_plaintext_len: usize,
+    ) -> anyhow::Result<Option<T>> {
+        read_encrypted_frame_raw(
+            &mut self.reader,
+            &self.rx_key,
+            self.rx_dir,
+            &mut self.rx_seq,
+            max_plaintext_len,
+        )
+        .await
+    }
+}
+
+/// Write half of a split [`HubEncryptedTransport<TcpStream>`].
+pub struct HubEncryptedWriter<W> {
+    writer: W,
+    tx_key: Zeroizing<[u8; 32]>,
+    tx_dir: &'static str,
+    tx_seq: u64,
+}
+
+impl<W> HubEncryptedWriter<W>
+where
+    W: AsyncWrite + Unpin,
+{
+    pub async fn write_frame<T: Serialize>(
+        &mut self,
+        frame: &T,
+        max_plaintext_len: usize,
+    ) -> anyhow::Result<()> {
+        write_encrypted_frame_raw(
+            &mut self.writer,
+            &self.tx_key,
+            self.tx_dir,
+            &mut self.tx_seq,
+            frame,
+            max_plaintext_len,
+        )
+        .await
+    }
+
+    pub async fn shutdown(&mut self) -> std::io::Result<()> {
+        self.writer.shutdown().await
+    }
+}
+
+impl HubEncryptedTransport<TcpStream> {
+    pub fn into_split(
+        self,
+    ) -> (
+        HubEncryptedReader<OwnedReadHalf>,
+        HubEncryptedWriter<OwnedWriteHalf>,
+    ) {
+        let (reader, writer) = self.stream.into_split();
+        (
+            HubEncryptedReader {
+                reader,
+                rx_key: self.rx_key,
+                rx_dir: self.rx_dir,
+                rx_seq: self.rx_seq,
+            },
+            HubEncryptedWriter {
+                writer,
+                tx_key: self.tx_key,
+                tx_dir: self.tx_dir,
+                tx_seq: self.tx_seq,
+            },
+        )
+    }
 }
 
 /// Configuration for running an embedded [`HubServer`].
@@ -560,6 +1104,13 @@ impl TunnelRegistry {
             pending: Arc::clone(&peer.pending),
         })
     }
+
+    fn online_ids(&self, cluster_id: &str) -> HashSet<String> {
+        let Some(cluster) = self.by_cluster.get(cluster_id) else {
+            return HashSet::new();
+        };
+        cluster.peers_by_id.keys().cloned().collect()
+    }
 }
 
 struct HubState {
@@ -710,6 +1261,66 @@ impl HubState {
         .map_err(|e| (HubErrorCode::Internal, format!("storage task failed: {e}")))?
         .map_err(|e| (HubErrorCode::Internal, format!("bundle read failed: {e}")))
     }
+
+    async fn prune_bundles(
+        &self,
+        cluster_id: &str,
+        auth_machine_id: &str,
+        machine_ids: &[String],
+    ) -> Result<Vec<String>, (HubErrorCode, String)> {
+        if machine_ids.len() > MAX_HUB_PRUNE_BATCH {
+            return Err((
+                HubErrorCode::InvalidRequest,
+                format!("sync_prune accepts at most {MAX_HUB_PRUNE_BATCH} machine_ids"),
+            ));
+        }
+
+        let mut candidates = BTreeSet::new();
+        for id in machine_ids {
+            if validate_machine_id(id).is_err() {
+                return Err((HubErrorCode::InvalidRequest, "invalid machine_id".into()));
+            }
+            if id != auth_machine_id {
+                candidates.insert(id.clone());
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let _guard = self.storage_lock.lock().await;
+        let online_ids = self.registry.lock().await.online_ids(cluster_id);
+        let eligible: Vec<String> = candidates
+            .into_iter()
+            .filter(|id| !online_ids.contains(id))
+            .collect();
+        if eligible.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let bundles_dir = self.cluster_bundles_dir(cluster_id);
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<String>> {
+            if !bundles_dir.is_dir() {
+                return Ok(Vec::new());
+            }
+            let mut pruned = Vec::new();
+            for id in eligible {
+                let path = bundles_dir.join(format!("{id}.smsync"));
+                match fs::symlink_metadata(&path) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err.into()),
+                }
+                private_fs().validate_private_regular_file(&path)?;
+                private_fs().remove_private(&path)?;
+                pruned.push(id);
+            }
+            Ok(pruned)
+        })
+        .await
+        .map_err(|e| (HubErrorCode::Internal, format!("storage task failed: {e}")))?
+        .map_err(|e| (HubErrorCode::Internal, format!("bundle prune failed: {e}")))
+    }
 }
 
 /// Zero-trust central Hub server bound to a TCP listener.
@@ -857,16 +1468,16 @@ async fn handle_hub_connection(
 ) -> anyhow::Result<()> {
     let _ = stream.set_nodelay(true);
 
-    // 1. Send challenge nonce.
-    let nonce = generate_challenge_nonce();
+    // 1. Send server challenge nonce (plaintext handshake frame 1).
+    let server_nonce = generate_challenge_nonce();
     let challenge = HubChallengeFrame {
         version: HUB_PROTOCOL_VERSION,
-        nonce_b64: encode_base64(&nonce),
+        nonce_b64: encode_base64(&server_nonce),
         server_time: now_unix_secs(),
     };
     write_frame(&mut stream, &challenge, MAX_AUTH_FRAME_BYTES).await?;
 
-    // 2. Receive auth response within strict handshake timeout and frame limit.
+    // 2. Receive client auth frame within strict handshake timeout and frame limit (frame 2).
     let auth_opt: Option<HubAuthFrame> = tokio::select! {
         changed = shutdown_rx.changed() => {
             let _ = changed;
@@ -887,6 +1498,7 @@ async fn handle_hub_connection(
                 ok: false,
                 error_code: Some(HubErrorCode::InvalidRequest),
                 error: Some(format!("unsupported protocol version {}", auth.version)),
+                server_mac_b64: None,
             },
             MAX_AUTH_FRAME_BYTES,
         )
@@ -900,6 +1512,7 @@ async fn handle_hub_connection(
                 ok: false,
                 error_code: Some(HubErrorCode::InvalidRequest),
                 error: Some("invalid machine_id".into()),
+                server_mac_b64: None,
             },
             MAX_AUTH_FRAME_BYTES,
         )
@@ -916,6 +1529,7 @@ async fn handle_hub_connection(
                     ok: false,
                     error_code: Some(HubErrorCode::InvalidRequest),
                     error: Some(msg.into()),
+                    server_mac_b64: None,
                 },
                 MAX_AUTH_FRAME_BYTES,
             )
@@ -924,14 +1538,37 @@ async fn handle_hub_connection(
         }
     };
 
-    if !verify_hub_auth_mac(
+    let client_nonce = match decode_base64(&auth.client_nonce_b64) {
+        Ok(bytes) if bytes.len() == HUB_CHALLENGE_NONCE_LEN => {
+            let mut arr = [0u8; HUB_CHALLENGE_NONCE_LEN];
+            arr.copy_from_slice(&bytes);
+            arr
+        }
+        _ => {
+            let _ = write_frame(
+                &mut stream,
+                &HubAuthResultFrame {
+                    ok: false,
+                    error_code: Some(HubErrorCode::InvalidRequest),
+                    error: Some("invalid client_nonce_b64".into()),
+                    server_mac_b64: None,
+                },
+                MAX_AUTH_FRAME_BYTES,
+            )
+            .await;
+            return Ok(());
+        }
+    };
+
+    if !verify_hub_client_auth_v2_mac(
         &state.token,
-        &nonce,
+        &server_nonce,
+        &client_nonce,
         auth.role.as_str(),
         &auth.machine_id,
         auth.machine_name.as_deref(),
         auth.platform.as_deref(),
-        auth.cluster_id.as_deref(),
+        &cluster_namespace,
         &auth.mac_b64,
     ) {
         let _ = write_frame(
@@ -940,6 +1577,7 @@ async fn handle_hub_connection(
                 ok: false,
                 error_code: Some(HubErrorCode::AuthFailed),
                 error: Some("invalid hub authentication MAC".into()),
+                server_mac_b64: None,
             },
             MAX_AUTH_FRAME_BYTES,
         )
@@ -965,6 +1603,7 @@ async fn handle_hub_connection(
                     ok: false,
                     error_code: Some(HubErrorCode::InvalidRequest),
                     error: Some("tunnel role requires valid machine_name and platform".into()),
+                    server_mac_b64: None,
                 },
                 MAX_AUTH_FRAME_BYTES,
             )
@@ -972,6 +1611,17 @@ async fn handle_hub_connection(
             return Ok(());
         }
     }
+
+    // 3. Compute server mutual-auth MAC and derive session AEAD keys.
+    let server_mac_b64 = compute_hub_server_auth_v2_mac_b64(
+        &state.token,
+        &server_nonce,
+        &client_nonce,
+        auth.role.as_str(),
+        &auth.machine_id,
+        &cluster_namespace,
+    )?;
+    let session_keys = derive_hub_session_keys(&state.token, &server_nonce, &client_nonce);
 
     match auth.role {
         HubClientRole::Client => {
@@ -981,12 +1631,15 @@ async fn handle_hub_connection(
                     ok: true,
                     error_code: None,
                     error: None,
+                    server_mac_b64: Some(server_mac_b64),
                 },
                 MAX_AUTH_FRAME_BYTES,
             )
             .await?;
+            let transport =
+                HubEncryptedTransport::new(stream, HubTransportSide::Server, session_keys);
             handle_client_session(
-                stream,
+                transport,
                 state,
                 cluster_namespace,
                 auth.machine_id,
@@ -999,6 +1652,8 @@ async fn handle_hub_connection(
             let platform = auth.platform.unwrap_or_else(|| "unknown".into());
             handle_tunnel_session(
                 stream,
+                session_keys,
+                server_mac_b64,
                 state,
                 cluster_namespace,
                 auth.machine_id,
@@ -1012,7 +1667,7 @@ async fn handle_hub_connection(
 }
 
 async fn handle_client_session(
-    mut stream: TcpStream,
+    mut transport: HubEncryptedTransport<TcpStream>,
     state: Arc<HubState>,
     cluster_id: String,
     auth_machine_id: String,
@@ -1027,23 +1682,33 @@ async fn handle_client_session(
                 }
                 continue;
             }
-            res = time::timeout(idle_timeout, read_frame(&mut stream, MAX_HUB_FRAME_BYTES)) => {
+            res = time::timeout(idle_timeout, transport.read_frame(MAX_HUB_FRAME_BYTES)) => {
                 match res {
                     Ok(Ok(frame)) => frame,
                     Ok(Err(err)) => {
+                        if matches!(
+                            err.downcast_ref::<HubClientError>(),
+                            Some(HubClientError::AuthFailed(_))
+                        ) {
+                            tracing::warn!(
+                                machine_id = %auth_machine_id,
+                                "hub transport AEAD authentication failed; closing connection"
+                            );
+                            break;
+                        }
                         let code = match err.downcast_ref::<HubClientError>() {
                             Some(HubClientError::PayloadTooLarge(_)) => HubErrorCode::PayloadTooLarge,
                             _ => HubErrorCode::InvalidRequest,
                         };
-                        let _ = write_frame(
-                            &mut stream,
-                            &HubResponse::Error {
-                                code,
-                                message: err.to_string(),
-                            },
-                            MAX_HUB_FRAME_BYTES,
-                        )
-                        .await;
+                        let _ = transport
+                            .write_frame(
+                                &HubResponse::Error {
+                                    code,
+                                    message: err.to_string(),
+                                },
+                                MAX_HUB_FRAME_BYTES,
+                            )
+                            .await;
                         break;
                     }
                     Err(_) => {
@@ -1100,6 +1765,15 @@ async fn handle_client_session(
                     Err((code, message)) => HubResponse::Error { code, message },
                 }
             }
+            HubRequest::SyncPrune { machine_ids } => {
+                match state
+                    .prune_bundles(&cluster_id, &auth_machine_id, &machine_ids)
+                    .await
+                {
+                    Ok(pruned_machine_ids) => HubResponse::SyncPruneAck { pruned_machine_ids },
+                    Err((code, message)) => HubResponse::Error { code, message },
+                }
+            }
             HubRequest::ListOnline => {
                 let peers = state.registry.lock().await.list_online(&cluster_id);
                 HubResponse::Ok {
@@ -1129,7 +1803,7 @@ async fn handle_client_session(
             }
         };
 
-        write_frame(&mut stream, &resp, MAX_HUB_FRAME_BYTES).await?;
+        transport.write_frame(&resp, MAX_HUB_FRAME_BYTES).await?;
     }
     Ok(())
 }
@@ -1241,8 +1915,11 @@ async fn handle_relay_rpc(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_tunnel_session(
     mut stream: TcpStream,
+    session_keys: HubSessionKeys,
+    server_mac_b64: String,
     state: Arc<HubState>,
     cluster_id: String,
     machine_id: String,
@@ -1280,6 +1957,7 @@ async fn handle_tunnel_session(
             ok: true,
             error_code: None,
             error: None,
+            server_mac_b64: Some(server_mac_b64),
         },
         MAX_AUTH_FRAME_BYTES,
     )
@@ -1293,7 +1971,8 @@ async fn handle_tunnel_session(
         return Err(err);
     }
 
-    let (mut reader, mut writer) = stream.into_split();
+    let (mut reader, mut writer) =
+        HubEncryptedTransport::new(stream, HubTransportSide::Server, session_keys).into_split();
 
     tracing::info!(machine_id = %machine_id, machine_name = %machine_name, conn_id, "hub tunnel registered");
 
@@ -1319,7 +1998,7 @@ async fn handle_tunnel_session(
                     }
                 }
                 _ = ping_ticker.tick() => {
-                    if write_frame(&mut writer, &HubToTunnelFrame::Ping { ts: now_unix_secs() }, MAX_HUB_FRAME_BYTES).await.is_err() {
+                    if writer.write_frame(&HubToTunnelFrame::Ping { ts: now_unix_secs() }, MAX_HUB_FRAME_BYTES).await.is_err() {
                         break;
                     }
                 }
@@ -1327,7 +2006,7 @@ async fn handle_tunnel_session(
                     let Some(frame) = maybe_frame else {
                         break;
                     };
-                    if write_frame(&mut writer, &frame, MAX_HUB_FRAME_BYTES).await.is_err() {
+                    if writer.write_frame(&frame, MAX_HUB_FRAME_BYTES).await.is_err() {
                         break;
                     }
                 }
@@ -1351,7 +2030,7 @@ async fn handle_tunnel_session(
                 }
                 continue;
             }
-            res = time::timeout(keepalive_timeout, read_frame::<_, TunnelToHubFrame>(&mut reader, MAX_HUB_FRAME_BYTES)) => {
+            res = time::timeout(keepalive_timeout, reader.read_frame::<TunnelToHubFrame>(MAX_HUB_FRAME_BYTES)) => {
                 res
             }
         };
@@ -1406,7 +2085,8 @@ async fn handle_tunnel_session(
     Ok(())
 }
 
-/// Connect to the Hub TCP endpoint and complete challenge-response HMAC authentication.
+/// Connect to the Hub TCP endpoint, complete v2 mutual challenge-response HMAC
+/// authentication, and upgrade the stream into an AEAD-encrypted session.
 async fn connect_and_authenticate(
     hub_addr: &str,
     hub_token: &HubAuthToken,
@@ -1415,8 +2095,10 @@ async fn connect_and_authenticate(
     machine_name: Option<&str>,
     platform: Option<&str>,
     cluster_id: Option<&str>,
-) -> anyhow::Result<TcpStream> {
+) -> anyhow::Result<HubEncryptedTransport<TcpStream>> {
     validate_machine_id(machine_id).map_err(|e| anyhow!("invalid machine_id: {e}"))?;
+    let cluster_namespace = validate_cluster_namespace(cluster_id)
+        .map_err(|msg| HubClientError::InvalidRequest(msg.into()))?;
     let addr = parse_hub_addr(hub_addr)?;
     let mut stream = TcpStream::connect(&addr)
         .await
@@ -1438,24 +2120,26 @@ async fn connect_and_authenticate(
         ))
         .into());
     }
-    let nonce_vec = decode_base64(&challenge.nonce_b64)
+    let server_nonce_vec = decode_base64(&challenge.nonce_b64)
         .map_err(|_| HubClientError::Protocol("invalid base64 challenge nonce".into()))?;
-    if nonce_vec.len() != HUB_CHALLENGE_NONCE_LEN {
+    if server_nonce_vec.len() != HUB_CHALLENGE_NONCE_LEN {
         return Err(HubClientError::Protocol("invalid challenge nonce length".into()).into());
     }
-    let mut nonce = [0u8; HUB_CHALLENGE_NONCE_LEN];
-    nonce.copy_from_slice(&nonce_vec);
+    let mut server_nonce = [0u8; HUB_CHALLENGE_NONCE_LEN];
+    server_nonce.copy_from_slice(&server_nonce_vec);
 
-    let mac_b64 = compute_hub_auth_mac_b64(
+    let client_nonce = generate_challenge_nonce();
+    let mac_b64 = compute_hub_client_auth_v2_mac_b64(
         hub_token,
-        &nonce,
+        &server_nonce,
+        &client_nonce,
         role.as_str(),
         machine_id,
         machine_name,
         platform,
-        cluster_id,
+        &cluster_namespace,
     )
-    .map_err(|e| anyhow!("compute hub auth MAC: {e}"))?;
+    .map_err(|e| anyhow!("compute hub client auth MAC: {e}"))?;
 
     let auth = HubAuthFrame {
         version: HUB_PROTOCOL_VERSION,
@@ -1464,6 +2148,7 @@ async fn connect_and_authenticate(
         machine_name: machine_name.map(str::to_string),
         platform: platform.map(str::to_string),
         cluster_id: cluster_id.map(str::to_string),
+        client_nonce_b64: encode_base64(&client_nonce),
         mac_b64,
     };
     write_frame(&mut stream, &auth, MAX_AUTH_FRAME_BYTES).await?;
@@ -1484,16 +2169,40 @@ async fn connect_and_authenticate(
         return Err(HubClientError::from_wire(code, msg).into());
     }
 
-    Ok(stream)
+    let Some(server_mac_b64) = result.server_mac_b64.as_deref() else {
+        return Err(
+            HubClientError::AuthFailed("hub server failed mutual authentication".into()).into(),
+        );
+    };
+    if !verify_hub_server_auth_v2_mac(
+        hub_token,
+        &server_nonce,
+        &client_nonce,
+        role.as_str(),
+        machine_id,
+        &cluster_namespace,
+        server_mac_b64,
+    ) {
+        return Err(
+            HubClientError::AuthFailed("hub server failed mutual authentication".into()).into(),
+        );
+    }
+
+    let session_keys = derive_hub_session_keys(hub_token, &server_nonce, &client_nonce);
+    Ok(HubEncryptedTransport::new(
+        stream,
+        HubTransportSide::Client,
+        session_keys,
+    ))
 }
 
 async fn send_client_request(
-    stream: &mut TcpStream,
+    transport: &mut HubEncryptedTransport<TcpStream>,
     req: &HubRequest,
     timeout: Duration,
 ) -> anyhow::Result<HubResponse> {
-    write_frame(stream, req, MAX_HUB_FRAME_BYTES).await?;
-    let resp = time::timeout(timeout, read_frame(stream, MAX_HUB_FRAME_BYTES))
+    transport.write_frame(req, MAX_HUB_FRAME_BYTES).await?;
+    let resp = time::timeout(timeout, transport.read_frame(MAX_HUB_FRAME_BYTES))
         .await
         .map_err(|_| HubClientError::RelayTimeout("timed out waiting for hub response".into()))??
         .ok_or_else(|| HubClientError::Protocol("hub closed connection before response".into()))?;
@@ -1506,6 +2215,8 @@ pub struct HubSyncReport {
     pub pulled_peers: usize,
     pub merged: SyncMergeSummary,
     pub pushed_bytes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pruned_bundles: Vec<String>,
 }
 
 fn accumulate_merge_summary(total: &mut SyncMergeSummary, delta: &SyncMergeSummary) {
@@ -1524,7 +2235,8 @@ fn accumulate_merge_summary(total: &mut SyncMergeSummary, delta: &SyncMergeSumma
 /// Synchronize the local vault with the Hub blind storage:
 /// 1. Pull all other nodes' sealed `SMSYNC1\0` bundles from the Hub;
 /// 2. Open each bundle locally with `cluster_key` and merge deterministically;
-/// 3. Export the converged local vault, seal with `cluster_key`, and push back.
+/// 3. Export the converged local vault, seal with `cluster_key`, and push back;
+/// 4. Garbage-collect zombie bundles belonging to retired/deleted machines.
 ///
 /// Works whether the local vault is locked or unlocked.
 pub async fn sync_via_hub(
@@ -1539,7 +2251,7 @@ pub async fn sync_via_hub(
         .context("decode cluster_key for hub sync")?;
     let cluster_id = derive_cluster_id(&cluster_key);
 
-    let mut stream = connect_and_authenticate(
+    let mut transport = connect_and_authenticate(
         hub_addr,
         hub_token,
         HubClientRole::Client,
@@ -1551,7 +2263,7 @@ pub async fn sync_via_hub(
     .await?;
 
     let pull_resp = send_client_request(
-        &mut stream,
+        &mut transport,
         &HubRequest::SyncPullAll {
             exclude_machine_id: Some(local_identity.machine_id.clone()),
         },
@@ -1564,7 +2276,18 @@ pub async fn sync_via_hub(
         HubResponse::Error { code, message } => {
             return Err(HubClientError::from_wire(code, message).into());
         }
+        HubResponse::SyncPruneAck { .. } => {
+            return Err(HubClientError::Protocol(
+                "unexpected sync_prune_ack response to sync_pull_all".into(),
+            )
+            .into());
+        }
     };
+
+    let remote_machine_ids: Vec<String> = remote_bundles
+        .iter()
+        .map(|item| item.machine_id.clone())
+        .collect();
 
     let mut report = HubSyncReport::default();
     for item in remote_bundles {
@@ -1585,7 +2308,7 @@ pub async fn sync_via_hub(
     let sealed_bundle_b64 = encode_base64(&sealed_local);
 
     let put_resp = send_client_request(
-        &mut stream,
+        &mut transport,
         &HubRequest::SyncPut {
             machine_id: local_identity.machine_id.clone(),
             sealed_bundle_b64,
@@ -1597,12 +2320,72 @@ pub async fn sync_via_hub(
     match put_resp {
         HubResponse::Ok { .. } => {
             report.pushed_bytes = pushed_bytes;
-            Ok(report)
         }
         HubResponse::Error { code, message } => {
-            Err(HubClientError::from_wire(code, message).into())
+            return Err(HubClientError::from_wire(code, message).into());
+        }
+        HubResponse::SyncPruneAck { .. } => {
+            return Err(HubClientError::Protocol(
+                "unexpected sync_prune_ack response to sync_put".into(),
+            )
+            .into());
         }
     }
+
+    // Automatic GC of zombie bundles for retired/deleted machines:
+    // Collect local `SyncItemKind::Machine` tombstones excluding still-live
+    // machines (and self), intersect with the remote bundles we just pulled,
+    // and ask the Hub to securely delete them if offline.
+    if !remote_machine_ids.is_empty() {
+        let tombstones = TombstoneStore::new(paths.clone())
+            .list()
+            .context("load tombstones for hub zombie bundle GC")?;
+        let live_machines: HashSet<String> = MachineStore::new(paths.clone())
+            .list()
+            .context("load machine store for hub zombie bundle GC")?
+            .into_iter()
+            .map(|m| m.machine_id)
+            .collect();
+        let retired_ids: HashSet<String> = tombstones
+            .into_iter()
+            .filter(|t| t.kind == SyncItemKind::Machine)
+            .map(|t| t.id)
+            .filter(|id| id != &local_identity.machine_id && !live_machines.contains(id))
+            .collect();
+        let stale_remote_ids: Vec<String> = remote_machine_ids
+            .into_iter()
+            .filter(|id| retired_ids.contains(id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        for chunk in stale_remote_ids.chunks(MAX_HUB_PRUNE_BATCH) {
+            let prune_resp = send_client_request(
+                &mut transport,
+                &HubRequest::SyncPrune {
+                    machine_ids: chunk.to_vec(),
+                },
+                Duration::from_secs(30),
+            )
+            .await?;
+            match prune_resp {
+                HubResponse::SyncPruneAck { pruned_machine_ids } => {
+                    report.pruned_bundles.extend(pruned_machine_ids);
+                }
+                HubResponse::Error { code, message } => {
+                    return Err(HubClientError::from_wire(code, message).into());
+                }
+                HubResponse::Ok { .. } => {
+                    return Err(HubClientError::Protocol(
+                        "unexpected hub ok response to sync_prune".into(),
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+
+    Ok(report)
 }
 
 /// Query the Hub for managed machines currently online via reverse tunnel.
@@ -1612,7 +2395,7 @@ pub async fn hub_list_online(
     local_machine_id: &str,
     cluster_id: Option<&str>,
 ) -> anyhow::Result<Vec<HubOnlinePeer>> {
-    let mut stream = connect_and_authenticate(
+    let mut transport = connect_and_authenticate(
         hub_addr,
         hub_token,
         HubClientRole::Client,
@@ -1624,7 +2407,7 @@ pub async fn hub_list_online(
     .await?;
 
     let resp = send_client_request(
-        &mut stream,
+        &mut transport,
         &HubRequest::ListOnline,
         Duration::from_secs(15),
     )
@@ -1634,6 +2417,10 @@ pub async fn hub_list_online(
         HubResponse::Error { code, message } => {
             Err(HubClientError::from_wire(code, message).into())
         }
+        HubResponse::SyncPruneAck { .. } => Err(HubClientError::Protocol(
+            "unexpected sync_prune_ack response to list_online".into(),
+        )
+        .into()),
     }
 }
 
@@ -1667,7 +2454,7 @@ pub async fn call_peer_via_hub(
         .context("decode cluster_key for hub peer call")?;
     let cluster_id = derive_cluster_id(&cluster_key);
 
-    let mut stream = connect_and_authenticate(
+    let mut transport = connect_and_authenticate(
         hub_addr,
         hub_token,
         HubClientRole::Client,
@@ -1698,7 +2485,7 @@ pub async fn call_peer_via_hub(
     let client_wait = Duration::from_millis(effective_timeout_ms.saturating_add(5_000));
 
     let resp = send_client_request(
-        &mut stream,
+        &mut transport,
         &HubRequest::RelayRpc {
             request_id: request_id.clone(),
             from_machine_id: local_identity.machine_id.clone(),
@@ -1721,6 +2508,12 @@ pub async fn call_peer_via_hub(
         }
         HubResponse::Error { code, message } => {
             return Err(HubClientError::from_wire(code, message).into());
+        }
+        HubResponse::SyncPruneAck { .. } => {
+            return Err(HubClientError::Protocol(
+                "unexpected sync_prune_ack response to relay_rpc".into(),
+            )
+            .into());
         }
     };
 
@@ -1947,14 +2740,14 @@ async fn run_tunnel_worker_loop(
 }
 
 async fn run_single_tunnel_connection(
-    stream: TcpStream,
+    transport: HubEncryptedTransport<TcpStream>,
     local_identity: &LocalMachineIdentity,
     cluster_key: Arc<zeroize::Zeroizing<[u8; 32]>>,
     replay_guard: Arc<Mutex<E2eeReplayGuard>>,
     handler: HubTunnelHandler,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let (mut reader, mut writer) = stream.into_split();
+    let (mut reader, mut writer) = transport.into_split();
     let (out_tx, mut out_rx) = mpsc::channel::<TunnelToHubFrame>(TUNNEL_CHANNEL_CAPACITY);
     let (conn_cancel_tx, mut conn_cancel_rx) = watch::channel(false);
 
@@ -1977,7 +2770,7 @@ async fn run_single_tunnel_connection(
                     }
                 }
                 _ = ping_ticker.tick() => {
-                    if write_frame(&mut writer, &TunnelToHubFrame::Ping { ts: now_unix_secs() }, MAX_HUB_FRAME_BYTES).await.is_err() {
+                    if writer.write_frame(&TunnelToHubFrame::Ping { ts: now_unix_secs() }, MAX_HUB_FRAME_BYTES).await.is_err() {
                         break;
                     }
                 }
@@ -1985,7 +2778,7 @@ async fn run_single_tunnel_connection(
                     let Some(frame) = maybe_frame else {
                         break;
                     };
-                    if write_frame(&mut writer, &frame, MAX_HUB_FRAME_BYTES).await.is_err() {
+                    if writer.write_frame(&frame, MAX_HUB_FRAME_BYTES).await.is_err() {
                         break;
                     }
                 }
@@ -2004,7 +2797,7 @@ async fn run_single_tunnel_connection(
             }
             res = time::timeout(
                 DEFAULT_HUB_KEEPALIVE_TIMEOUT,
-                read_frame::<_, HubToTunnelFrame>(&mut reader, MAX_HUB_FRAME_BYTES),
+                reader.read_frame::<HubToTunnelFrame>(MAX_HUB_FRAME_BYTES),
             ) => res,
         };
 
@@ -2143,4 +2936,209 @@ async fn run_single_tunnel_connection(
     drop(out_tx);
     let _ = writer_task.await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_hex(s: &str) -> Vec<u8> {
+        assert_eq!(s.len() % 2, 0);
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn rfc5869_hkdf_sha256_test_case_1() {
+        // RFC 5869 Appendix A.1 Test Case 1
+        let ikm = [0x0bu8; 22];
+        let salt = decode_hex("000102030405060708090a0b0c");
+        let info = decode_hex("f0f1f2f3f4f5f6f7f8f9");
+        let expected_prk =
+            decode_hex("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
+        let expected_okm = decode_hex(
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+        );
+
+        let prk = hkdf_sha256_extract(&salt, &ikm);
+        assert_eq!(prk.as_slice(), expected_prk.as_slice());
+
+        let mut okm = vec![0u8; 42];
+        hkdf_sha256_expand(&prk, &info, &mut okm).unwrap();
+        assert_eq!(okm, expected_okm);
+    }
+
+    #[test]
+    fn derive_session_keys_produces_distinct_directional_keys() {
+        let token = HubAuthToken::generate();
+        let server_nonce = generate_challenge_nonce();
+        let client_nonce = generate_challenge_nonce();
+        let k1 = derive_hub_session_keys(&token, &server_nonce, &client_nonce);
+        let k2 = derive_hub_session_keys(&token, &server_nonce, &client_nonce);
+        assert_eq!(*k1.c2s_key, *k2.c2s_key);
+        assert_eq!(*k1.s2c_key, *k2.s2c_key);
+        assert_ne!(*k1.c2s_key, *k1.s2c_key);
+
+        let mut other_nonce = client_nonce;
+        other_nonce[0] ^= 0x01;
+        let k3 = derive_hub_session_keys(&token, &server_nonce, &other_nonce);
+        assert_ne!(*k1.c2s_key, *k3.c2s_key);
+        assert_ne!(*k1.s2c_key, *k3.s2c_key);
+    }
+
+    #[tokio::test]
+    async fn encrypted_transport_blocks_replay_reordering_tamper_and_reflection() {
+        let token = HubAuthToken::generate();
+        let server_nonce = generate_challenge_nonce();
+        let client_nonce = generate_challenge_nonce();
+
+        // 1. Normal multi-frame bidirectional exchange succeeds.
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+        let mut client = HubEncryptedTransport::new(
+            c_io,
+            HubTransportSide::Client,
+            derive_hub_session_keys(&token, &server_nonce, &client_nonce),
+        );
+        let mut server = HubEncryptedTransport::new(
+            s_io,
+            HubTransportSide::Server,
+            derive_hub_session_keys(&token, &server_nonce, &client_nonce),
+        );
+
+        client
+            .write_frame(&HubRequest::Ping, MAX_HUB_FRAME_BYTES)
+            .await
+            .unwrap();
+        client
+            .write_frame(&HubRequest::ListOnline, MAX_HUB_FRAME_BYTES)
+            .await
+            .unwrap();
+        let r0: HubRequest = server
+            .read_frame(MAX_HUB_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(r0, HubRequest::Ping));
+        let r1: HubRequest = server
+            .read_frame(MAX_HUB_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(r1, HubRequest::ListOnline));
+
+        // 2. Capture two raw wire frames from client (seq 0 and seq 1) to test replay, reorder, reflection, and tamper.
+        let mut wire_buf = Vec::new();
+        let mut c_seq = 0u64;
+        let keys = derive_hub_session_keys(&token, &server_nonce, &client_nonce);
+        write_encrypted_frame_raw(
+            &mut wire_buf,
+            &keys.c2s_key,
+            "c2s",
+            &mut c_seq,
+            &HubRequest::Ping,
+            MAX_HUB_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+        let frame0 = wire_buf.clone();
+        wire_buf.clear();
+        write_encrypted_frame_raw(
+            &mut wire_buf,
+            &keys.c2s_key,
+            "c2s",
+            &mut c_seq,
+            &HubRequest::ListOnline,
+            MAX_HUB_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+        let frame1 = wire_buf;
+
+        // 2a. Replay frame0 after frame0 was already consumed (rx_seq expects 1, frame0 used 0).
+        let mut replay_input = Vec::new();
+        replay_input.extend_from_slice(&frame0);
+        replay_input.extend_from_slice(&frame0);
+        let mut cursor = std::io::Cursor::new(replay_input);
+        let mut rx_seq = 0u64;
+        let ok0: HubRequest = read_encrypted_frame_raw(
+            &mut cursor,
+            &keys.c2s_key,
+            "c2s",
+            &mut rx_seq,
+            MAX_HUB_FRAME_BYTES,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(ok0, HubRequest::Ping));
+        let replay_err = read_encrypted_frame_raw::<_, HubRequest>(
+            &mut cursor,
+            &keys.c2s_key,
+            "c2s",
+            &mut rx_seq,
+            MAX_HUB_FRAME_BYTES,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            replay_err.downcast_ref::<HubClientError>(),
+            Some(HubClientError::AuthFailed(_))
+        ));
+
+        // 2b. Reorder / dropped frame (feeding frame1 when rx_seq expects 0).
+        let mut reorder_cursor = std::io::Cursor::new(frame1.clone());
+        let mut rx_seq = 0u64;
+        let reorder_err = read_encrypted_frame_raw::<_, HubRequest>(
+            &mut reorder_cursor,
+            &keys.c2s_key,
+            "c2s",
+            &mut rx_seq,
+            MAX_HUB_FRAME_BYTES,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            reorder_err.downcast_ref::<HubClientError>(),
+            Some(HubClientError::AuthFailed(_))
+        ));
+
+        // 2c. Direction reflection (feeding c2s frame0 into client's s2c reader).
+        let mut reflect_cursor = std::io::Cursor::new(frame0.clone());
+        let mut rx_seq = 0u64;
+        let reflect_err = read_encrypted_frame_raw::<_, HubRequest>(
+            &mut reflect_cursor,
+            &keys.s2c_key,
+            "s2c",
+            &mut rx_seq,
+            MAX_HUB_FRAME_BYTES,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            reflect_err.downcast_ref::<HubClientError>(),
+            Some(HubClientError::AuthFailed(_))
+        ));
+
+        // 2d. 1-bit tamper in ciphertext body.
+        let mut tampered = frame0;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        let mut tamper_cursor = std::io::Cursor::new(tampered);
+        let mut rx_seq = 0u64;
+        let tamper_err = read_encrypted_frame_raw::<_, HubRequest>(
+            &mut tamper_cursor,
+            &keys.c2s_key,
+            "c2s",
+            &mut rx_seq,
+            MAX_HUB_FRAME_BYTES,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            tamper_err.downcast_ref::<HubClientError>(),
+            Some(HubClientError::AuthFailed(_))
+        ));
+    }
 }

@@ -12,23 +12,28 @@ use std::time::Duration;
 
 use fs_err as fs;
 use hub::{
-    call_peer_via_hub, hub_list_online, parse_hub_addr, read_frame, resolve_target_machine_id,
-    spawn_hub_tunnel_worker, sync_via_hub, write_frame, HubAuthFrame, HubAuthResultFrame,
-    HubChallengeFrame, HubClientError, HubClientRole, HubErrorCode, HubRelayResult, HubRequest,
-    HubResponse, HubServer, HubServerConfig, HubToTunnelFrame, HubTunnelHandler, TunnelToHubFrame,
-    HUB_PROTOCOL_VERSION, MAX_AUTH_FRAME_BYTES, MAX_HUB_FRAME_BYTES,
+    call_peer_via_hub, compute_hub_client_auth_v2_mac_b64, compute_hub_server_auth_v2_mac_b64,
+    derive_hub_session_keys, hub_list_online, parse_hub_addr, read_frame,
+    resolve_target_machine_id, spawn_hub_tunnel_worker, sync_via_hub,
+    verify_hub_client_auth_v2_mac, write_frame, HubAuthFrame, HubAuthResultFrame,
+    HubChallengeFrame, HubClientError, HubClientRole, HubEncryptedTransport, HubErrorCode,
+    HubRelayResult, HubRequest, HubResponse, HubServer, HubServerConfig, HubToTunnelFrame,
+    HubTransportSide, HubTunnelHandler, TunnelToHubFrame, HUB_PROTOCOL_VERSION,
+    MAX_AUTH_FRAME_BYTES, MAX_HUB_FRAME_BYTES,
 };
 use serde_json::json;
 use sm_core::hub_e2ee::{
     decode_base64, derive_cluster_id, encode_base64, generate_challenge_nonce, new_hub_request_id,
-    now_unix_secs, seal_e2ee_frame, verify_hub_auth_mac, HubAuthToken,
+    now_unix_secs, seal_e2ee_frame, HubAuthToken,
 };
 use sm_core::{
     export_package, import_package, ConfigProfileInput, Error, ExportOptions, LocalMachineIdentity,
     MachineStore, MigrationKey, ProfileStore, SecretKind, SmPaths, Vault, SYNC_ENVELOPE_MAGIC,
 };
 use tempfile::tempdir;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
 
 /// Helper: create two managed nodes sharing the same vault master key and
 /// cluster key inside isolated temporary `SM_HOME` directories.
@@ -646,14 +651,15 @@ async fn compromised_hub_tampering_from_id_ciphertext_replay_and_response_are_re
     let mut tunnel_b =
         spawn_hub_tunnel_worker(malicious_addr.clone(), token.clone(), id_b.clone(), handler);
 
-    // Accept node B's outbound tunnel connection as a compromised Hub.
+    // Accept node B's outbound tunnel connection as a compromised Hub that owns `hub_token`
+    // (can pass outer v2 mutual auth + transport AEAD) but does NOT hold `cluster_key`.
     let (mut conn, _) = malicious_hub.accept().await.unwrap();
-    let nonce = generate_challenge_nonce();
+    let server_nonce = generate_challenge_nonce();
     write_frame(
         &mut conn,
         &HubChallengeFrame {
             version: HUB_PROTOCOL_VERSION,
-            nonce_b64: encode_base64(&nonce),
+            nonce_b64: encode_base64(&server_nonce),
             server_time: now_unix_secs(),
         },
         MAX_AUTH_FRAME_BYTES,
@@ -664,28 +670,50 @@ async fn compromised_hub_tampering_from_id_ciphertext_replay_and_response_are_re
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(auth.version, HUB_PROTOCOL_VERSION);
     assert_eq!(auth.role, HubClientRole::Tunnel);
-    assert!(verify_hub_auth_mac(
+    let client_nonce: [u8; 32] = decode_base64(&auth.client_nonce_b64)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let cluster_ns = auth.cluster_id.as_deref().unwrap_or("default");
+    assert!(verify_hub_client_auth_v2_mac(
         &token,
-        &nonce,
+        &server_nonce,
+        &client_nonce,
         auth.role.as_str(),
         &auth.machine_id,
         auth.machine_name.as_deref(),
         auth.platform.as_deref(),
-        auth.cluster_id.as_deref(),
+        cluster_ns,
         &auth.mac_b64
     ));
+    let server_mac_b64 = compute_hub_server_auth_v2_mac_b64(
+        &token,
+        &server_nonce,
+        &client_nonce,
+        auth.role.as_str(),
+        &auth.machine_id,
+        cluster_ns,
+    )
+    .unwrap();
     write_frame(
         &mut conn,
         &HubAuthResultFrame {
             ok: true,
             error_code: None,
             error: None,
+            server_mac_b64: Some(server_mac_b64),
         },
         MAX_AUTH_FRAME_BYTES,
     )
     .await
     .unwrap();
+    let mut transport = HubEncryptedTransport::new(
+        conn,
+        HubTransportSide::Server,
+        derive_hub_session_keys(&token, &server_nonce, &client_nonce),
+    );
     tunnel_b
         .wait_connected(Duration::from_secs(5))
         .await
@@ -704,19 +732,20 @@ async fn compromised_hub_tampering_from_id_ciphertext_replay_and_response_are_re
     .unwrap();
 
     // Attack 1: Compromised Hub tampers with outer `from_machine_id` (spoofs sender).
-    write_frame(
-        &mut conn,
-        &HubToTunnelFrame::RelayRequest {
-            request_id: req_id.clone(),
-            from_machine_id: "spoofed-sender".into(),
-            to_machine_id: id_b.machine_id.clone(),
-            e2ee_frame: valid_frame.clone(),
-        },
-        MAX_HUB_FRAME_BYTES,
-    )
-    .await
-    .unwrap();
-    let reply1: TunnelToHubFrame = read_frame(&mut conn, MAX_HUB_FRAME_BYTES)
+    transport
+        .write_frame(
+            &HubToTunnelFrame::RelayRequest {
+                request_id: req_id.clone(),
+                from_machine_id: "spoofed-sender".into(),
+                to_machine_id: id_b.machine_id.clone(),
+                e2ee_frame: valid_frame.clone(),
+            },
+            MAX_HUB_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+    let reply1: TunnelToHubFrame = transport
+        .read_frame(MAX_HUB_FRAME_BYTES)
         .await
         .unwrap()
         .unwrap();
@@ -734,19 +763,20 @@ async fn compromised_hub_tampering_from_id_ciphertext_replay_and_response_are_re
     let last = raw_frame.len() - 1;
     raw_frame[last] ^= 0x01;
     let tampered_frame = encode_base64(&raw_frame);
-    write_frame(
-        &mut conn,
-        &HubToTunnelFrame::RelayRequest {
-            request_id: req_id.clone(),
-            from_machine_id: id_a.machine_id.clone(),
-            to_machine_id: id_b.machine_id.clone(),
-            e2ee_frame: tampered_frame,
-        },
-        MAX_HUB_FRAME_BYTES,
-    )
-    .await
-    .unwrap();
-    let reply2: TunnelToHubFrame = read_frame(&mut conn, MAX_HUB_FRAME_BYTES)
+    transport
+        .write_frame(
+            &HubToTunnelFrame::RelayRequest {
+                request_id: req_id.clone(),
+                from_machine_id: id_a.machine_id.clone(),
+                to_machine_id: id_b.machine_id.clone(),
+                e2ee_frame: tampered_frame,
+            },
+            MAX_HUB_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+    let reply2: TunnelToHubFrame = transport
+        .read_frame(MAX_HUB_FRAME_BYTES)
         .await
         .unwrap()
         .unwrap();
@@ -760,19 +790,20 @@ async fn compromised_hub_tampering_from_id_ciphertext_replay_and_response_are_re
     assert_eq!(invocations.load(Ordering::SeqCst), 0);
 
     // Legitimate delivery succeeds exactly once...
-    write_frame(
-        &mut conn,
-        &HubToTunnelFrame::RelayRequest {
-            request_id: req_id.clone(),
-            from_machine_id: id_a.machine_id.clone(),
-            to_machine_id: id_b.machine_id.clone(),
-            e2ee_frame: valid_frame.clone(),
-        },
-        MAX_HUB_FRAME_BYTES,
-    )
-    .await
-    .unwrap();
-    let reply3: TunnelToHubFrame = read_frame(&mut conn, MAX_HUB_FRAME_BYTES)
+    transport
+        .write_frame(
+            &HubToTunnelFrame::RelayRequest {
+                request_id: req_id.clone(),
+                from_machine_id: id_a.machine_id.clone(),
+                to_machine_id: id_b.machine_id.clone(),
+                e2ee_frame: valid_frame.clone(),
+            },
+            MAX_HUB_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+    let reply3: TunnelToHubFrame = transport
+        .read_frame(MAX_HUB_FRAME_BYTES)
         .await
         .unwrap()
         .unwrap();
@@ -780,19 +811,20 @@ async fn compromised_hub_tampering_from_id_ciphertext_replay_and_response_are_re
     assert_eq!(invocations.load(Ordering::SeqCst), 1);
 
     // Attack 3: Compromised Hub replays the exact same valid frame -> rejected by replay guard!
-    write_frame(
-        &mut conn,
-        &HubToTunnelFrame::RelayRequest {
-            request_id: req_id.clone(),
-            from_machine_id: id_a.machine_id.clone(),
-            to_machine_id: id_b.machine_id.clone(),
-            e2ee_frame: valid_frame,
-        },
-        MAX_HUB_FRAME_BYTES,
-    )
-    .await
-    .unwrap();
-    let reply4: TunnelToHubFrame = read_frame(&mut conn, MAX_HUB_FRAME_BYTES)
+    transport
+        .write_frame(
+            &HubToTunnelFrame::RelayRequest {
+                request_id: req_id.clone(),
+                from_machine_id: id_a.machine_id.clone(),
+                to_machine_id: id_b.machine_id.clone(),
+                e2ee_frame: valid_frame,
+            },
+            MAX_HUB_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+    let reply4: TunnelToHubFrame = transport
+        .read_frame(MAX_HUB_FRAME_BYTES)
         .await
         .unwrap()
         .unwrap();
@@ -806,7 +838,7 @@ async fn compromised_hub_tampering_from_id_ciphertext_replay_and_response_are_re
     assert_eq!(invocations.load(Ordering::SeqCst), 1);
 
     tunnel_b.shutdown().await.unwrap();
-    drop(conn);
+    drop(transport);
     drop(malicious_hub);
 
     // --- Part B: Compromised Hub reflects A's own request frame back as a forged response ---
@@ -817,12 +849,12 @@ async fn compromised_hub_tampering_from_id_ciphertext_replay_and_response_are_re
 
     let srv_task = tokio::spawn(async move {
         let (mut stream, _) = reflect_hub.accept().await.unwrap();
-        let nonce = generate_challenge_nonce();
+        let server_nonce = generate_challenge_nonce();
         write_frame(
             &mut stream,
             &HubChallengeFrame {
                 version: HUB_PROTOCOL_VERSION,
-                nonce_b64: encode_base64(&nonce),
+                nonce_b64: encode_base64(&server_nonce),
                 server_time: now_unix_secs(),
             },
             MAX_AUTH_FRAME_BYTES,
@@ -833,30 +865,52 @@ async fn compromised_hub_tampering_from_id_ciphertext_replay_and_response_are_re
             .await
             .unwrap()
             .unwrap();
-        assert!(verify_hub_auth_mac(
+        let client_nonce: [u8; 32] = decode_base64(&auth.client_nonce_b64)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let cluster_ns = auth.cluster_id.as_deref().unwrap_or("default");
+        assert!(verify_hub_client_auth_v2_mac(
             &tok_for_srv,
-            &nonce,
+            &server_nonce,
+            &client_nonce,
             auth.role.as_str(),
             &auth.machine_id,
             auth.machine_name.as_deref(),
             auth.platform.as_deref(),
-            auth.cluster_id.as_deref(),
+            cluster_ns,
             &auth.mac_b64
         ));
+        let server_mac_b64 = compute_hub_server_auth_v2_mac_b64(
+            &tok_for_srv,
+            &server_nonce,
+            &client_nonce,
+            auth.role.as_str(),
+            &auth.machine_id,
+            cluster_ns,
+        )
+        .unwrap();
         write_frame(
             &mut stream,
             &HubAuthResultFrame {
                 ok: true,
                 error_code: None,
                 error: None,
+                server_mac_b64: Some(server_mac_b64),
             },
             MAX_AUTH_FRAME_BYTES,
         )
         .await
         .unwrap();
+        let mut srv_transport = HubEncryptedTransport::new(
+            stream,
+            HubTransportSide::Server,
+            derive_hub_session_keys(&tok_for_srv, &server_nonce, &client_nonce),
+        );
 
         // call_peer_via_hub MUST send RelayRpc directly without querying untrusted ListOnline!
-        let req: HubRequest = read_frame(&mut stream, MAX_HUB_FRAME_BYTES)
+        let req: HubRequest = srv_transport
+            .read_frame(MAX_HUB_FRAME_BYTES)
             .await
             .unwrap()
             .unwrap();
@@ -867,22 +921,22 @@ async fn compromised_hub_tampering_from_id_ciphertext_replay_and_response_are_re
             ..
         } = req
         {
-            write_frame(
-                &mut stream,
-                &HubResponse::Ok {
-                    bundles: None,
-                    peers: None,
-                    relay: Some(HubRelayResult {
-                        request_id,
-                        from_machine_id: id_b_for_srv,
-                        to_machine_id: from_machine_id,
-                        e2ee_frame, // Reflected request frame (wrong direction + swapped from/to)!
-                    }),
-                },
-                MAX_HUB_FRAME_BYTES,
-            )
-            .await
-            .unwrap();
+            srv_transport
+                .write_frame(
+                    &HubResponse::Ok {
+                        bundles: None,
+                        peers: None,
+                        relay: Some(HubRelayResult {
+                            request_id,
+                            from_machine_id: id_b_for_srv,
+                            to_machine_id: from_machine_id,
+                            e2ee_frame, // Reflected request frame (wrong direction + swapped from/to)!
+                        }),
+                    },
+                    MAX_HUB_FRAME_BYTES,
+                )
+                .await
+                .unwrap();
         } else {
             panic!("expected RelayRpc");
         }
@@ -933,16 +987,20 @@ async fn hub_cluster_isolation_and_handshake_metadata_mac_binding() {
         .unwrap();
     let sample_id = LocalMachineIdentity::new_cluster("legit-name").unwrap();
     let sample_cid = derive_cluster_id(&sample_id.cluster_key_bytes().unwrap());
-    let nonce_vec = decode_base64(&challenge.nonce_b64).unwrap();
-    let nonce: [u8; 32] = nonce_vec.try_into().unwrap();
-    let mac = sm_core::hub_e2ee::compute_hub_auth_mac_b64(
+    let server_nonce: [u8; 32] = decode_base64(&challenge.nonce_b64)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let client_nonce = generate_challenge_nonce();
+    let mac = compute_hub_client_auth_v2_mac_b64(
         &token,
-        &nonce,
+        &server_nonce,
+        &client_nonce,
         HubClientRole::Tunnel.as_str(),
         &sample_id.machine_id,
         Some("legit-name"),
         Some("macos"),
-        Some(&sample_cid),
+        &sample_cid,
     )
     .unwrap();
     write_frame(
@@ -954,6 +1012,7 @@ async fn hub_cluster_isolation_and_handshake_metadata_mac_binding() {
             machine_name: Some("spoofed-name".into()),
             platform: Some("macos".into()),
             cluster_id: Some(sample_cid),
+            client_nonce_b64: encode_base64(&client_nonce),
             mac_b64: mac,
         },
         MAX_AUTH_FRAME_BYTES,
@@ -969,6 +1028,10 @@ async fn hub_cluster_isolation_and_handshake_metadata_mac_binding() {
         "Hub must reject auth frame with tampered machine_name: {auth_res:?}"
     );
     assert_eq!(auth_res.error_code, Some(HubErrorCode::AuthFailed));
+    assert!(
+        auth_res.server_mac_b64.is_none(),
+        "failed auth must never leak a server_mac_b64"
+    );
 
     // 2. Two distinct clusters sharing the same Hub must have isolated online lists & blind bundles.
     let paths_c1 = SmPaths::from_root(tmp.path().join("cluster-1"));
@@ -1024,5 +1087,617 @@ async fn hub_cluster_isolation_and_handshake_metadata_mac_binding() {
     assert!(resolve_target_machine_id(&paths_c2, "node-c1").is_err());
 
     tunnel_c1.shutdown().await.unwrap();
+    hub_handle.shutdown().await.unwrap();
+}
+
+/// Read one raw length-prefixed wire frame `[u32 be len][body]` returning `Ok(None)` on clean EOF.
+async fn read_raw_wire_frame<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut len_buf = [0u8; 4];
+    let mut got = 0usize;
+    while got < 4 {
+        let n = reader.read(&mut len_buf[got..]).await?;
+        if n == 0 {
+            if got == 0 {
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated frame length",
+            ));
+        }
+        got += n;
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body).await?;
+    Ok(Some(body))
+}
+
+/// Write one raw length-prefixed wire frame `[u32 be len][body]`.
+async fn write_raw_wire_frame<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let len = u32::try_from(body.len()).expect("frame fits u32");
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(body).await?;
+    writer.flush().await
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ProxyTamperMode {
+    /// Pure passive wire recorder (no bit modification).
+    RecordOnly,
+    /// Flip 1 bit in the N-th (1-indexed) encrypted frame across the whole session (both directions).
+    FlipGlobalEncryptedFrame(usize),
+    /// Flip 1 bit in the N-th (1-indexed) C2S encrypted frame.
+    FlipC2sEncryptedFrame(usize),
+}
+
+struct WireRecorderProxy {
+    proxy_addr: String,
+    post_handshake_wire: Arc<Mutex<Vec<u8>>>,
+    post_handshake_frames: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl WireRecorderProxy {
+    async fn spawn(upstream_addr: std::net::SocketAddr, tamper: ProxyTamperMode) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = format!("tcp://{}", listener.local_addr().unwrap());
+        let post_handshake_wire = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let post_handshake_frames = Arc::new(AtomicUsize::new(0));
+        let wire_ref = Arc::clone(&post_handshake_wire);
+        let frames_ref = Arc::clone(&post_handshake_frames);
+
+        let task = tokio::spawn(async move {
+            while let Ok((client_stream, _)) = listener.accept().await {
+                let Ok(server_stream) = TcpStream::connect(upstream_addr).await else {
+                    break;
+                };
+                let wire_c2s = Arc::clone(&wire_ref);
+                let wire_s2c = Arc::clone(&wire_ref);
+                let frames_c2s = Arc::clone(&frames_ref);
+                let frames_s2c = Arc::clone(&frames_ref);
+                let session_global_enc = Arc::new(AtomicUsize::new(0));
+                let session_global_c2s = Arc::clone(&session_global_enc);
+                let session_global_s2c = Arc::clone(&session_global_enc);
+
+                tokio::spawn(async move {
+                    let (mut c_r, mut c_w) = client_stream.into_split();
+                    let (mut s_r, mut s_w) = server_stream.into_split();
+
+                    let c2s = tokio::spawn(async move {
+                        let mut frame_idx = 0usize;
+                        while let Ok(Some(mut body)) = read_raw_wire_frame(&mut c_r).await {
+                            frame_idx += 1;
+                            // Frame 1 (C2S) is plaintext HubAuthFrame; frame 2+ are encrypted frames.
+                            if frame_idx >= 2 {
+                                let c2s_enc_idx = frame_idx - 1;
+                                let global_idx =
+                                    session_global_c2s.fetch_add(1, Ordering::SeqCst) + 1;
+                                frames_c2s.fetch_add(1, Ordering::SeqCst);
+                                wire_c2s.lock().await.extend_from_slice(&body);
+                                let should_flip = match tamper {
+                                    ProxyTamperMode::FlipGlobalEncryptedFrame(n) => global_idx == n,
+                                    ProxyTamperMode::FlipC2sEncryptedFrame(n) => c2s_enc_idx == n,
+                                    ProxyTamperMode::RecordOnly => false,
+                                };
+                                if should_flip && !body.is_empty() {
+                                    let pos = body.len() - 1;
+                                    body[pos] ^= 0x01;
+                                }
+                            }
+                            if write_raw_wire_frame(&mut s_w, &body).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = s_w.shutdown().await;
+                    });
+
+                    let s2c = tokio::spawn(async move {
+                        let mut frame_idx = 0usize;
+                        while let Ok(Some(mut body)) = read_raw_wire_frame(&mut s_r).await {
+                            frame_idx += 1;
+                            // Frame 1 (S2C) = HubChallengeFrame, Frame 2 (S2C) = HubAuthResultFrame;
+                            // Frame 3+ are encrypted frames.
+                            if frame_idx >= 3 {
+                                let global_idx =
+                                    session_global_s2c.fetch_add(1, Ordering::SeqCst) + 1;
+                                frames_s2c.fetch_add(1, Ordering::SeqCst);
+                                wire_s2c.lock().await.extend_from_slice(&body);
+                                if let ProxyTamperMode::FlipGlobalEncryptedFrame(n) = tamper {
+                                    if global_idx == n && !body.is_empty() {
+                                        let pos = body.len() - 1;
+                                        body[pos] ^= 0x01;
+                                    }
+                                }
+                            }
+                            if write_raw_wire_frame(&mut c_w, &body).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = c_w.shutdown().await;
+                    });
+
+                    let _ = tokio::join!(c2s, s2c);
+                });
+            }
+        });
+
+        Self {
+            proxy_addr,
+            post_handshake_wire,
+            post_handshake_frames,
+            task,
+        }
+    }
+
+    fn shutdown(self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn rogue_hub_server_mutual_auth_rejection() {
+    let (_base, paths_a, _paths_b, id_a, id_b, _password) = setup_two_nodes();
+    let real_token = HubAuthToken::generate();
+    let rogue_token = HubAuthToken::generate();
+
+    // Helper: spawn a fake Hub server that sends a valid HubChallengeFrame, accepts
+    // HubAuthFrame, and responds `{ ok: true }` with either missing or forged `server_mac_b64`,
+    // then asserts the client immediately disconnects without sending any business frame.
+    async fn run_rogue_case(
+        forge_mac: Option<HubAuthToken>,
+        paths_a: &SmPaths,
+        real_token: &HubAuthToken,
+        id_a: &LocalMachineIdentity,
+        id_b_id: &str,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("tcp://{}", listener.local_addr().unwrap());
+        let business_frames_received = Arc::new(AtomicUsize::new(0));
+        let received_clone = Arc::clone(&business_frames_received);
+
+        let srv = tokio::spawn(async move {
+            // Serve 3 sequential client attempts: hub_list_online, sync_via_hub, call_peer_via_hub.
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let server_nonce = generate_challenge_nonce();
+                write_frame(
+                    &mut stream,
+                    &HubChallengeFrame {
+                        version: HUB_PROTOCOL_VERSION,
+                        nonce_b64: encode_base64(&server_nonce),
+                        server_time: now_unix_secs(),
+                    },
+                    MAX_AUTH_FRAME_BYTES,
+                )
+                .await
+                .unwrap();
+
+                let auth: HubAuthFrame = read_frame(&mut stream, MAX_AUTH_FRAME_BYTES)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let client_nonce: [u8; 32] = decode_base64(&auth.client_nonce_b64)
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let cluster_ns = auth.cluster_id.as_deref().unwrap_or("default");
+
+                let bogus_server_mac = forge_mac.as_ref().map(|wrong_tok| {
+                    compute_hub_server_auth_v2_mac_b64(
+                        wrong_tok,
+                        &server_nonce,
+                        &client_nonce,
+                        auth.role.as_str(),
+                        &auth.machine_id,
+                        cluster_ns,
+                    )
+                    .unwrap()
+                });
+
+                write_frame(
+                    &mut stream,
+                    &HubAuthResultFrame {
+                        ok: true,
+                        error_code: None,
+                        error: None,
+                        server_mac_b64: bogus_server_mac,
+                    },
+                    MAX_AUTH_FRAME_BYTES,
+                )
+                .await
+                .unwrap();
+
+                // Verify client immediately drops the TCP connection and transmits ZERO business bytes.
+                let mut probe = [0u8; 16];
+                let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut probe))
+                    .await
+                    .expect("client must disconnect promptly after rogue auth")
+                    .unwrap_or(0);
+                if n > 0 {
+                    received_clone.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let err_list = hub_list_online(&addr, real_token, &id_a.machine_id, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_list.downcast_ref::<HubClientError>(),
+                Some(HubClientError::AuthFailed(msg)) if msg.contains("mutual authentication")
+            ),
+            "hub_list_online must reject rogue Hub with mutual auth AuthFailed, got: {err_list:#}"
+        );
+
+        let err_sync = sync_via_hub(paths_a, &addr, real_token).await.unwrap_err();
+        assert!(
+            matches!(
+                err_sync.downcast_ref::<HubClientError>(),
+                Some(HubClientError::AuthFailed(msg)) if msg.contains("mutual authentication")
+            ),
+            "sync_via_hub must reject rogue Hub with mutual auth AuthFailed, got: {err_sync:#}"
+        );
+
+        let err_call = call_peer_via_hub(
+            &addr,
+            real_token,
+            id_a,
+            id_b_id,
+            &json!({"op": "never-send"}),
+            3_000,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_call.downcast_ref::<HubClientError>(),
+                Some(HubClientError::AuthFailed(msg)) if msg.contains("mutual authentication")
+            ),
+            "call_peer_via_hub must reject rogue Hub with mutual auth AuthFailed, got: {err_call:#}"
+        );
+
+        srv.await.unwrap();
+        assert_eq!(
+            business_frames_received.load(Ordering::SeqCst),
+            0,
+            "client must NEVER send any business frame to a Hub that fails mutual authentication"
+        );
+    }
+
+    // Case 1: Missing `server_mac_b64` in `{ ok: true }`.
+    run_rogue_case(None, &paths_a, &real_token, &id_a, &id_b.machine_id).await;
+
+    // Case 2: Forged `server_mac_b64` computed with wrong token.
+    run_rogue_case(
+        Some(rogue_token),
+        &paths_a,
+        &real_token,
+        &id_a,
+        &id_b.machine_id,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn wire_level_full_encryption_and_mitm_bitflip_detection() {
+    let (base, paths_a, paths_b, id_a, id_b, _password) = setup_two_nodes();
+    let token = HubAuthToken::generate();
+    let hub_dir = base.path().join("hub-wire-enc");
+    let server = HubServer::bind(HubServerConfig::new("127.0.0.1:0", &hub_dir, token.clone()))
+        .await
+        .unwrap();
+    let upstream_addr = server.local_addr();
+    let hub_handle = server.spawn();
+
+    // Start transparent wire-recording proxy between all clients/tunnels and the real Hub.
+    let recorder = WireRecorderProxy::spawn(upstream_addr, ProxyTamperMode::RecordOnly).await;
+    let proxy_addr = recorder.proxy_addr.clone();
+
+    let handler: HubTunnelHandler = Arc::new(|from, req| {
+        Box::pin(async move {
+            json!({
+                "ok": true,
+                "executed_by": "node-b-secret-marker",
+                "from": from,
+                "echo": req,
+            })
+        })
+    });
+    let mut tunnel_b =
+        spawn_hub_tunnel_worker(proxy_addr.clone(), token.clone(), id_b.clone(), handler);
+    tunnel_b
+        .wait_connected(Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    // Run sync_via_hub, hub_list_online, and call_peer_via_hub completely through the proxy.
+    let rep_a = sync_via_hub(&paths_a, &proxy_addr, &token).await.unwrap();
+    assert!(rep_a.pushed_bytes > SYNC_ENVELOPE_MAGIC.len());
+    let rep_b = sync_via_hub(&paths_b, &proxy_addr, &token).await.unwrap();
+    assert_eq!(rep_b.pulled_peers, 1);
+
+    let cluster_id = derive_cluster_id(&id_a.cluster_key_bytes().unwrap());
+    let online = hub_list_online(&proxy_addr, &token, &id_a.machine_id, Some(&cluster_id))
+        .await
+        .unwrap();
+    assert_eq!(online.len(), 1);
+    assert_eq!(online[0].machine_id, id_b.machine_id);
+
+    let rpc_resp = call_peer_via_hub(
+        &proxy_addr,
+        &token,
+        &id_a,
+        &id_b.machine_id,
+        &json!({"op": "secret_probe_action", "target_alias": "node-b"}),
+        5_000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rpc_resp["ok"], true);
+    assert_eq!(rpc_resp["executed_by"], "node-b-secret-marker");
+
+    // Inspect every single post-handshake wire byte captured across sync, list_online, and relay_rpc.
+    let captured = recorder.post_handshake_wire.lock().await.clone();
+    assert!(
+        recorder.post_handshake_frames.load(Ordering::SeqCst) >= 8,
+        "expected at least 8 encrypted post-handshake frames recorded through proxy"
+    );
+    assert!(!captured.is_empty());
+
+    let forbidden_wire_markers = [
+        "ListOnline",
+        "list_online",
+        "SyncPut",
+        "sync_put",
+        "SyncPullAll",
+        "sync_pull_all",
+        "SyncPrune",
+        "sync_prune",
+        "RelayRpc",
+        "relay_rpc",
+        "node-b",
+        "node-b-secret-marker",
+        "secret_probe_action",
+        &id_a.machine_id,
+        &id_b.machine_id,
+        "SMSYNC1",
+        "SME2EE1",
+    ];
+    for marker in forbidden_wire_markers {
+        assert!(
+            !contains_subslice(&captured, marker.as_bytes()),
+            "post-handshake TCP wire bytes leaked plaintext marker '{marker}'"
+        );
+    }
+
+    tunnel_b.shutdown().await.unwrap();
+    recorder.shutdown();
+
+    // MITM Test A: Flip 1 bit in the 2nd post-handshake encrypted frame (S2C response to SyncPullAll).
+    // Client AEAD must immediately detect tampering and abort with AuthFailed!
+    let mitm_s2c =
+        WireRecorderProxy::spawn(upstream_addr, ProxyTamperMode::FlipGlobalEncryptedFrame(2)).await;
+    let err_s2c = sync_via_hub(&paths_a, &mitm_s2c.proxy_addr, &token)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_s2c.downcast_ref::<HubClientError>(),
+            Some(HubClientError::AuthFailed(_))
+        ),
+        "client AEAD must reject 1-bit tampered 2nd encrypted frame with AuthFailed, got: {err_s2c:#}"
+    );
+    mitm_s2c.shutdown();
+
+    // MITM Test B: Flip 1 bit in the 2nd C2S encrypted frame (SyncPut sent from client to server).
+    // Server AEAD must immediately detect tampering and drop the TCP connection without returning Ok!
+    let mitm_c2s =
+        WireRecorderProxy::spawn(upstream_addr, ProxyTamperMode::FlipC2sEncryptedFrame(2)).await;
+    let err_c2s = sync_via_hub(&paths_a, &mitm_c2s.proxy_addr, &token)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_c2s.downcast_ref::<HubClientError>(),
+            Some(HubClientError::Protocol(_) | HubClientError::AuthFailed(_))
+        ),
+        "server AEAD must reject 1-bit tampered 2nd C2S encrypted frame and close connection, got: {err_c2s:#}"
+    );
+    mitm_c2s.shutdown();
+
+    hub_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn hub_blind_storage_gc_prunes_retired_machine_zombie_bundles() {
+    let (base, paths_a, paths_b, id_a, id_b, _password) = setup_two_nodes();
+    let token = HubAuthToken::generate();
+    let hub_dir = base.path().join("hub-gc");
+    let server = HubServer::bind(HubServerConfig::new("127.0.0.1:0", &hub_dir, token.clone()))
+        .await
+        .unwrap();
+    let hub_addr = format!("tcp://{}", server.local_addr());
+    let hub_handle = server.spawn();
+
+    // Register both machines in shared MachineStore and sync both to Hub.
+    MachineStore::new(paths_a.clone())
+        .upsert(id_a.to_machine_record(None, None, true).unwrap())
+        .unwrap();
+    MachineStore::new(paths_b.clone())
+        .upsert(id_b.to_machine_record(None, None, true).unwrap())
+        .unwrap();
+
+    sync_via_hub(&paths_a, &hub_addr, &token).await.unwrap();
+    sync_via_hub(&paths_b, &hub_addr, &token).await.unwrap();
+    let rep_a_converged = sync_via_hub(&paths_a, &hub_addr, &token).await.unwrap();
+    assert!(rep_a_converged.pruned_bundles.is_empty());
+
+    let cluster_id = derive_cluster_id(&id_a.cluster_key_bytes().unwrap());
+    let bundles_dir = hub_dir.join("bundles").join(&cluster_id);
+    let bundle_a = bundles_dir.join(format!("{}.smsync", id_a.machine_id));
+    let bundle_b = bundles_dir.join(format!("{}.smsync", id_b.machine_id));
+    assert!(bundle_a.is_file());
+    assert!(bundle_b.is_file());
+
+    // While node-b still has an active reverse tunnel, retiring it on node-a must NOT prune
+    // its bundle until node-b actually disconnects.
+    let handler: HubTunnelHandler = Arc::new(|_from, _req| Box::pin(async { json!({"ok": true}) }));
+    let mut tunnel_b =
+        spawn_hub_tunnel_worker(hub_addr.clone(), token.clone(), id_b.clone(), handler);
+    tunnel_b
+        .wait_connected(Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    // Retire node-b on node-a (removes MachineRecord and records SyncItemKind::Machine tombstone).
+    MachineStore::new(paths_a.clone())
+        .remove(&id_b.machine_id)
+        .unwrap();
+
+    let rep_while_online = sync_via_hub(&paths_a, &hub_addr, &token).await.unwrap();
+    assert!(
+        rep_while_online.pruned_bundles.is_empty(),
+        "Hub must not prune bundle of a machine with an active online tunnel"
+    );
+    assert!(
+        bundle_b.is_file(),
+        "online machine bundle must remain on disk"
+    );
+
+    // Disconnect node-b and wait until Hub unregisters its tunnel.
+    tunnel_b.shutdown().await.unwrap();
+    for _ in 0..40 {
+        let online = hub_list_online(&hub_addr, &token, &id_a.machine_id, Some(&cluster_id))
+            .await
+            .unwrap();
+        if !online.iter().any(|p| p.machine_id == id_b.machine_id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Now node-a syncs again: zombie bundle for retired & offline node-b is automatically pruned!
+    let rep_gc = sync_via_hub(&paths_a, &hub_addr, &token).await.unwrap();
+    assert_eq!(rep_gc.pruned_bundles, vec![id_b.machine_id.clone()]);
+    assert!(
+        !bundle_b.exists(),
+        "retired node-b zombie bundle must be physically deleted from Hub disk"
+    );
+    assert!(
+        bundle_a.is_file(),
+        "live node-a bundle must remain intact on Hub disk"
+    );
+
+    // Subsequent sync is idempotent and prunes nothing further.
+    let rep_after = sync_via_hub(&paths_a, &hub_addr, &token).await.unwrap();
+    assert!(rep_after.pruned_bundles.is_empty());
+
+    // Direct protocol-level server guard checks for SyncPrune:
+    // (a) self machine_id is never pruned; (b) invalid machine_id / path traversal is rejected.
+    let mut raw = TcpStream::connect(hub_handle.local_addr()).await.unwrap();
+    let challenge: HubChallengeFrame = read_frame(&mut raw, MAX_AUTH_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    let server_nonce: [u8; 32] = decode_base64(&challenge.nonce_b64)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let client_nonce = generate_challenge_nonce();
+    let mac = compute_hub_client_auth_v2_mac_b64(
+        &token,
+        &server_nonce,
+        &client_nonce,
+        HubClientRole::Client.as_str(),
+        &id_a.machine_id,
+        None,
+        None,
+        &cluster_id,
+    )
+    .unwrap();
+    write_frame(
+        &mut raw,
+        &HubAuthFrame {
+            version: HUB_PROTOCOL_VERSION,
+            role: HubClientRole::Client,
+            machine_id: id_a.machine_id.clone(),
+            machine_name: None,
+            platform: None,
+            cluster_id: Some(cluster_id.clone()),
+            client_nonce_b64: encode_base64(&client_nonce),
+            mac_b64: mac,
+        },
+        MAX_AUTH_FRAME_BYTES,
+    )
+    .await
+    .unwrap();
+    let auth_res: HubAuthResultFrame = read_frame(&mut raw, MAX_AUTH_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(auth_res.ok);
+    let mut transport = HubEncryptedTransport::new(
+        raw,
+        HubTransportSide::Client,
+        derive_hub_session_keys(&token, &server_nonce, &client_nonce),
+    );
+
+    // Attempting to prune self must return empty pruned list and keep bundle_a intact.
+    transport
+        .write_frame(
+            &HubRequest::SyncPrune {
+                machine_ids: vec![id_a.machine_id.clone()],
+            },
+            MAX_HUB_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+    let self_resp: HubResponse = transport
+        .read_frame(MAX_HUB_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            self_resp,
+            HubResponse::SyncPruneAck { ref pruned_machine_ids } if pruned_machine_ids.is_empty()
+        ),
+        "self prune must not delete caller's own bundle: {self_resp:?}"
+    );
+    assert!(bundle_a.is_file());
+
+    // Attempting path traversal in SyncPrune must return InvalidRequest.
+    transport
+        .write_frame(
+            &HubRequest::SyncPrune {
+                machine_ids: vec!["../escape".into()],
+            },
+            MAX_HUB_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+    let bad_resp: HubResponse = transport
+        .read_frame(MAX_HUB_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            bad_resp,
+            HubResponse::Error {
+                code: HubErrorCode::InvalidRequest,
+                ..
+            }
+        ),
+        "path traversal machine_id must be rejected: {bad_resp:?}"
+    );
+
     hub_handle.shutdown().await.unwrap();
 }
