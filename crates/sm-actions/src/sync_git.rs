@@ -5,7 +5,7 @@
 //! names, descriptions, profile hosts, or plaintext values ever appear in the Git
 //! working tree, commit messages, or object database.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -19,8 +19,8 @@ use tokio::time::timeout;
 
 use sm_core::{
     export_sync_bundle, merge_sync_bundle, open_sync_bundle, private_fs, seal_sync_bundle,
-    validate_machine_id, GitSyncConfig, LocalMachineIdentity, SmPaths, SyncBundle,
-    SyncMergeSummary, MAX_SYNC_BUNDLE_BYTES,
+    validate_machine_id, GitSyncConfig, LocalMachineIdentity, MachineStore, SmPaths, SyncBundle,
+    SyncItemKind, SyncMergeSummary, TombstoneStore, MAX_SYNC_BUNDLE_BYTES,
 };
 
 use crate::workspace_fs::unique_random_token;
@@ -94,6 +94,39 @@ pub struct GitSyncReport {
     pub pushed: bool,
     /// Size in bytes of the newly written local `.smsync` bundle (`0` when unchanged).
     pub bytes_written: usize,
+    /// Retired peer machine IDs whose stale remote `.smsync` bundles were pruned.
+    #[serde(default)]
+    pub pruned_bundles: Vec<String>,
+}
+
+/// Compute the set of retired (deleted) machine IDs from local tombstones minus live machines
+/// and the local machine's own identity (which is never pruned).
+pub(crate) fn compute_retired_machine_ids(paths: &SmPaths) -> SyncStoreResult<HashSet<String>> {
+    let tombstones = TombstoneStore::new(paths.clone()).list()?;
+    let live_ids: HashSet<String> = MachineStore::new(paths.clone())
+        .list()?
+        .into_iter()
+        .map(|m| m.machine_id)
+        .collect();
+    let local_id = LocalMachineIdentity::load_optional(paths)?.map(|id| id.machine_id.clone());
+
+    let mut retired = HashSet::new();
+    for tomb in tombstones {
+        if tomb.kind != SyncItemKind::Machine {
+            continue;
+        }
+        if validate_machine_id(&tomb.id).is_err() {
+            continue;
+        }
+        if live_ids.contains(&tomb.id) {
+            continue;
+        }
+        if local_id.as_deref() == Some(tomb.id.as_str()) {
+            continue;
+        }
+        retired.insert(tomb.id);
+    }
+    Ok(retired)
 }
 
 /// Accumulate `src` counts into `dst`.
@@ -184,7 +217,9 @@ pub async fn sync_via_git(
         committed: false,
         pushed: false,
         bytes_written: 0,
+        pruned_bundles: Vec::new(),
     };
+    let mut pruned_set: BTreeSet<String> = BTreeSet::new();
 
     let max_attempts = if effective_remote.is_some() {
         MAX_GIT_PUSH_RETRIES
@@ -203,15 +238,21 @@ pub async fn sync_via_git(
             ensure_local_branch(&repo_path, &branch).await?;
         }
 
+        // Snapshot already-known retired machines so their stale zombie bundles are not re-merged.
+        let initial_retired_ids = compute_retired_machine_ids(paths)?;
+
         // Read all `bundles/*.smsync` files from the working tree plus any stashed snapshots
         // captured prior to resetting a conflicting branch history.
         let disk_bundles = read_bundles_from_dir(&repo_path.join(SYNC_BUNDLES_DIR))?;
 
-        // Phase 1: Authenticate and open EVERY bundle before mutating the local vault,
+        // Phase 1: Authenticate and open EVERY active bundle before mutating the local vault,
         // ensuring a tampered bundle or wrong cluster key never partially mutates local state.
         let mut opened_bundles: Vec<(String, SyncBundle, bool /* from_disk */)> =
             Vec::with_capacity(disk_bundles.len() + stashed_bundles.len());
         for (peer_id, raw) in disk_bundles {
+            if peer_id != local_machine_id && initial_retired_ids.contains(&peer_id) {
+                continue;
+            }
             let bundle = open_sync_bundle(&raw, &cluster_key).map_err(|e| {
                 SyncStoreError::AuthFailed(format!(
                     "failed to authenticate bundle for '{peer_id}': {e}"
@@ -220,6 +261,9 @@ pub async fn sync_via_git(
             opened_bundles.push((peer_id, bundle, true));
         }
         for (peer_id, raw) in stashed_bundles {
+            if peer_id != local_machine_id && initial_retired_ids.contains(&peer_id) {
+                continue;
+            }
             let bundle = open_sync_bundle(&raw, &cluster_key).map_err(|e| {
                 SyncStoreError::AuthFailed(format!(
                     "failed to authenticate stashed bundle for '{peer_id}': {e}"
@@ -256,7 +300,6 @@ pub async fn sync_via_git(
         // Phase 3: Export the latest local state and atomically write our bundle if changed.
         let local_bundle = export_sync_bundle(paths)?;
         let bundles_dir = repo_path.join(SYNC_BUNDLES_DIR);
-        let local_bundle_rel = format!("{SYNC_BUNDLES_DIR}/{local_machine_id}.{SYNC_BUNDLE_EXT}");
         let local_bundle_path = bundles_dir.join(format!("{local_machine_id}.{SYNC_BUNDLE_EXT}"));
 
         let needs_write = match &existing_local_on_disk {
@@ -273,14 +316,23 @@ pub async fn sync_via_git(
             report.bytes_written = sealed.len();
         }
 
-        // Phase 4: Commit only if `bundles/` has changes.
+        // Phase 3.5: Recompute retired machine IDs after merging (capturing any newly pulled
+        // machine tombstones) and physically remove stale zombie `.smsync` bundles from `bundles/`.
+        let latest_retired_ids = compute_retired_machine_ids(paths)?;
+        let pruned_now =
+            prune_retired_bundles_in_dir(&bundles_dir, &latest_retired_ids, &local_machine_id)?;
+        for id in pruned_now {
+            pruned_set.insert(id);
+        }
+
+        // Phase 4: Commit only if `bundles/` has changes (including newly written or pruned files).
         let status_out = run_git_checked(
             &repo_path,
             &["status", "--porcelain", "--", SYNC_BUNDLES_DIR],
         )
         .await?;
         if !status_out.trim().is_empty() {
-            run_git_checked(&repo_path, &["add", "--", &local_bundle_rel]).await?;
+            run_git_checked(&repo_path, &["add", "-A", "--", SYNC_BUNDLES_DIR]).await?;
             let has_staged = !run_git_status_ok(
                 &repo_path,
                 &["diff", "--cached", "--quiet", "--", SYNC_BUNDLES_DIR],
@@ -347,6 +399,7 @@ pub async fn sync_via_git(
         )));
     }
 
+    report.pruned_bundles = pruned_set.into_iter().collect();
     Ok(report)
 }
 
@@ -671,6 +724,56 @@ fn read_bundles_from_dir(bundles_dir: &Path) -> SyncStoreResult<Vec<(String, Vec
         out.push((peer_id, bytes));
     }
     Ok(out)
+}
+
+fn prune_retired_bundles_in_dir(
+    bundles_dir: &Path,
+    retired_ids: &HashSet<String>,
+    local_machine_id: &str,
+) -> SyncStoreResult<Vec<String>> {
+    if retired_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    match fs::symlink_metadata(bundles_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(SyncStoreError::InvalidConfig(format!(
+                    "bundles path is not a regular directory: {}",
+                    bundles_dir.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    }
+
+    let mut pruned = Vec::new();
+    for entry in fs::read_dir(bundles_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if ext != SYNC_BUNDLE_EXT {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem == local_machine_id || validate_machine_id(stem).is_err() {
+            continue;
+        }
+        if retired_ids.contains(stem) {
+            fs::remove_file(&path)?;
+            pruned.push(stem.to_string());
+        }
+    }
+    pruned.sort();
+    Ok(pruned)
 }
 
 fn ensure_bundles_dir(bundles_dir: &Path) -> SyncStoreResult<()> {
@@ -1328,5 +1431,173 @@ mod tests {
         let rep2 = sync_via_git(&paths, &cfg).await.unwrap();
         assert!(!rep2.committed);
         assert!(!rep2.pushed);
+    }
+
+    #[tokio::test]
+    async fn bare_git_sync_prunes_retired_machine_zombie_bundle_and_propagates_gc() {
+        let (base, paths_a, paths_b, id_a, id_b, password) = setup_cluster_pair();
+        let bare = base.path().join("remote.git");
+        init_bare_repo(&bare).await;
+
+        // Register both nodes in the shared MachineStore so removal records a Machine tombstone.
+        MachineStore::new(paths_a.clone())
+            .upsert(id_a.to_machine_record(None, None, false).unwrap())
+            .unwrap();
+        MachineStore::new(paths_b.clone())
+            .upsert(id_b.to_machine_record(None, None, false).unwrap())
+            .unwrap();
+        Vault::new(paths_a.clone())
+            .set("shared/from_a", SecretKind::Token, "val-a".into())
+            .unwrap();
+        Vault::new(paths_b.clone())
+            .set("shared/from_b", SecretKind::Token, "val-b".into())
+            .unwrap();
+
+        let repo_a = base.path().join("repo-a");
+        let repo_b = base.path().join("repo-b");
+        let cfg_a = GitSyncConfig {
+            enabled: true,
+            repo_path: Some(repo_a.display().to_string()),
+            remote: Some(bare.display().to_string()),
+            branch: Some("main".into()),
+        };
+        let cfg_b = GitSyncConfig {
+            enabled: true,
+            repo_path: Some(repo_b.display().to_string()),
+            remote: Some(bare.display().to_string()),
+            branch: Some("main".into()),
+        };
+
+        // Bidirectional sync between A and B.
+        sync_via_git(&paths_a, &cfg_a).await.unwrap();
+        sync_via_git(&paths_b, &cfg_b).await.unwrap();
+        let rep_a_sync = sync_via_git(&paths_a, &cfg_a).await.unwrap();
+        assert_eq!(rep_a_sync.pulled_peers, vec![id_b.machine_id.clone()]);
+        assert!(rep_a_sync.pruned_bundles.is_empty());
+
+        let bundle_a_rel = format!("{SYNC_BUNDLES_DIR}/{}.{SYNC_BUNDLE_EXT}", id_a.machine_id);
+        let bundle_b_rel = format!("{SYNC_BUNDLES_DIR}/{}.{SYNC_BUNDLE_EXT}", id_b.machine_id);
+        assert!(repo_a.join(&bundle_a_rel).is_file());
+        assert!(repo_a.join(&bundle_b_rel).is_file());
+
+        // Node A retires Node B via MachineStore::remove("node-b") and syncs.
+        MachineStore::new(paths_a.clone()).remove("node-b").unwrap();
+        let rep_gc = sync_via_git(&paths_a, &cfg_a).await.unwrap();
+        assert!(rep_gc.committed);
+        assert!(rep_gc.pushed);
+        assert_eq!(rep_gc.pruned_bundles, vec![id_b.machine_id.clone()]);
+        assert!(
+            !rep_gc.pulled_peers.contains(&id_b.machine_id),
+            "retired peer bundle must not be re-merged"
+        );
+        assert!(!repo_a.join(&bundle_b_rel).exists());
+        assert!(repo_a.join(&bundle_a_rel).is_file());
+
+        // Verify the bare Git remote HEAD tree physically removed `bundles/<id_b>.smsync`.
+        let tree_files =
+            run_git_checked(&bare, &["ls-tree", "-r", "--name-only", "refs/heads/main"])
+                .await
+                .unwrap();
+        let tracked: Vec<&str> = tree_files.lines().map(str::trim).collect();
+        assert!(tracked.contains(&bundle_a_rel.as_str()));
+        assert!(
+            !tracked.contains(&bundle_b_rel.as_str()),
+            "bare git repo must not retain retired bundle {bundle_b_rel}, got {tracked:?}"
+        );
+
+        // New Node C joins the cluster and syncs from the same bare repo: must never pull id_b.
+        let dir_c = base.path().join("sm-c");
+        let paths_c = SmPaths::from_root(&dir_c);
+        let seed_pkg = base.path().join("seed-c.smpkg");
+        let mig_key = MigrationKey::generate();
+        export_package(&paths_a, &seed_pkg, &mig_key, ExportOptions::default()).unwrap();
+        import_package(&seed_pkg, &paths_c, &mig_key).unwrap();
+        Vault::new(paths_c.clone()).unlock(&password).unwrap();
+        let id_c =
+            LocalMachineIdentity::join_cluster(&paths_c, "node-c", &id_a.cluster_key).unwrap();
+        MachineStore::new(paths_c.clone())
+            .upsert(id_c.to_machine_record(None, None, false).unwrap())
+            .unwrap();
+
+        let repo_c = base.path().join("repo-c");
+        let cfg_c = GitSyncConfig {
+            enabled: true,
+            repo_path: Some(repo_c.display().to_string()),
+            remote: Some(bare.display().to_string()),
+            branch: Some("main".into()),
+        };
+        let rep_c = sync_via_git(&paths_c, &cfg_c).await.unwrap();
+        assert_eq!(rep_c.pulled_peers, vec![id_a.machine_id.clone()]);
+        assert!(!rep_c.pulled_peers.contains(&id_b.machine_id));
+        assert!(!repo_c.join(&bundle_b_rel).exists());
+        let machines_c: Vec<String> = MachineStore::new(paths_c.clone())
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.machine_id)
+            .collect();
+        assert!(!machines_c.contains(&id_b.machine_id));
+        assert!(machines_c.contains(&id_a.machine_id));
+        assert!(machines_c.contains(&id_c.machine_id));
+
+        // Indirect tombstone discovery: if a stale zombie bundle for `id_b` is reintroduced on
+        // remote alongside `id_a`'s tombstone bundle, a fresh node D that doesn't yet have the
+        // tombstone locally discovers it via merge and still prunes `id_b` in one pass.
+        run_git_checked(&repo_a, &["pull", "--ff-only", "origin", "main"])
+            .await
+            .unwrap();
+        let zombie_bytes = seal_sync_bundle(
+            &export_sync_bundle(&paths_b).unwrap(),
+            &id_a.cluster_key_bytes().unwrap(),
+        )
+        .unwrap();
+        atomic_write_bundle_file(&repo_a.join(&bundle_b_rel), &zombie_bytes).unwrap();
+        run_git_checked(&repo_a, &["add", "--", &bundle_b_rel])
+            .await
+            .unwrap();
+        run_git_checked(
+            &repo_a,
+            &[
+                "-c",
+                "user.name=sm-sync",
+                "-c",
+                "user.email=sm-sync@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "reintroduce zombie bundle for indirect gc test",
+            ],
+        )
+        .await
+        .unwrap();
+        run_git_checked(&repo_a, &["push", "origin", "main"])
+            .await
+            .unwrap();
+
+        let dir_d = base.path().join("sm-d");
+        let paths_d = SmPaths::from_root(&dir_d);
+        let seed_d_pkg = base.path().join("seed-d.smpkg");
+        let mig_key_d = MigrationKey::generate();
+        export_package(&paths_b, &seed_d_pkg, &mig_key_d, ExportOptions::default()).unwrap();
+        import_package(&seed_d_pkg, &paths_d, &mig_key_d).unwrap();
+        Vault::new(paths_d.clone()).unlock(&password).unwrap();
+        let _id_d =
+            LocalMachineIdentity::join_cluster(&paths_d, "node-d", &id_a.cluster_key).unwrap();
+        let repo_d = base.path().join("repo-d");
+        let cfg_d = GitSyncConfig {
+            enabled: true,
+            repo_path: Some(repo_d.display().to_string()),
+            remote: Some(bare.display().to_string()),
+            branch: Some("main".into()),
+        };
+        let rep_d = sync_via_git(&paths_d, &cfg_d).await.unwrap();
+        assert_eq!(rep_d.pruned_bundles, vec![id_b.machine_id.clone()]);
+        assert!(!repo_d.join(&bundle_b_rel).exists());
+        let tree_after_d =
+            run_git_checked(&bare, &["ls-tree", "-r", "--name-only", "refs/heads/main"])
+                .await
+                .unwrap();
+        assert!(!tree_after_d.lines().any(|l| l.trim() == bundle_b_rel));
     }
 }

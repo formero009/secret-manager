@@ -28,7 +28,9 @@ use sm_core::{
     LocalMachineIdentity, S3SyncConfig, SmPaths, SyncMergeSummary, MAX_SYNC_BUNDLE_BYTES,
 };
 
-use crate::sync_git::{accumulate_merge_summary, SYNC_BUNDLES_DIR, SYNC_BUNDLE_EXT};
+use crate::sync_git::{
+    accumulate_merge_summary, compute_retired_machine_ids, SYNC_BUNDLES_DIR, SYNC_BUNDLE_EXT,
+};
 pub use crate::sync_git::{SyncStoreError, SyncStoreResult};
 
 /// Default AWS region used when [`S3SyncConfig::region`] is omitted.
@@ -130,6 +132,9 @@ pub struct S3SyncReport {
     pub uploaded_key: String,
     /// Size in bytes of the uploaded sealed bundle.
     pub bytes_uploaded: usize,
+    /// Retired peer machine IDs whose stale remote `.smsync` bundles were deleted.
+    #[serde(default)]
+    pub pruned_bundles: Vec<String>,
 }
 
 /// Signed S3 HTTP request produced by the SigV4 signer.
@@ -205,17 +210,27 @@ pub async fn sync_via_s3(
 
     // 1. List all bundle objects via paginated `ListObjectsV2`.
     let keys = list_bundle_keys(&client, &resolved, creds, &bundles_prefix).await?;
+    let mut remote_bundles: Vec<(String, String)> = keys
+        .into_iter()
+        .filter_map(|key| {
+            let peer_id = extract_peer_id_from_key(&bundles_prefix, &key)?;
+            Some((peer_id, key))
+        })
+        .collect();
+    remote_bundles.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    // 2. Download every matching `<prefix>bundles/<machine_id>.smsync` object.
+    // Snapshot already-known retired machines so we avoid downloading or re-merging zombie bundles.
+    let initial_retired_ids = compute_retired_machine_ids(paths)?;
+
+    // 2. Download every active `<prefix>bundles/<machine_id>.smsync` object.
     let mut downloaded: Vec<(String, Vec<u8>)> = Vec::new();
-    for key in keys {
-        let Some(peer_id) = extract_peer_id_from_key(&bundles_prefix, &key) else {
+    for (peer_id, key) in &remote_bundles {
+        if peer_id != &local_machine_id && initial_retired_ids.contains(peer_id) {
             continue;
-        };
-        let bytes = get_s3_object(&client, &resolved, creds, &key).await?;
-        downloaded.push((peer_id, bytes));
+        }
+        let bytes = get_s3_object(&client, &resolved, creds, key).await?;
+        downloaded.push((peer_id.clone(), bytes));
     }
-    downloaded.sort_by(|a, b| a.0.cmp(&b.0));
 
     // 3. Authenticate ALL downloaded bundles BEFORE touching the local vault.
     let mut opened = Vec::with_capacity(downloaded.len());
@@ -238,6 +253,7 @@ pub async fn sync_via_s3(
         pushed: false,
         uploaded_key: format!("{bundles_prefix}{local_machine_id}.{SYNC_BUNDLE_EXT}"),
         bytes_uploaded: 0,
+        pruned_bundles: Vec::new(),
     };
 
     for (peer_id, bundle) in opened {
@@ -258,6 +274,22 @@ pub async fn sync_via_s3(
 
     report.pushed = true;
     report.bytes_uploaded = sealed.len();
+
+    // 5. Recompute retired machine IDs after merging (capturing any newly pulled machine
+    // tombstones) and DELETE stale remote zombie `.smsync` objects via SigV4.
+    let latest_retired_ids = compute_retired_machine_ids(paths)?;
+    if !latest_retired_ids.is_empty() {
+        let mut pruned = BTreeSet::new();
+        for (peer_id, key) in &remote_bundles {
+            if peer_id == &local_machine_id || !latest_retired_ids.contains(peer_id) {
+                continue;
+            }
+            delete_s3_object(&client, &resolved, creds, key).await?;
+            pruned.insert(peer_id.clone());
+        }
+        report.pruned_bundles = pruned.into_iter().collect();
+    }
+
     Ok(report)
 }
 
@@ -498,6 +530,37 @@ async fn put_s3_object(
         return Err(classify_s3_http_error("PutObject", status, &preview));
     }
     Ok(())
+}
+
+async fn delete_s3_object(
+    client: &Client,
+    target: &ResolvedS3Target,
+    creds: &S3Credentials,
+    object_key: &str,
+) -> SyncStoreResult<()> {
+    let signed = sign_s3_request(
+        "DELETE",
+        &target.endpoint_url,
+        &target.region,
+        &target.bucket,
+        Some(object_key),
+        target.path_style,
+        &[],
+        &[],
+        b"",
+        creds,
+    )?;
+
+    let resp = send_signed_request(client, &signed, None).await?;
+    let status = resp.status();
+    if status == StatusCode::OK
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_FOUND
+    {
+        return Ok(());
+    }
+    let preview = read_bounded_body(resp, 4096).await.unwrap_or_default();
+    Err(classify_s3_http_error("DeleteObject", status, &preview))
 }
 
 async fn send_signed_request(
@@ -1541,6 +1604,7 @@ mod tests {
         secret_key: String,
         max_keys_per_page: usize,
         objects: Mutex<BTreeMap<String, Vec<u8>>>,
+        deleted_keys: Mutex<Vec<String>>,
         verified_requests: AtomicUsize,
         rejected_requests: AtomicUsize,
     }
@@ -1574,6 +1638,7 @@ mod tests {
                 secret_key: secret_key.to_string(),
                 max_keys_per_page,
                 objects: Mutex::new(BTreeMap::new()),
+                deleted_keys: Mutex::new(Vec::new()),
                 verified_requests: AtomicUsize::new(0),
                 rejected_requests: AtomicUsize::new(0),
             });
@@ -1774,6 +1839,22 @@ mod tests {
                 state.objects.lock().unwrap().insert(key, body);
                 write_http_response(&mut stream, 200, "OK", "text/plain", b"").await?;
             }
+            "DELETE" => {
+                let existed = state.objects.lock().unwrap().remove(&key).is_some();
+                state.deleted_keys.lock().unwrap().push(key);
+                if existed {
+                    write_http_response(&mut stream, 204, "No Content", "text/plain", b"").await?;
+                } else {
+                    write_http_response(
+                        &mut stream,
+                        404,
+                        "Not Found",
+                        "application/xml",
+                        b"<Error><Code>NoSuchKey</Code></Error>",
+                    )
+                    .await?;
+                }
+            }
             _ => {
                 write_http_response(&mut stream, 405, "Method Not Allowed", "text/plain", b"")
                     .await?;
@@ -1959,6 +2040,11 @@ mod tests {
         content_type: &str,
         body: &[u8],
     ) -> std::io::Result<()> {
+        if status == 204 {
+            let header = format!("HTTP/1.1 {status} {reason}\r\nConnection: close\r\n\r\n");
+            stream.write_all(header.as_bytes()).await?;
+            return stream.flush().await;
+        }
         let header = format!(
             "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
@@ -2236,5 +2322,151 @@ mod tests {
             ),
             Err(SyncStoreError::InvalidConfig(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn mock_s3_sigv4_prunes_retired_machine_zombie_bundle_and_node_c_skips_it() {
+        let (base, paths_a, paths_b, id_a, id_b, password) = setup_cluster_pair();
+
+        sm_core::MachineStore::new(paths_a.clone())
+            .upsert(id_a.to_machine_record(None, None, false).unwrap())
+            .unwrap();
+        sm_core::MachineStore::new(paths_b.clone())
+            .upsert(id_b.to_machine_record(None, None, false).unwrap())
+            .unwrap();
+        Vault::new(paths_a.clone())
+            .set("s3/secret_a", SecretKind::Token, "val-a".into())
+            .unwrap();
+        Vault::new(paths_b.clone())
+            .set("s3/secret_b", SecretKind::Token, "val-b".into())
+            .unwrap();
+
+        let server = MockS3Server::start(
+            "gc-bucket",
+            "us-east-1",
+            "AKIA_GC_KEY",
+            "SECRET_GC_KEY_1234567890",
+            2,
+        )
+        .await;
+        let s3_cfg = S3SyncConfig {
+            enabled: true,
+            endpoint: Some(server.endpoint.clone()),
+            region: Some("us-east-1".into()),
+            bucket: Some("gc-bucket".into()),
+            prefix: Some("cluster-1".into()),
+            access_key_secret: None,
+            secret_key_secret: None,
+            path_style: true,
+        };
+        let creds = S3Credentials::new("AKIA_GC_KEY", "SECRET_GC_KEY_1234567890");
+
+        // 1. Node A and Node B sync with each other via Mock S3.
+        sync_via_s3(&paths_a, &s3_cfg, &creds).await.unwrap();
+        sync_via_s3(&paths_b, &s3_cfg, &creds).await.unwrap();
+        let rep_a_pre = sync_via_s3(&paths_a, &s3_cfg, &creds).await.unwrap();
+        assert_eq!(rep_a_pre.pulled_peers, vec![id_b.machine_id.clone()]);
+        assert!(rep_a_pre.pruned_bundles.is_empty());
+
+        let key_a = format!("cluster-1/bundles/{}.{SYNC_BUNDLE_EXT}", id_a.machine_id);
+        let key_b = format!("cluster-1/bundles/{}.{SYNC_BUNDLE_EXT}", id_b.machine_id);
+        {
+            let objs = server.state.objects.lock().unwrap();
+            assert!(objs.contains_key(&key_a));
+            assert!(objs.contains_key(&key_b));
+        }
+
+        // 2. Node A retires Node B (`linux-b`) and syncs: S3 must receive a SigV4-verified DELETE.
+        sm_core::MachineStore::new(paths_a.clone())
+            .remove("linux-b")
+            .unwrap();
+        let rep_gc = sync_via_s3(&paths_a, &s3_cfg, &creds).await.unwrap();
+        assert!(rep_gc.pushed);
+        assert_eq!(rep_gc.pruned_bundles, vec![id_b.machine_id.clone()]);
+        assert!(
+            !rep_gc.pulled_peers.contains(&id_b.machine_id),
+            "retired peer must not be downloaded or merged"
+        );
+        {
+            let objs = server.state.objects.lock().unwrap();
+            assert!(objs.contains_key(&key_a));
+            assert!(
+                !objs.contains_key(&key_b),
+                "retired S3 bundle {key_b} must be physically deleted"
+            );
+        }
+        {
+            let deleted = server.state.deleted_keys.lock().unwrap();
+            assert_eq!(*deleted, vec![key_b.clone()]);
+        }
+        assert_eq!(server.state.rejected_requests.load(Ordering::SeqCst), 0);
+
+        // 3. New Node C syncs from the same S3 bucket: must not pull retired `id_b`.
+        let dir_c = base.path().join("sm-c");
+        let paths_c = SmPaths::from_root(&dir_c);
+        let pkg_c = base.path().join("seed-c.smpkg");
+        let mig_key_c = MigrationKey::generate();
+        export_package(&paths_a, &pkg_c, &mig_key_c, ExportOptions::default()).unwrap();
+        import_package(&pkg_c, &paths_c, &mig_key_c).unwrap();
+        Vault::new(paths_c.clone()).unlock(&password).unwrap();
+        let id_c =
+            LocalMachineIdentity::join_cluster(&paths_c, "node-c", &id_a.cluster_key).unwrap();
+        sm_core::MachineStore::new(paths_c.clone())
+            .upsert(id_c.to_machine_record(None, None, false).unwrap())
+            .unwrap();
+
+        let rep_c = sync_via_s3(&paths_c, &s3_cfg, &creds).await.unwrap();
+        assert_eq!(rep_c.pulled_peers, vec![id_a.machine_id.clone()]);
+        assert!(!rep_c.pulled_peers.contains(&id_b.machine_id));
+        let machines_c: Vec<String> = sm_core::MachineStore::new(paths_c.clone())
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.machine_id)
+            .collect();
+        assert!(!machines_c.contains(&id_b.machine_id));
+        assert!(machines_c.contains(&id_a.machine_id));
+        assert!(machines_c.contains(&id_c.machine_id));
+
+        // 4. Verify `delete_s3_object` treats 404 Not Found as idempotent success and rejects bad SigV4.
+        let resolved = ResolvedS3Target::from_config(&s3_cfg).unwrap();
+        let client = build_s3_http_client(&resolved.endpoint_url).unwrap();
+        delete_s3_object(&client, &resolved, &creds, &key_b)
+            .await
+            .unwrap();
+        let bad_creds = S3Credentials::new("AKIA_GC_KEY", "WRONG_DELETE_SECRET");
+        let bad_err = delete_s3_object(&client, &resolved, &bad_creds, &key_a)
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_err, SyncStoreError::AuthFailed(_)));
+        assert!(!bad_err.to_string().contains("WRONG_DELETE_SECRET"));
+
+        // 5. Indirect tombstone discovery: re-insert zombie `key_b` into S3; fresh Node D without
+        // the local tombstone merges `key_a`, discovers the tombstone, and deletes `key_b`.
+        let zombie_blob = seal_sync_bundle(
+            &export_sync_bundle(&paths_b).unwrap(),
+            &id_a.cluster_key_bytes().unwrap(),
+        )
+        .unwrap();
+        server
+            .state
+            .objects
+            .lock()
+            .unwrap()
+            .insert(key_b.clone(), zombie_blob);
+
+        let dir_d = base.path().join("sm-d");
+        let paths_d = SmPaths::from_root(&dir_d);
+        let pkg_d = base.path().join("seed-d.smpkg");
+        let mig_key_d = MigrationKey::generate();
+        export_package(&paths_b, &pkg_d, &mig_key_d, ExportOptions::default()).unwrap();
+        import_package(&pkg_d, &paths_d, &mig_key_d).unwrap();
+        Vault::new(paths_d.clone()).unlock(&password).unwrap();
+        let _id_d =
+            LocalMachineIdentity::join_cluster(&paths_d, "node-d", &id_a.cluster_key).unwrap();
+
+        let rep_d = sync_via_s3(&paths_d, &s3_cfg, &creds).await.unwrap();
+        assert_eq!(rep_d.pruned_bundles, vec![id_b.machine_id.clone()]);
+        assert!(!server.state.objects.lock().unwrap().contains_key(&key_b));
     }
 }

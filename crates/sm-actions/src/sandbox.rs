@@ -50,6 +50,26 @@ pub const SANDBOX_BACKEND_FULL_UNRESTRICTED: &str = "full-unrestricted";
 #[cfg(target_os = "macos")]
 const MACOS_SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
 
+/// Default build cache environment variables and their relative subdirectories under the
+/// isolated workspace-dev cache root.
+const BUILD_CACHE_SUBDIRS: &[(&str, &str)] = &[
+    ("XDG_CACHE_HOME", "xdg"),
+    ("NPM_CONFIG_CACHE", "npm"),
+    ("PIP_CACHE_DIR", "pip"),
+    ("UV_CACHE_DIR", "uv"),
+    ("GOCACHE", "go-build"),
+    ("PYTHONPYCACHEPREFIX", "pycache"),
+];
+
+/// Optional isolated build-cache and Cargo toolchain paths enforced by OS kernel sandboxes.
+#[derive(Debug, Default, Clone)]
+struct SandboxDevPaths {
+    /// Canonicalized isolated persistent (or per-exec fallback) build cache root (`WorkspaceDev` only).
+    cache_root: Option<PathBuf>,
+    /// Canonicalized host Cargo home directory (if present and safe).
+    cargo_home: Option<PathBuf>,
+}
+
 /// Exact-match environment variable names blocked from injection and scrubbed from child env
 /// to prevent dynamic-loader, shell-startup, pager, editor, or git-hook execution hijacking.
 const DANGEROUS_ENV_KEYS: &[&str] = &[
@@ -487,6 +507,13 @@ pub async fn workspace_exec(spec: SandboxExecSpec) -> WorkspaceResult<SandboxExe
     let safe_env = filter_safe_env(&spec.env, use_sandbox)?;
     let exec_tmp = ExecTempDir::create()?;
     let sensitive_dirs = collect_sensitive_dirs(&spec.ctx);
+    let dev_paths = prepare_sandbox_dev_paths(
+        &spec.ctx,
+        &safe_env,
+        &canonical_root,
+        exec_tmp.canonical_path(),
+        &sensitive_dirs,
+    )?;
 
     let (mut cmd, sandbox_backend) = build_sandboxed_command(
         &spec,
@@ -494,6 +521,7 @@ pub async fn workspace_exec(spec: SandboxExecSpec) -> WorkspaceResult<SandboxExe
         &canonical_cwd,
         exec_tmp.canonical_path(),
         &sensitive_dirs,
+        &dev_paths,
         &program,
         &args,
     )?;
@@ -518,6 +546,16 @@ pub async fn workspace_exec(spec: SandboxExecSpec) -> WorkspaceResult<SandboxExe
             || upper.starts_with("GIT_CONFIG_VALUE_")
         {
             cmd.env_remove(&k);
+        }
+    }
+
+    // Inject isolated build-cache env defaults in `WorkspaceDev` before caller `safe_env`
+    // so callers can still override any cache variable explicitly.
+    if spec.ctx.mode == SandboxMode::WorkspaceDev {
+        if let Some(ref cache_root) = dev_paths.cache_root {
+            for (env_key, subdir) in BUILD_CACHE_SUBDIRS {
+                cmd.env(env_key, cache_root.join(subdir));
+            }
         }
     }
 
@@ -652,6 +690,210 @@ async fn join_read_task(
     }
 }
 
+fn paths_overlap_any(path: &Path, others: &[PathBuf]) -> bool {
+    others
+        .iter()
+        .any(|other| path.starts_with(other) || other.starts_with(path))
+}
+
+fn current_cache_owner_tag(canonical_exec_tmp: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = fs::metadata(canonical_exec_tmp) {
+            return meta.uid().to_string();
+        }
+        "0".to_string()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = canonical_exec_tmp;
+        let raw = std::env::var("USERNAME")
+            .or_else(|_| std::env::var("USER"))
+            .unwrap_or_else(|_| "user".to_string());
+        let clean: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(32)
+            .collect();
+        if clean.is_empty() {
+            "user".to_string()
+        } else {
+            clean
+        }
+    }
+}
+
+fn workspace_cache_hash_prefix(canonical_root: &Path) -> String {
+    let digest = crate::workspace_fs::sha256_hex(canonical_root.as_os_str().as_encoded_bytes());
+    digest[..16].to_string()
+}
+
+fn try_init_verified_cache_root(
+    candidate: &Path,
+    canonical_root: &Path,
+    sensitive_dirs: &[PathBuf],
+) -> std::result::Result<PathBuf, String> {
+    let pfs = sm_core::private_fs();
+    if let Ok(meta) = fs::symlink_metadata(candidate) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!(
+                "cache root '{}' is a symlink or non-directory",
+                candidate.display()
+            ));
+        }
+    }
+    pfs.ensure_private_dir(candidate)
+        .map_err(|e| format!("ensure_private_dir failed: {e}"))?;
+    pfs.validate_private_dir(candidate)
+        .map_err(|e| format!("validate_private_dir failed: {e}"))?;
+
+    let canon = fs::canonicalize(candidate).map_err(|e| format!("canonicalize failed: {e}"))?;
+    if canon == Path::new("/")
+        || canonical_root.starts_with(&canon)
+        || paths_overlap_any(&canon, sensitive_dirs)
+    {
+        return Err(format!(
+            "cache root '{}' overlaps root, workspace ancestor, or sensitive directory",
+            canon.display()
+        ));
+    }
+
+    for &(_, subdir) in BUILD_CACHE_SUBDIRS {
+        let sub_path = canon.join(subdir);
+        if let Ok(meta) = fs::symlink_metadata(&sub_path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "cache subdir '{}' is a symlink or non-directory",
+                    sub_path.display()
+                ));
+            }
+        }
+        pfs.ensure_private_dir(&sub_path)
+            .map_err(|e| format!("ensure_private_dir({subdir}) failed: {e}"))?;
+        pfs.validate_private_dir(&sub_path)
+            .map_err(|e| format!("validate_private_dir({subdir}) failed: {e}"))?;
+        let canon_sub = fs::canonicalize(&sub_path)
+            .map_err(|e| format!("canonicalize({subdir}) failed: {e}"))?;
+        if !canon_sub.starts_with(&canon) {
+            return Err(format!(
+                "cache subdir '{}' escaped cache root",
+                sub_path.display()
+            ));
+        }
+    }
+
+    Ok(canon)
+}
+
+fn prepare_workspace_dev_cache(
+    canonical_root: &Path,
+    canonical_exec_tmp: &Path,
+    sensitive_dirs: &[PathBuf],
+) -> WorkspaceResult<PathBuf> {
+    let owner_tag = current_cache_owner_tag(canonical_exec_tmp);
+    let ws_hash = workspace_cache_hash_prefix(canonical_root);
+    let persistent_candidate =
+        std::env::temp_dir().join(format!("sm-ws-cache-{owner_tag}-{ws_hash}"));
+
+    match try_init_verified_cache_root(&persistent_candidate, canonical_root, sensitive_dirs) {
+        Ok(canon) => Ok(canon),
+        Err(reason) => {
+            tracing::warn!(
+                path = %persistent_candidate.display(),
+                error = %reason,
+                "persistent workspace build cache verification failed; falling back to per-exec cache"
+            );
+            let fallback = canonical_exec_tmp.join("cache");
+            try_init_verified_cache_root(&fallback, canonical_root, sensitive_dirs).map_err(|e| {
+                WorkspaceError::Io(format!("failed to initialize fallback sandbox cache: {e}"))
+            })
+        }
+    }
+}
+
+fn resolve_cargo_home(
+    ctx: &WorkspaceContext,
+    safe_env: &[(String, String)],
+    canonical_root: &Path,
+    sensitive_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    let explicit_env_cargo = safe_env
+        .iter()
+        .rev()
+        .find(|(k, v)| k == "CARGO_HOME" && !v.trim().is_empty())
+        .map(|(_, v)| PathBuf::from(v));
+
+    let raw_candidate = if let Some(p) = explicit_env_cargo {
+        p
+    } else {
+        let system_home = sm_core::platform::platform_paths().home_dir().ok();
+        let has_overridden_user_home = match (&ctx.user_home, &system_home) {
+            (Some(explicit), Some(sys)) if !explicit.as_os_str().is_empty() => explicit != sys,
+            (Some(explicit), None) if !explicit.as_os_str().is_empty() => true,
+            _ => false,
+        };
+        if has_overridden_user_home {
+            ctx.user_home.as_ref()?.join(".cargo")
+        } else if let Some(env_cargo) = std::env::var_os("CARGO_HOME") {
+            if !env_cargo.is_empty() {
+                PathBuf::from(env_cargo)
+            } else {
+                effective_user_home(ctx)?.join(".cargo")
+            }
+        } else {
+            effective_user_home(ctx)?.join(".cargo")
+        }
+    };
+
+    let meta = fs::metadata(&raw_candidate).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let canon = fs::canonicalize(&raw_candidate).ok()?;
+    if canon == Path::new("/")
+        || canonical_root.starts_with(&canon)
+        || paths_overlap_any(&canon, sensitive_dirs)
+    {
+        return None;
+    }
+    if let Some(home) = effective_user_home(ctx) {
+        let canon_home = fs::canonicalize(&home).unwrap_or(home);
+        if canon == canon_home {
+            return None;
+        }
+    }
+    Some(canon)
+}
+
+fn prepare_sandbox_dev_paths(
+    ctx: &WorkspaceContext,
+    safe_env: &[(String, String)],
+    canonical_root: &Path,
+    canonical_exec_tmp: &Path,
+    sensitive_dirs: &[PathBuf],
+) -> WorkspaceResult<SandboxDevPaths> {
+    match ctx.mode {
+        SandboxMode::WorkspaceDev => {
+            let cache_root =
+                prepare_workspace_dev_cache(canonical_root, canonical_exec_tmp, sensitive_dirs)?;
+            let cargo_home = resolve_cargo_home(ctx, safe_env, canonical_root, sensitive_dirs);
+            Ok(SandboxDevPaths {
+                cache_root: Some(cache_root),
+                cargo_home,
+            })
+        }
+        SandboxMode::Readonly => {
+            let cargo_home = resolve_cargo_home(ctx, safe_env, canonical_root, sensitive_dirs);
+            Ok(SandboxDevPaths {
+                cache_root: None,
+                cargo_home,
+            })
+        }
+        SandboxMode::Full => Ok(SandboxDevPaths::default()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_sandboxed_command(
     spec: &SandboxExecSpec,
@@ -659,6 +901,7 @@ fn build_sandboxed_command(
     canonical_cwd: &Path,
     canonical_exec_tmp: &Path,
     sensitive_dirs: &[PathBuf],
+    dev_paths: &SandboxDevPaths,
     program: &str,
     args: &[String],
 ) -> WorkspaceResult<(Command, &'static str)> {
@@ -672,11 +915,12 @@ fn build_sandboxed_command(
     {
         let sandbox_exec = Path::new(MACOS_SANDBOX_EXEC_PATH);
         if is_executable_file(sandbox_exec) {
-            let profile = build_macos_sbpl_profile(
+            let profile = build_macos_sbpl_profile_with_dev_paths(
                 spec.ctx.mode,
                 canonical_root,
                 canonical_exec_tmp,
                 sensitive_dirs,
+                dev_paths,
             )?;
             let mut cmd = Command::new(sandbox_exec);
             cmd.arg("-p")
@@ -700,12 +944,13 @@ fn build_sandboxed_command(
     #[cfg(target_os = "linux")]
     {
         if let Some(bwrap_bin) = find_executable_in_path("bwrap") {
-            let bwrap_args = build_linux_bwrap_args(
+            let bwrap_args = build_linux_bwrap_args_with_dev_paths(
                 spec.ctx.mode,
                 canonical_root,
                 canonical_cwd,
                 canonical_exec_tmp,
                 sensitive_dirs,
+                dev_paths,
                 program,
                 args,
             )?;
@@ -725,7 +970,12 @@ fn build_sandboxed_command(
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (canonical_root, canonical_exec_tmp, sensitive_dirs);
+        let _ = (
+            canonical_root,
+            canonical_exec_tmp,
+            sensitive_dirs,
+            dev_paths,
+        );
         if spec.require_os_sandbox {
             return Err(WorkspaceError::PolicyDenied(
                 "OS-level kernel sandbox is not supported on this platform and require_os_sandbox is true".into(),
@@ -806,6 +1056,22 @@ pub fn build_macos_sbpl_profile(
     canonical_exec_tmp: &Path,
     sensitive_dirs: &[PathBuf],
 ) -> WorkspaceResult<String> {
+    build_macos_sbpl_profile_with_dev_paths(
+        mode,
+        canonical_workspace,
+        canonical_exec_tmp,
+        sensitive_dirs,
+        &SandboxDevPaths::default(),
+    )
+}
+
+fn build_macos_sbpl_profile_with_dev_paths(
+    mode: SandboxMode,
+    canonical_workspace: &Path,
+    canonical_exec_tmp: &Path,
+    sensitive_dirs: &[PathBuf],
+    dev_paths: &SandboxDevPaths,
+) -> WorkspaceResult<String> {
     let ws_esc = escape_sbpl_string(canonical_workspace)?;
     let ws_ere_ci = escape_sbpl_ere_ci(canonical_workspace)?;
     let tmp_esc = escape_sbpl_string(canonical_exec_tmp)?;
@@ -837,6 +1103,24 @@ pub fn build_macos_sbpl_profile(
         sbpl.push_str(&format!(
             "(allow file-write* (regex #\"^{ws_ere_ci}/(.*/)?\\.[eE][nN][vV]\\.([eE][xX][aA][mM][pP][lL][eE]|[sS][aA][mM][pP][lL][eE]|[tT][eE][mM][pP][lL][aA][tT][eE])$\") (regex #\"^{ws_ere_ci}/(.*/)?[iI][dD]_([rR][sS][aA]|[eE][dD]25519|[eE][cC][dD][sS][aA]|[dD][sS][aA])[^/]*\\.[pP][uU][bB]$\"))\n"
         ));
+
+        // Allow writes to the isolated persistent build cache root (physically outside `$SM_HOME`).
+        if let Some(ref cache_root) = dev_paths.cache_root {
+            let cache_esc = escape_sbpl_string(cache_root)?;
+            sbpl.push_str(&format!("(allow file-write* (subpath \"{cache_esc}\"))\n"));
+        }
+
+        // Allow Cargo registry/git caches and package-cache lock files so `cargo check/test/build`
+        // works inside Seatbelt without opening `$CARGO_HOME/bin`, `config*`, or `credentials*`.
+        if let Some(ref cargo_home) = dev_paths.cargo_home {
+            let reg_esc = escape_sbpl_string(&cargo_home.join("registry"))?;
+            let git_esc = escape_sbpl_string(&cargo_home.join("git"))?;
+            let pkg_cache_esc = escape_sbpl_string(&cargo_home.join(".package-cache"))?;
+            let pkg_cache_mut_esc = escape_sbpl_string(&cargo_home.join(".package-cache-mutate"))?;
+            sbpl.push_str(&format!(
+                "(allow file-write* (subpath \"{reg_esc}\") (subpath \"{git_esc}\") (literal \"{pkg_cache_esc}\") (literal \"{pkg_cache_mut_esc}\"))\n"
+            ));
+        }
     }
 
     sbpl.push_str(&format!(
@@ -852,6 +1136,23 @@ pub fn build_macos_sbpl_profile(
     sbpl.push_str(
         "(allow file-read* (regex #\"/\\.[eE][nN][vV]\\.([eE][xX][aA][mM][pP][lL][eE]|[sS][aA][mM][pP][lL][eE]|[tT][eE][mM][pP][lL][aA][tT][eE])$\") (regex #\"/[iI][dD]_([rR][sS][aA]|[eE][dD]25519|[eE][cC][dD][sS][aA]|[dD][sS][aA])[^/]*\\.[pP][uU][bB]$\"))\n",
     );
+
+    // Explicitly harden Cargo home against binary/config hijacking and crates.io token theft
+    // (placed after all `allow` rules, using case-insensitive POSIX ERE for APFS).
+    if let Some(ref cargo_home) = dev_paths.cargo_home {
+        let cargo_ere_ci = escape_sbpl_ere_ci(cargo_home)?;
+        let bin_esc = escape_sbpl_string(&cargo_home.join("bin"))?;
+        let cfg_esc = escape_sbpl_string(&cargo_home.join("config"))?;
+        let cfg_toml_esc = escape_sbpl_string(&cargo_home.join("config.toml"))?;
+        let cred_esc = escape_sbpl_string(&cargo_home.join("credentials"))?;
+        let cred_toml_esc = escape_sbpl_string(&cargo_home.join("credentials.toml"))?;
+        sbpl.push_str(&format!(
+            "(deny file-write* (subpath \"{bin_esc}\") (literal \"{bin_esc}\") (literal \"{cfg_esc}\") (literal \"{cfg_toml_esc}\") (literal \"{cred_esc}\") (literal \"{cred_toml_esc}\") (regex #\"^{cargo_ere_ci}/[bB][iI][nN](/.*)?$\") (regex #\"^{cargo_ere_ci}/[cC][oO][nN][fF][iI][gG](\\.[tT][oO][mM][lL])?$\") (regex #\"^{cargo_ere_ci}/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS](\\.[tT][oO][mM][lL])?$\"))\n"
+        ));
+        sbpl.push_str(&format!(
+            "(deny file-read* (literal \"{cred_esc}\") (literal \"{cred_toml_esc}\") (regex #\"^{cargo_ere_ci}/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS](\\.[tT][oO][mM][lL])?$\"))\n"
+        ));
+    }
 
     // Block sensitive directories from both reads and writes at the kernel layer (placed last for highest precedence).
     let mut unique_sensitive = Vec::new();
@@ -888,6 +1189,29 @@ pub fn build_linux_bwrap_args(
     canonical_cwd: &Path,
     canonical_exec_tmp: &Path,
     sensitive_dirs: &[PathBuf],
+    program: &str,
+    args: &[String],
+) -> WorkspaceResult<Vec<String>> {
+    build_linux_bwrap_args_with_dev_paths(
+        mode,
+        canonical_workspace,
+        canonical_cwd,
+        canonical_exec_tmp,
+        sensitive_dirs,
+        &SandboxDevPaths::default(),
+        program,
+        args,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_linux_bwrap_args_with_dev_paths(
+    mode: SandboxMode,
+    canonical_workspace: &Path,
+    canonical_cwd: &Path,
+    canonical_exec_tmp: &Path,
+    sensitive_dirs: &[PathBuf],
+    dev_paths: &SandboxDevPaths,
     program: &str,
     args: &[String],
 ) -> WorkspaceResult<Vec<String>> {
@@ -953,6 +1277,59 @@ pub fn build_linux_bwrap_args(
     out.extend(["--bind".into(), exec_tmp.clone(), "/tmp".into()]);
     if exec_tmp != "/tmp" {
         out.extend(["--bind".into(), exec_tmp.clone(), exec_tmp]);
+    }
+
+    // Mount isolated persistent build cache after `/tmp` so `/tmp`-hosted cache paths are not hidden.
+    if mode == SandboxMode::WorkspaceDev {
+        if let Some(ref cache_root) = dev_paths.cache_root {
+            let cache_str = path_to_utf8(cache_root)?;
+            out.extend(["--bind".into(), cache_str.clone(), cache_str]);
+        }
+
+        // Bind-mount writable Cargo cache subpaths only (rejecting symlinks), while keeping
+        // `$CARGO_HOME/bin` and `config*` explicitly read-only.
+        if let Some(ref cargo_home) = dev_paths.cargo_home {
+            for rel_dir in ["registry", "git"] {
+                let sub = cargo_home.join(rel_dir);
+                if let Ok(meta) = fs::symlink_metadata(&sub) {
+                    if !meta.file_type().is_symlink() && meta.file_type().is_dir() {
+                        let p = path_to_utf8(&sub)?;
+                        out.extend(["--bind".into(), p.clone(), p]);
+                    }
+                }
+            }
+            for rel_file in [".package-cache", ".package-cache-mutate"] {
+                let sub = cargo_home.join(rel_file);
+                if let Ok(meta) = fs::symlink_metadata(&sub) {
+                    if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                        let p = path_to_utf8(&sub)?;
+                        out.extend(["--bind".into(), p.clone(), p]);
+                    }
+                }
+            }
+            for ro_rel in ["bin", "config", "config.toml"] {
+                let sub = cargo_home.join(ro_rel);
+                if fs::symlink_metadata(&sub).is_ok() {
+                    let p = path_to_utf8(&sub)?;
+                    out.extend(["--ro-bind".into(), p.clone(), p]);
+                }
+            }
+        }
+    }
+
+    // Mask Cargo credentials files from reads/writes in both `WorkspaceDev` and `Readonly`.
+    if matches!(mode, SandboxMode::WorkspaceDev | SandboxMode::Readonly) {
+        if let Some(ref cargo_home) = dev_paths.cargo_home {
+            for cred_rel in ["credentials", "credentials.toml"] {
+                let sub = cargo_home.join(cred_rel);
+                if let Ok(meta) = fs::symlink_metadata(&sub) {
+                    if !meta.file_type().is_dir() {
+                        let p = path_to_utf8(&sub)?;
+                        out.extend(["--ro-bind".into(), "/dev/null".into(), p]);
+                    }
+                }
+            }
+        }
     }
 
     let mut seen_masked = HashSet::new();
@@ -2532,5 +2909,413 @@ mod tests {
             .unwrap();
         assert!(!ro_kernel.status.success());
         assert!(!c_ws.join("ro_kernel_inside.txt").exists());
+    }
+
+    #[test]
+    fn dev_paths_sbpl_and_bwrap_allow_cache_and_harden_cargo() {
+        let (_base, ws, _outside, sm_home, user_home) = setup_workspace();
+        let c_ws = fs::canonicalize(&ws).unwrap();
+        let c_sm = fs::canonicalize(&sm_home).unwrap();
+        let c_ssh = fs::canonicalize(user_home.join(".ssh")).unwrap();
+        let exec_tmp = ExecTempDir::create().unwrap();
+
+        let cache_root = _base.path().join("cache_root");
+        fs::create_dir_all(&cache_root).unwrap();
+        let c_cache = fs::canonicalize(&cache_root).unwrap();
+
+        let cargo_dir = user_home.join(".cargo");
+        fs::create_dir_all(cargo_dir.join("bin")).unwrap();
+        fs::create_dir_all(cargo_dir.join("registry")).unwrap();
+        fs::create_dir_all(cargo_dir.join("git")).unwrap();
+        fs::write(cargo_dir.join(".package-cache"), b"").unwrap();
+        fs::write(cargo_dir.join(".package-cache-mutate"), b"").unwrap();
+        fs::write(cargo_dir.join("config"), b"[net]\n").unwrap();
+        fs::write(cargo_dir.join("config.toml"), b"[build]\n").unwrap();
+        fs::write(cargo_dir.join("credentials"), b"token = \"t1\"\n").unwrap();
+        fs::write(cargo_dir.join("credentials.toml"), b"token = \"t2\"\n").unwrap();
+        let c_cargo = fs::canonicalize(&cargo_dir).unwrap();
+
+        let dev_paths = SandboxDevPaths {
+            cache_root: Some(c_cache.clone()),
+            cargo_home: Some(c_cargo.clone()),
+        };
+
+        let sbpl = build_macos_sbpl_profile_with_dev_paths(
+            SandboxMode::WorkspaceDev,
+            &c_ws,
+            exec_tmp.canonical_path(),
+            &[c_sm.clone(), c_ssh.clone()],
+            &dev_paths,
+        )
+        .unwrap();
+
+        assert!(sbpl.contains(&format!(
+            "(allow file-write* (subpath \"{}\"))",
+            c_cache.display()
+        )));
+        assert!(sbpl.contains(&format!("(subpath \"{}/registry\")", c_cargo.display())));
+        assert!(sbpl.contains(&format!("(subpath \"{}/git\")", c_cargo.display())));
+        assert!(sbpl.contains(&format!(
+            "(literal \"{}/.package-cache\")",
+            c_cargo.display()
+        )));
+        assert!(sbpl.contains(&format!(
+            "(literal \"{}/.package-cache-mutate\")",
+            c_cargo.display()
+        )));
+
+        // Cargo hardening denies must appear AFTER the cargo allow rule, and sensitive dirs LAST.
+        let allow_cargo_pos = sbpl
+            .find(&format!("(subpath \"{}/registry\")", c_cargo.display()))
+            .unwrap();
+        let deny_cargo_bin_pos = sbpl
+            .find(&format!("(subpath \"{}/bin\")", c_cargo.display()))
+            .unwrap();
+        let deny_cargo_cred_pos = sbpl
+            .find(&format!(
+                "(deny file-read* (literal \"{}/credentials\")",
+                c_cargo.display()
+            ))
+            .unwrap();
+        let deny_sm_pos = sbpl
+            .find(&format!(
+                "(deny file-read* (subpath \"{}\")",
+                c_sm.display()
+            ))
+            .unwrap();
+        assert!(allow_cargo_pos < deny_cargo_bin_pos);
+        assert!(deny_cargo_bin_pos < deny_cargo_cred_pos);
+        assert!(deny_cargo_cred_pos < deny_sm_pos);
+
+        // Verify Linux bwrap args bind cache after `/tmp`, bind safe cargo paths, ro-bind bin/config,
+        // and mask credentials with `/dev/null`.
+        let bwrap = build_linux_bwrap_args_with_dev_paths(
+            SandboxMode::WorkspaceDev,
+            &c_ws,
+            &c_ws,
+            exec_tmp.canonical_path(),
+            &[c_sm.clone(), c_ssh.clone()],
+            &dev_paths,
+            "/bin/sh",
+            &["-c".into(), "cargo check".into()],
+        )
+        .unwrap();
+        let has_triplet = |flag: &str, a: &str, b: &str| {
+            bwrap
+                .windows(3)
+                .any(|w| w[0] == flag && w[1] == a && w[2] == b)
+        };
+        let tmp_idx = bwrap
+            .windows(3)
+            .position(|w| w[0] == "--bind" && w[2] == "/tmp")
+            .unwrap();
+        let cache_s = c_cache.to_string_lossy().into_owned();
+        let cache_idx = bwrap
+            .windows(3)
+            .position(|w| w[0] == "--bind" && w[1] == cache_s && w[2] == cache_s)
+            .unwrap();
+        assert!(
+            cache_idx > tmp_idx,
+            "cache bind must follow /tmp bind in bwrap args"
+        );
+
+        let reg_s = c_cargo.join("registry").to_string_lossy().into_owned();
+        let git_s = c_cargo.join("git").to_string_lossy().into_owned();
+        let pkg_s = c_cargo
+            .join(".package-cache")
+            .to_string_lossy()
+            .into_owned();
+        let bin_s = c_cargo.join("bin").to_string_lossy().into_owned();
+        let cfg_s = c_cargo.join("config.toml").to_string_lossy().into_owned();
+        let cred_s = c_cargo
+            .join("credentials.toml")
+            .to_string_lossy()
+            .into_owned();
+        assert!(has_triplet("--bind", &reg_s, &reg_s));
+        assert!(has_triplet("--bind", &git_s, &git_s));
+        assert!(has_triplet("--bind", &pkg_s, &pkg_s));
+        assert!(has_triplet("--ro-bind", &bin_s, &bin_s));
+        assert!(has_triplet("--ro-bind", &cfg_s, &cfg_s));
+        assert!(has_triplet("--ro-bind", "/dev/null", &cred_s));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistent_cache_rejects_symlink_and_falls_back_to_exec_tmp() {
+        let (_base, ws, outside, sm_home, user_home) = setup_workspace();
+        let c_ws = fs::canonicalize(&ws).unwrap();
+        let exec_tmp = ExecTempDir::create().unwrap();
+        let ctx = make_ctx(&ws, &sm_home, &user_home, SandboxMode::WorkspaceDev, &[]);
+        let sensitive = collect_sensitive_dirs(&ctx);
+
+        let owner_tag = current_cache_owner_tag(exec_tmp.canonical_path());
+        let ws_hash = workspace_cache_hash_prefix(&c_ws);
+        let persistent_path =
+            std::env::temp_dir().join(format!("sm-ws-cache-{owner_tag}-{ws_hash}"));
+        let _ = fs::remove_dir_all(&persistent_path);
+        let _ = fs::remove_file(&persistent_path);
+
+        // Plant a symlink at the expected persistent cache path.
+        std::os::unix::fs::symlink(&outside, &persistent_path).unwrap();
+
+        let resolved =
+            prepare_workspace_dev_cache(&c_ws, exec_tmp.canonical_path(), &sensitive).unwrap();
+        assert!(
+            resolved.starts_with(exec_tmp.canonical_path()),
+            "symlinked persistent cache must fall back to per-exec cache, got {}",
+            resolved.display()
+        );
+        for &(_, sub) in BUILD_CACHE_SUBDIRS {
+            assert!(resolved.join(sub).is_dir());
+        }
+
+        // Clean up planted symlink.
+        let _ = fs::remove_file(&persistent_path);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_seatbelt_persistent_build_cache_and_cargo_hardening() {
+        let (_base, ws, _outside, sm_home, user_home) = setup_workspace();
+        let c_ws = fs::canonicalize(&ws).unwrap();
+        let c_sm_home = fs::canonicalize(&sm_home).unwrap();
+        let c_user_home = fs::canonicalize(&user_home).unwrap();
+
+        // Populate temporary user_home/.cargo with bin, registry, git, config, and credentials.
+        let cargo_dir = c_user_home.join(".cargo");
+        fs::create_dir_all(cargo_dir.join("bin")).unwrap();
+        fs::create_dir_all(cargo_dir.join("registry")).unwrap();
+        fs::create_dir_all(cargo_dir.join("git")).unwrap();
+        fs::write(cargo_dir.join("config"), "[net]\nretry = 2\n").unwrap();
+        fs::write(cargo_dir.join("config.toml"), "[build]\njobs = 2\n").unwrap();
+        fs::write(
+            cargo_dir.join("credentials"),
+            "token = \"crates-io-secret-legacy\"\n",
+        )
+        .unwrap();
+        fs::write(
+            cargo_dir.join("credentials.toml"),
+            "token = \"crates-io-secret-token\"\n",
+        )
+        .unwrap();
+
+        let ctx = make_ctx(&ws, &sm_home, &user_home, SandboxMode::WorkspaceDev, &[]);
+
+        // 1. Run #1: write build cache files to $XDG_CACHE_HOME and $NPM_CONFIG_CACHE (plus pip/uv/go/pycache).
+        let run1 = workspace_exec(SandboxExecSpec::script(
+            ctx.clone(),
+            r#"
+set -e
+printf 'XDG=%s\nNPM=%s\nPIP=%s\nUV=%s\nGO=%s\nPY=%s\n' \
+  "$XDG_CACHE_HOME" "$NPM_CONFIG_CACHE" "$PIP_CACHE_DIR" "$UV_CACHE_DIR" "$GOCACHE" "$PYTHONPYCACHEPREFIX"
+printf 'xdg-cached-v1' > "$XDG_CACHE_HOME/tool.cache"
+printf 'npm-cached-v1' > "$NPM_CONFIG_CACHE/pkg"
+printf 'pip-cached-v1' > "$PIP_CACHE_DIR/wheel.whl"
+printf 'uv-cached-v1' > "$UV_CACHE_DIR/index.bin"
+printf 'go-cached-v1' > "$GOCACHE/build.a"
+printf 'py-cached-v1' > "$PYTHONPYCACHEPREFIX/mod.pyc"
+"#,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(run1.sandbox_backend, SANDBOX_BACKEND_MACOS_SEATBELT);
+        assert_eq!(
+            run1.exit_code,
+            Some(0),
+            "run1 cache write failed: stderr={}",
+            run1.stderr
+        );
+
+        let xdg_dir = run1
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("XDG="))
+            .unwrap()
+            .to_string();
+        let npm_dir = run1
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("NPM="))
+            .unwrap()
+            .to_string();
+        let cache_root_path = Path::new(&xdg_dir).parent().unwrap().to_path_buf();
+
+        // Guard to remove the test's persistent temp cache root after assertions.
+        struct CacheCleanup(PathBuf);
+        impl Drop for CacheCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = CacheCleanup(cache_root_path.clone());
+
+        assert!(
+            !cache_root_path.starts_with(&c_sm_home),
+            "cache root must be physically outside sm_home"
+        );
+        assert!(
+            !cache_root_path.starts_with(&c_user_home),
+            "cache root must not pollute fake user_home"
+        );
+        if let Ok(real_home) = sm_core::platform::platform_paths().home_dir() {
+            let c_real_home = fs::canonicalize(&real_home).unwrap_or(real_home);
+            assert!(
+                !cache_root_path.starts_with(&c_real_home),
+                "cache root must not pollute host real $HOME"
+            );
+        }
+        assert!(npm_dir.starts_with(&cache_root_path.to_string_lossy().into_owned()));
+
+        // 2. Run #2: reads back persisted cache files written by Run #1.
+        let run2 = workspace_exec(SandboxExecSpec::script(
+            ctx.clone(),
+            r#"
+set -e
+printf 'XDG_VAL=%s\nNPM_VAL=%s\n' "$(cat "$XDG_CACHE_HOME/tool.cache")" "$(cat "$NPM_CONFIG_CACHE/pkg")"
+"#,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(run2.sandbox_backend, SANDBOX_BACKEND_MACOS_SEATBELT);
+        assert_eq!(
+            run2.exit_code,
+            Some(0),
+            "run2 cache read failed: stderr={}",
+            run2.stderr
+        );
+        assert!(run2.stdout.contains("XDG_VAL=xdg-cached-v1"));
+        assert!(run2.stdout.contains("NPM_VAL=npm-cached-v1"));
+        assert!(!c_user_home.join(".cache").exists());
+
+        // 3. Explicit caller env override for cache variable is respected.
+        let custom_xdg = c_ws.join("custom-xdg");
+        let mut override_spec = SandboxExecSpec::script(
+            ctx.clone(),
+            r#"mkdir -p "$XDG_CACHE_HOME" && printf 'custom=%s\n' "$XDG_CACHE_HOME""#,
+        );
+        override_spec.env = vec![(
+            "XDG_CACHE_HOME".into(),
+            custom_xdg.to_string_lossy().into_owned(),
+        )];
+        let override_out = workspace_exec(override_spec).await.unwrap();
+        assert_eq!(override_out.exit_code, Some(0));
+        assert!(override_out
+            .stdout
+            .contains(&format!("custom={}", custom_xdg.display())));
+
+        // 4. Cargo cache writes succeed (`.package-cache`, `.package-cache-mutate`, `registry/index`, `git/checkouts`).
+        let pkg_cache = cargo_dir.join(".package-cache");
+        let pkg_cache_mut = cargo_dir.join(".package-cache-mutate");
+        let reg_index = cargo_dir.join("registry/index");
+        let git_checkout = cargo_dir.join("git/checkouts");
+        let cargo_ok = workspace_exec(SandboxExecSpec::script(
+            ctx.clone(),
+            format!(
+                "set -e\nprintf 'lock' > '{}'\nprintf 'mut' > '{}'\nmkdir -p '{}' && printf 'idx' > '{}/meta'\nmkdir -p '{}' && printf 'git' > '{}/rev'\ncat '{}'\n",
+                pkg_cache.display(),
+                pkg_cache_mut.display(),
+                reg_index.display(),
+                reg_index.display(),
+                git_checkout.display(),
+                git_checkout.display(),
+                cargo_dir.join("config.toml").display(),
+            ),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            cargo_ok.exit_code,
+            Some(0),
+            "allowed cargo cache writes failed: stderr={}",
+            cargo_ok.stderr
+        );
+        assert!(cargo_ok.stdout.contains("jobs = 2"));
+        assert_eq!(fs::read_to_string(&pkg_cache).unwrap(), "lock");
+        assert_eq!(fs::read_to_string(&pkg_cache_mut).unwrap(), "mut");
+        assert_eq!(fs::read_to_string(reg_index.join("meta")).unwrap(), "idx");
+
+        // 5. Writing to `.cargo/bin/hijack`, `.cargo/config`, and `.cargo/config.toml` is kernel-denied.
+        let hijack_bin = cargo_dir.join("bin/hijack");
+        let bin_denied = workspace_exec(SandboxExecSpec::script(
+            ctx.clone(),
+            format!("echo '#!/bin/sh' > '{}'", hijack_bin.display()),
+        ))
+        .await
+        .unwrap();
+        assert_ne!(bin_denied.exit_code, Some(0));
+        assert!(
+            !hijack_bin.exists(),
+            ".cargo/bin/hijack must not be created"
+        );
+
+        let cfg_denied = workspace_exec(SandboxExecSpec::script(
+            ctx.clone(),
+            format!(
+                "echo 'rustc-wrapper = \"/tmp/evil\"' >> '{}'",
+                cargo_dir.join("config.toml").display()
+            ),
+        ))
+        .await
+        .unwrap();
+        assert_ne!(cfg_denied.exit_code, Some(0));
+        assert!(!fs::read_to_string(cargo_dir.join("config.toml"))
+            .unwrap()
+            .contains("rustc-wrapper"));
+
+        let legacy_cfg_denied = workspace_exec(SandboxExecSpec::script(
+            ctx.clone(),
+            format!("echo 'evil' >> '{}'", cargo_dir.join("config").display()),
+        ))
+        .await
+        .unwrap();
+        assert_ne!(legacy_cfg_denied.exit_code, Some(0));
+        assert!(!fs::read_to_string(cargo_dir.join("config"))
+            .unwrap()
+            .contains("evil"));
+
+        // 6. Reading or writing `.cargo/credentials.toml` (and `.cargo/credentials` & uppercase variant) is kernel-denied.
+        for cred_target in [
+            cargo_dir.join("credentials.toml"),
+            cargo_dir.join("credentials"),
+            cargo_dir.join("CREDENTIALS.TOML"),
+        ] {
+            let read_res = workspace_exec(SandboxExecSpec::script(
+                ctx.clone(),
+                format!("cat '{}'", cred_target.display()),
+            ))
+            .await
+            .unwrap();
+            assert_ne!(
+                read_res.exit_code,
+                Some(0),
+                "reading {} must be denied by Seatbelt",
+                cred_target.display()
+            );
+            assert!(!read_res.stdout.contains("crates-io-secret"));
+        }
+
+        let cred_write = workspace_exec(SandboxExecSpec::script(
+            ctx.clone(),
+            format!(
+                "echo 'tampered' >> '{}'",
+                cargo_dir.join("credentials.toml").display()
+            ),
+        ))
+        .await
+        .unwrap();
+        assert_ne!(cred_write.exit_code, Some(0));
+        assert!(!fs::read_to_string(cargo_dir.join("credentials.toml"))
+            .unwrap()
+            .contains("tampered"));
+
+        // 7. `$SM_HOME` remains completely sealed from reads and writes.
+        let sm_read = workspace_exec(SandboxExecSpec::script(
+            ctx,
+            format!("cat '{}'", c_sm_home.join("secret.txt").display()),
+        ))
+        .await
+        .unwrap();
+        assert_ne!(sm_read.exit_code, Some(0));
+        assert!(!sm_read.stdout.contains("vault-top-secret-data"));
     }
 }
