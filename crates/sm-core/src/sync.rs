@@ -24,13 +24,14 @@ use std::io::{Read, Write};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::crypto::NONCE_LEN;
+use crate::crypto::{MasterWrap, NONCE_LEN};
 use crate::error::{Error, Result};
 use crate::machine::{current_machine_id, MachineRecord, MachineStore};
 use crate::migrate::acquire_mutation_lock;
 use crate::paths::SmPaths;
 use crate::platform::private_fs;
 use crate::profile::{profile_file_path, validate_secret_ref_name, Profile, ProfileStore};
+use crate::session::Session;
 use crate::tombstone::{
     merge_tombstone_lists, tombstone_version_key, SyncItemKind, TombstoneRecord, TombstoneStore,
 };
@@ -60,6 +61,10 @@ fn default_sync_config_version() -> u32 {
 
 fn default_sync_bundle_version() -> u32 {
     SYNC_BUNDLE_FORMAT_VERSION
+}
+
+fn default_auto_sync() -> bool {
+    true
 }
 
 /// Direct peer-to-peer SSH sync configuration.
@@ -125,6 +130,8 @@ pub struct HubSyncConfig {
 pub struct SyncConfig {
     #[serde(default = "default_sync_config_version")]
     pub format_version: u32,
+    #[serde(default = "default_auto_sync")]
+    pub auto_sync_on_change: bool,
     #[serde(default)]
     pub direct: DirectSyncConfig,
     #[serde(default)]
@@ -139,6 +146,7 @@ impl Default for SyncConfig {
     fn default() -> Self {
         Self {
             format_version: SYNC_CONFIG_FORMAT_VERSION,
+            auto_sync_on_change: default_auto_sync(),
             direct: DirectSyncConfig::default(),
             git: GitSyncConfig::default(),
             s3: S3SyncConfig::default(),
@@ -258,6 +266,10 @@ pub struct SyncBundle {
     pub format_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_lineage_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_lineage_id: Option<String>,
     pub exported_at: DateTime<Utc>,
     #[serde(default)]
     pub secrets: Vec<SyncSecretEntry>,
@@ -282,6 +294,8 @@ pub struct SyncMergeSummary {
     pub machines_updated: usize,
     pub machines_deleted: usize,
     pub tombstones_added: usize,
+    #[serde(default)]
+    pub ignored_retired_source: bool,
 }
 
 impl SyncMergeSummary {
@@ -299,6 +313,98 @@ impl SyncMergeSummary {
     }
 }
 
+const VAULT_LINEAGE_MISMATCH_MSG: &str = "vault lineage mismatch: remote sync bundle belongs to a different vault master key (re-initialize peer via `sm machine join`)";
+
+fn read_local_lineage(
+    paths: &SmPaths,
+    manifest: &Manifest,
+) -> Result<(Option<String>, Option<String>)> {
+    let vault_lineage = manifest
+        .lineage_id
+        .clone()
+        .or_else(|| Session::load(paths).ok().map(|mk| mk.lineage_id()));
+    let wrap_path = paths.master_wrap();
+    private_fs().validate_private_regular_file(&wrap_path)?;
+    let wrap_bytes = fs::read(&wrap_path)?;
+    let wrap: MasterWrap = serde_json::from_slice(&wrap_bytes)
+        .map_err(|e| Error::Internal(format!("master wrap decode: {e}")))?;
+    let recovery_lineage = wrap.recovery_slot_lineage_id();
+    Ok((vault_lineage, recovery_lineage))
+}
+
+fn verify_bundle_lineage(paths: &SmPaths, bundle: &SyncBundle) -> Result<Option<String>> {
+    let manifest = Manifest::load_from(paths)?;
+    let (local_lineage, local_recovery_lineage) = read_local_lineage(paths, &manifest)?;
+
+    let mut matched_by_vault_lineage = false;
+    if let (Some(local_id), Some(remote_id)) = (&local_lineage, &bundle.vault_lineage_id) {
+        if local_id != remote_id {
+            return Err(Error::InvalidInput(VAULT_LINEAGE_MISMATCH_MSG.into()));
+        }
+        matched_by_vault_lineage = true;
+    }
+
+    if !matched_by_vault_lineage {
+        if let (Some(local_rec), Some(remote_rec)) =
+            (&local_recovery_lineage, &bundle.recovery_lineage_id)
+        {
+            if local_rec != remote_rec {
+                return Err(Error::InvalidInput(VAULT_LINEAGE_MISMATCH_MSG.into()));
+            }
+        }
+    }
+
+    if manifest.lineage_id.is_none() {
+        if let Some(local_from_session) = local_lineage {
+            return Ok(Some(local_from_session));
+        }
+        if local_recovery_lineage.is_some() && local_recovery_lineage == bundle.recovery_lineage_id
+        {
+            if let Some(ref remote_lineage) = bundle.vault_lineage_id {
+                return Ok(Some(remote_lineage.clone()));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Return the sorted, deduplicated list of retired (tombstoned) `machine_id`s
+/// that are no longer live in [`MachineStore`] (i.e. not resurrected with a
+/// `revision` strictly greater than the highest `SyncItemKind::Machine`
+/// tombstone revision).
+pub fn list_retired_machine_ids(paths: &SmPaths) -> Result<Vec<String>> {
+    let tombstones = TombstoneStore::load_all(paths)?;
+    let mut retired_rev_by_id: BTreeMap<String, u64> = BTreeMap::new();
+    for tomb in tombstones {
+        if tomb.kind != SyncItemKind::Machine {
+            continue;
+        }
+        retired_rev_by_id
+            .entry(tomb.id)
+            .and_modify(|rev| *rev = (*rev).max(tomb.revision))
+            .or_insert(tomb.revision);
+    }
+    if retired_rev_by_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let live_rev_by_id: HashMap<String, u64> = MachineStore::new(paths.clone())
+        .list()?
+        .into_iter()
+        .map(|m| (m.machine_id, m.revision))
+        .collect();
+
+    Ok(retired_rev_by_id
+        .into_iter()
+        .filter(|(id, tomb_rev)| {
+            !live_rev_by_id
+                .get(id)
+                .is_some_and(|&live_rev| live_rev > *tomb_rev)
+        })
+        .map(|(id, _)| id)
+        .collect())
+}
+
 /// Export all shared vault state (`entries/*.bin` ciphertext, `manifest.json`,
 /// `profiles/*.json`, `machines/*.json`, `tombstones.json`) into a [`SyncBundle`].
 ///
@@ -311,6 +417,7 @@ pub fn export_sync_bundle(paths: &SmPaths) -> Result<SyncBundle> {
     let _mutation_lock = acquire_mutation_lock(paths)?;
 
     let manifest = Manifest::load_from(paths)?;
+    let (vault_lineage_id, recovery_lineage_id) = read_local_lineage(paths, &manifest)?;
     let mut secrets = Vec::with_capacity(manifest.entries.len());
     for meta in manifest.entries {
         let entry_path = paths.entry_path(&meta.id);
@@ -335,6 +442,8 @@ pub fn export_sync_bundle(paths: &SmPaths) -> Result<SyncBundle> {
     Ok(SyncBundle {
         format_version: SYNC_BUNDLE_FORMAT_VERSION,
         source_machine_id,
+        vault_lineage_id,
+        recovery_lineage_id,
         exported_at: Utc::now(),
         secrets,
         profiles,
@@ -455,6 +564,7 @@ pub fn merge_sync_bundle(paths: &SmPaths, bundle: &SyncBundle) -> Result<SyncMer
     let remote_secrets = validate_and_decode_bundle(bundle)?;
 
     let _mutation_lock = acquire_mutation_lock(paths)?;
+    let lineage_backfill = verify_bundle_lineage(paths, bundle)?;
     let mut summary = SyncMergeSummary::default();
 
     // 1. Merge tombstones (union by `(kind, id)`, keeping highest version).
@@ -495,6 +605,36 @@ pub fn merge_sync_bundle(paths: &SmPaths, bundle: &SyncBundle) -> Result<SyncMer
                 }
             })
             .or_insert(vk);
+    }
+
+    // Hard immunity against zombie bundles originating from retired (tombstoned) machines.
+    if let Some(ref src_id) = bundle.source_machine_id {
+        if let Some(tomb_vk) = tomb_by_id.get(&(SyncItemKind::Machine, src_id.clone())) {
+            let resurrected = bundle.machines.iter().any(|m| {
+                m.machine_id == *src_id
+                    && VersionKey::live(
+                        m.revision,
+                        m.updated_at,
+                        m.updated_by.as_deref(),
+                        &m.machine_id,
+                    ) > *tomb_vk
+            });
+            if !resurrected {
+                if merged_tombstones != local_tombstones {
+                    TombstoneStore::save_all_locked(paths, &merged_tombstones)?;
+                }
+                summary.ignored_retired_source = true;
+                return Ok(summary);
+            }
+        }
+    }
+
+    if let Some(lineage_id) = lineage_backfill {
+        let mut manifest = Manifest::load_from(paths)?;
+        if manifest.lineage_id.is_none() {
+            manifest.lineage_id = Some(lineage_id);
+            manifest.save_to(paths)?;
+        }
     }
 
     // 2. Merge secrets (LWW + Tombstone, preserving name & id uniqueness).
@@ -1099,6 +1239,7 @@ mod tests {
 
         let cfg = SyncConfig {
             format_version: SYNC_CONFIG_FORMAT_VERSION,
+            auto_sync_on_change: false,
             direct: DirectSyncConfig {
                 enabled: true,
                 peers: vec!["linux-b".into()],
@@ -1479,5 +1620,223 @@ mod tests {
         let mut bad_magic = sealed;
         bad_magic[0] = b'X';
         assert!(open_sync_bundle(&bad_magic, &key).is_err());
+    }
+
+    #[test]
+    fn legacy_sync_config_json_defaults_auto_sync_on_change_to_true() {
+        let legacy_json = r#"{
+            "format_version": 1,
+            "direct": { "enabled": true },
+            "git": { "enabled": false },
+            "s3": { "enabled": false },
+            "hub": { "enabled": false }
+        }"#;
+        let cfg: SyncConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(cfg.auto_sync_on_change);
+        assert!(cfg.direct.enabled);
+    }
+
+    #[test]
+    fn vault_lineage_guard_blocks_distinct_vaults_and_allows_migrated_after_password_change() {
+        let base = tempdir().unwrap();
+        let paths_a = SmPaths::from_root(base.path().join("vault-a"));
+        let paths_b = SmPaths::from_root(base.path().join("vault-b"));
+        let paths_a_clone = SmPaths::from_root(base.path().join("vault-a-clone"));
+
+        let vault_a = Vault::new(paths_a.clone());
+        let vault_b = Vault::new(paths_b.clone());
+        vault_a.init("pw-a").unwrap();
+        vault_b.init("pw-b").unwrap();
+
+        vault_a
+            .set("from/a", SecretKind::Token, "secret-a".into())
+            .unwrap();
+        vault_b
+            .set("from/b", SecretKind::Token, "secret-b".into())
+            .unwrap();
+
+        // 1. Unlocked distinct vaults must fail with `vault lineage mismatch`.
+        let bundle_b = export_sync_bundle(&paths_b).unwrap();
+        assert!(bundle_b.vault_lineage_id.is_some());
+        assert!(bundle_b.recovery_lineage_id.is_some());
+        let err = merge_sync_bundle(&paths_a, &bundle_b).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput(msg) if msg.contains("vault lineage mismatch")),
+            "expected lineage mismatch error, got: {err:?}"
+        );
+        // Ensure zero state leaked from B into A.
+        assert!(matches!(vault_a.get("from/b"), Err(Error::NotFound(_))));
+
+        // 2. Locked legacy vaults (without `manifest.lineage_id`) are still blocked via `recovery_lineage_id`.
+        vault_a.lock().unwrap();
+        vault_b.lock().unwrap();
+        for p in [&paths_a, &paths_b] {
+            let mut m = Manifest::load_from(p).unwrap();
+            m.lineage_id = None;
+            m.save_to(p).unwrap();
+        }
+        let legacy_bundle_b = export_sync_bundle(&paths_b).unwrap();
+        assert_eq!(legacy_bundle_b.vault_lineage_id, None);
+        assert!(legacy_bundle_b.recovery_lineage_id.is_some());
+        let err_locked = merge_sync_bundle(&paths_a, &legacy_bundle_b).unwrap_err();
+        assert!(
+            matches!(&err_locked, Error::InvalidInput(msg) if msg.contains("vault lineage mismatch")),
+            "expected locked lineage mismatch error, got: {err_locked:?}"
+        );
+
+        // 3. Same-lineage migrated vault succeeds even after rotating password on one peer.
+        vault_a.unlock("pw-a").unwrap();
+        let pkg = base.path().join("a.smpkg");
+        let mig_key = MigrationKey::generate();
+        export_package(&paths_a, &pkg, &mig_key, ExportOptions::default()).unwrap();
+        import_package(&pkg, &paths_a_clone, &mig_key).unwrap();
+        let vault_clone = Vault::new(paths_a_clone.clone());
+        vault_clone.unlock("pw-a").unwrap();
+        vault_clone.change_password("pw-a", "pw-a-rotated").unwrap();
+        vault_clone
+            .set("from/clone", SecretKind::Token, "secret-clone".into())
+            .unwrap();
+
+        let bundle_clone = export_sync_bundle(&paths_a_clone).unwrap();
+        let summary = merge_sync_bundle(&paths_a, &bundle_clone).unwrap();
+        assert_eq!(summary.secrets_added, 1);
+        assert_eq!(vault_a.get("from/clone").unwrap().value(), "secret-clone");
+
+        // 4. Locked peer with missing manifest.lineage_id inherits it after recovery_lineage match.
+        vault_a.lock().unwrap();
+        let mut m_a = Manifest::load_from(&paths_a).unwrap();
+        m_a.lineage_id = None;
+        m_a.save_to(&paths_a).unwrap();
+        merge_sync_bundle(&paths_a, &bundle_clone).unwrap();
+        assert_eq!(
+            Manifest::load_from(&paths_a).unwrap().lineage_id,
+            bundle_clone.vault_lineage_id
+        );
+    }
+
+    #[test]
+    fn retired_machine_zombie_bundle_is_ignored_even_without_secret_tombstone() {
+        let (_base, paths_a, paths_b, id_a, id_b, _password) = setup_cluster_pair();
+        let vault_a = Vault::new(paths_a.clone());
+        let vault_b = Vault::new(paths_b.clone());
+        let prof_b = ProfileStore::new(paths_b.clone());
+        let mach_a = MachineStore::new(paths_a.clone());
+        let mach_b = MachineStore::new(paths_b.clone());
+
+        mach_a
+            .upsert(id_a.to_machine_record(None, None, false).unwrap())
+            .unwrap();
+        let rec_b = mach_b
+            .upsert(id_b.to_machine_record(None, None, false).unwrap())
+            .unwrap();
+
+        // Machine B creates a secret and a profile, then exports an old bundle (6 months ago).
+        vault_b
+            .set("zombie/secret", SecretKind::Token, "old-secret".into())
+            .unwrap();
+        prof_b
+            .set_config(ConfigProfileInput {
+                name: "zombie/cfg".into(),
+                data: json!({"stale": true}),
+                labels: vec![],
+                description: None,
+                via_machine: None,
+            })
+            .unwrap();
+        let stale_bundle_b = export_sync_bundle(&paths_b).unwrap();
+
+        // Initial sync brings B's state onto A.
+        merge_sync_bundle(&paths_a, &stale_bundle_b).unwrap();
+        assert_eq!(vault_a.get("zombie/secret").unwrap().value(), "old-secret");
+        assert!(ProfileStore::new(paths_a.clone()).get("zombie/cfg").is_ok());
+        assert!(mach_a.get_by_id(&id_b.machine_id).is_ok());
+
+        // A deletes the secret, the profile, and retires machine B.
+        vault_a.rm("zombie/secret").unwrap();
+        ProfileStore::new(paths_a.clone())
+            .delete("zombie/cfg")
+            .unwrap();
+        mach_a.remove(&id_b.machine_id).unwrap();
+
+        // Simulate secret/profile tombstones having been pruned/removed, leaving ONLY B's machine tombstone!
+        let only_machine_tombs: Vec<TombstoneRecord> = TombstoneStore::new(paths_a.clone())
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.kind == SyncItemKind::Machine)
+            .collect();
+        assert_eq!(only_machine_tombs.len(), 1);
+        {
+            let _lock = acquire_mutation_lock(&paths_a).unwrap();
+            TombstoneStore::save_all_locked(&paths_a, &only_machine_tombs).unwrap();
+        }
+
+        assert_eq!(
+            list_retired_machine_ids(&paths_a).unwrap(),
+            vec![id_b.machine_id.clone()]
+        );
+
+        // Replay B's stale bundle into A: hard immunity must ignore all secrets/profiles/machines.
+        let mut stale_with_extra_tomb = stale_bundle_b.clone();
+        stale_with_extra_tomb.tombstones.push(TombstoneRecord {
+            kind: SyncItemKind::Machine,
+            id: "retired-other-machine".into(),
+            name: "old-c".into(),
+            revision: 2,
+            deleted_at: Utc::now(),
+            deleted_by: Some(id_b.machine_id.clone()),
+        });
+        let summary = merge_sync_bundle(&paths_a, &stale_with_extra_tomb).unwrap();
+        assert!(summary.ignored_retired_source);
+        assert_eq!(summary.secrets_added, 0);
+        assert_eq!(summary.secrets_updated, 0);
+        assert_eq!(summary.profiles_added, 0);
+        assert_eq!(summary.machines_added, 0);
+        assert_eq!(summary.tombstones_added, 1);
+
+        // Neither the secret, profile, nor machine B resurrected!
+        assert!(matches!(
+            vault_a.get("zombie/secret"),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            ProfileStore::new(paths_a.clone()).get("zombie/cfg"),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            mach_a.get_by_id(&id_b.machine_id),
+            Err(Error::NotFound(_))
+        ));
+        assert_eq!(
+            list_retired_machine_ids(&paths_a).unwrap(),
+            vec![id_b.machine_id.clone(), "retired-other-machine".to_string()]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+
+        // If machine B is explicitly resurrected with revision > tombstone.revision,
+        // `list_retired_machine_ids` excludes it and fresh bundles merge normally again.
+        let resurrected_b = mach_a.upsert(rec_b).unwrap();
+        assert!(resurrected_b.revision > only_machine_tombs[0].revision);
+        assert_eq!(
+            list_retired_machine_ids(&paths_a).unwrap(),
+            vec!["retired-other-machine".to_string()]
+        );
+
+        // Sync the resurrection record to B so B's bundle carries revision > tombstone.revision.
+        let bundle_a_resurrect = export_sync_bundle(&paths_a).unwrap();
+        merge_sync_bundle(&paths_b, &bundle_a_resurrect).unwrap();
+        vault_b
+            .set("reborn/secret", SecretKind::Token, "fresh-val".into())
+            .unwrap();
+        let fresh_bundle_b = export_sync_bundle(&paths_b).unwrap();
+        let reborn_sum = merge_sync_bundle(&paths_a, &fresh_bundle_b).unwrap();
+        assert!(!reborn_sum.ignored_retired_source);
+        // Both `reborn/secret` and B's retained `zombie/secret` (whose secret tombstone we removed)
+        // now merge normally, proving only the retired-machine guard blocked it earlier.
+        assert_eq!(reborn_sum.secrets_added, 2);
+        assert_eq!(vault_a.get("reborn/secret").unwrap().value(), "fresh-val");
     }
 }

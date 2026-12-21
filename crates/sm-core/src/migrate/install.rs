@@ -62,6 +62,10 @@ pub(crate) fn remove_payload_metadata(stage: &Path) -> Result<()> {
     if payload.exists() {
         private_fs().remove_private(&payload)?;
     }
+    let cluster_join = stage.join(crate::migrate::archive::CLUSTER_JOIN_FILE);
+    if cluster_join.exists() {
+        private_fs().remove_private(&cluster_join)?;
+    }
     Ok(())
 }
 

@@ -15,14 +15,93 @@ pub use key::MigrationKey;
 use std::path::{Path, PathBuf};
 
 use fs_err as fs;
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Error, Result};
+use crate::machine::{
+    decode_cluster_key, validate_machine_name, LocalMachineIdentity, MachineRecord, MachineStore,
+};
 use crate::paths::SmPaths;
 use crate::platform::private_fs::{private_fs, PrivateLock};
 use crate::session::Session;
+use crate::sync::SyncConfig;
+use crate::tombstone::{SyncItemKind, TombstoneStore};
+use crate::types::normalize_description;
 
 pub const PACKAGE_FORMAT_VERSION: u32 = 2;
 pub const VAULT_FORMAT_VERSION: u32 = crate::vault::FORMAT_VERSION;
+pub const CLUSTER_JOIN_FORMAT_VERSION: u32 = 1;
+
+/// Bootstrap metadata bundled inside a single-file cluster join package
+/// (`vault/.cluster_join.json` inside the encrypted `.smpkg`, wiped immediately
+/// during staging on import and never persisted under `vault/`).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ClusterJoinBootstrap {
+    pub format_version: u32,
+    pub cluster_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_template: Option<SyncConfig>,
+}
+
+impl Drop for ClusterJoinBootstrap {
+    fn drop(&mut self) {
+        self.cluster_key.zeroize();
+    }
+}
+
+impl std::fmt::Debug for ClusterJoinBootstrap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClusterJoinBootstrap")
+            .field("format_version", &self.format_version)
+            .field("cluster_key", &"[REDACTED]")
+            .field("sync_template", &self.sync_template)
+            .finish()
+    }
+}
+
+impl ClusterJoinBootstrap {
+    /// Build a portable [`ClusterJoinBootstrap`] from a source cluster node's
+    /// local identity (`machine.json`) and sync configuration (`sync.json`).
+    ///
+    /// Preserves portable sync settings (`hub`, `s3`, `direct.enabled`,
+    /// `auto_sync_on_change`, and `git.remote`/`git.branch` metadata), while
+    /// disabling machine-local git paths (`git.enabled = false`,
+    /// `git.repo_path = None`) and clearing source-specific `direct.peers`.
+    pub fn from_source_paths(paths: &SmPaths) -> Result<Self> {
+        let identity = LocalMachineIdentity::load(paths).map_err(|err| match err {
+            Error::NotFound(_) => Error::NotFound(
+                "local machine identity not initialized; run `sm machine init` first".into(),
+            ),
+            other => other,
+        })?;
+        let mut sync_template = SyncConfig::load(paths)?;
+        sync_template.git.enabled = false;
+        sync_template.git.repo_path = None;
+        sync_template.direct.peers.clear();
+        sync_template.validate()?;
+
+        Ok(Self {
+            format_version: CLUSTER_JOIN_FORMAT_VERSION,
+            cluster_key: identity.cluster_key.clone(),
+            sync_template: Some(sync_template),
+        })
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.format_version != CLUSTER_JOIN_FORMAT_VERSION {
+            return Err(Error::InvalidInput(format!(
+                "unsupported cluster join format version: {}",
+                self.format_version
+            )));
+        }
+        let _ = decode_cluster_key(&self.cluster_key)?;
+        if let Some(ref cfg) = self.sync_template {
+            cfg.validate()?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExportOptions {
@@ -74,6 +153,159 @@ pub fn export_package(
     let result = envelope::write_v2_from_snapshot(snapshot.path(), &parent, dest, key, options);
     // `snapshot` owns cleanup on every error and after successful publication.
     result
+}
+
+/// Export a single-file encrypted cluster join package (`.smpkg`) containing both
+/// the vault snapshot and portable cluster bootstrap credentials
+/// (`vault/.cluster_join.json`), so a new machine can join the cluster in one step
+/// via [`import_join_package`].
+pub fn export_join_package(
+    paths: &SmPaths,
+    dest: &Path,
+    key: &MigrationKey,
+    options: ExportOptions,
+) -> Result<ExportSummary> {
+    if !paths.is_initialized() {
+        return Err(Error::NotInitialized);
+    }
+    if !Session::is_unlocked(paths) {
+        return Err(Error::Locked);
+    }
+    let parent = validate_export_destination(paths, dest)?;
+
+    let _mutation_lock = acquire_mutation_lock(paths)?;
+    let bootstrap = ClusterJoinBootstrap::from_source_paths(paths)?;
+    bootstrap.validate()?;
+    let bootstrap_bytes = Zeroizing::new(
+        serde_json::to_vec_pretty(&bootstrap)
+            .map_err(|e| Error::Internal(format!("cluster join bootstrap encode: {e}")))?,
+    );
+    if bootstrap_bytes.len() as u64 > archive::MAX_CLUSTER_JOIN_BYTES {
+        return Err(Error::UnsafeMigrationArchive);
+    }
+
+    let snapshot = private_fs().create_private_dir(&paths.runtime_dir(), "sm-export-snapshot")?;
+    archive::snapshot_vault(paths, snapshot.path(), options)?;
+    private_fs().atomic_write_private(
+        &snapshot.path().join(archive::CLUSTER_JOIN_FILE),
+        &bootstrap_bytes,
+    )?;
+    drop(_mutation_lock);
+
+    envelope::write_v2_from_snapshot(snapshot.path(), &parent, dest, key, options)
+}
+
+/// Import a single-file cluster join package created by [`export_join_package`]
+/// into a new or empty target root, provisioning `machine.json`, `sync.json`,
+/// and this machine's [`MachineRecord`] in staging before atomic publication.
+pub fn import_join_package(
+    src: &Path,
+    target: &SmPaths,
+    key: &MigrationKey,
+    machine_name: &str,
+    hub_enabled: bool,
+    description: Option<String>,
+) -> Result<(ImportSummary, MachineRecord)> {
+    validate_machine_name(machine_name)?;
+    let normalized_description = normalize_description(description)?;
+
+    install::validate_import_target(target)?;
+    let _publication_lock = private_fs().acquire_lock(&target.publication_lock_file())?;
+    install::validate_import_target(target)?;
+
+    if !is_regular_package_file(src)? {
+        return Err(Error::UnsupportedPackage);
+    }
+    if looks_like_legacy_v1(src)? {
+        return Err(Error::LegacyPackageRequiresConversion);
+    }
+    if !envelope::has_v2_magic(src)? {
+        return Err(Error::UnsupportedPackage);
+    }
+
+    let stage = install::create_import_stage(target)?;
+    let (header, compressed) = envelope::decrypt_to_gzip(src, key, stage.path())?;
+    let limits = archive::PayloadLimits {
+        compressed_size: header.payload.compressed_size,
+        expanded_size: header.payload.expanded_size,
+        entry_count: header.payload.entry_count,
+    };
+    let contents = archive::extract_gzip_payload(&compressed, stage.path(), &limits)?;
+    private_fs().remove_private(&compressed)?;
+    archive::validate_v2_snapshot(stage.path(), &contents, &limits)?;
+
+    let join_path = stage.path().join(archive::CLUSTER_JOIN_FILE);
+    if !join_path.is_file() {
+        return Err(Error::InvalidInput(
+            "migration package does not contain cluster join credentials; export with `sm machine export-join`"
+                .into(),
+        ));
+    }
+    private_fs().validate_private_regular_file(&join_path)?;
+    let join_meta = fs::symlink_metadata(&join_path)?;
+    if join_meta.len() > archive::MAX_CLUSTER_JOIN_BYTES {
+        return Err(Error::UnsafeMigrationArchive);
+    }
+    let join_bytes = Zeroizing::new(fs::read(&join_path)?);
+    private_fs().remove_private(&join_path)?;
+
+    let bootstrap: ClusterJoinBootstrap =
+        serde_json::from_slice(&join_bytes).map_err(|_| Error::UnsafeMigrationArchive)?;
+    bootstrap.validate()?;
+
+    let stage_paths = SmPaths::from_root(stage.path());
+    let existing_machines = MachineStore::new(stage_paths.clone()).list()?;
+    if existing_machines.iter().any(|m| m.name == machine_name) {
+        return Err(Error::AlreadyExists(format!(
+            "machine name '{machine_name}' already exists in cluster roster"
+        )));
+    }
+
+    install::prepare_import_runtime(stage.path())?;
+
+    let identity = LocalMachineIdentity::for_cluster(machine_name, &bootstrap.cluster_key)?;
+    let identity_bytes = Zeroizing::new(
+        serde_json::to_vec_pretty(&identity)
+            .map_err(|e| Error::Internal(format!("machine identity encode: {e}")))?,
+    );
+    private_fs().atomic_write_private(&stage_paths.machine_file(), &identity_bytes)?;
+
+    let mut sync_cfg = bootstrap.sync_template.clone().unwrap_or_default();
+    sync_cfg.git.enabled = false;
+    sync_cfg.git.repo_path = None;
+    let has_hub_url = sync_cfg
+        .hub
+        .url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|url| !url.is_empty());
+    if !hub_enabled || !has_hub_url {
+        sync_cfg.hub.enabled = false;
+    }
+    sync_cfg.validate()?;
+    let sync_bytes = serde_json::to_vec_pretty(&sync_cfg)
+        .map_err(|e| Error::Internal(format!("sync config encode: {e}")))?;
+    private_fs().atomic_write_private(&stage_paths.sync_config_file(), &sync_bytes)?;
+
+    let mut record = identity.to_machine_record(normalized_description, None, hub_enabled)?;
+    if let Some(max_tomb_rev) =
+        TombstoneStore::max_revision_for_paths(&stage_paths, SyncItemKind::Machine, machine_name)?
+    {
+        record.revision = max_tomb_rev.saturating_add(1);
+    }
+    MachineStore::write_record_locked(&stage_paths, &record)?;
+
+    let warnings = archive::migration_warnings(stage.path());
+    install::remove_payload_metadata(stage.path())?;
+    install::publish_stage(stage.path(), target)?;
+
+    Ok((
+        ImportSummary {
+            source_platform: header.source_platform,
+            warnings,
+        },
+        record,
+    ))
 }
 
 /// Import a package v2 into a new or empty target root. Legacy v1 packages are
@@ -872,5 +1104,250 @@ mod tests {
         assert!(imported_tombs
             .iter()
             .any(|t| t.kind == SyncItemKind::Profile && t.name == "delete-cfg"));
+    }
+
+    #[test]
+    fn single_file_cluster_join_roundtrip_syncs_bidirectionally_and_wipes_bootstrap() {
+        use crate::sync::{
+            export_sync_bundle, merge_sync_bundle, open_sync_bundle, seal_sync_bundle,
+            DirectSyncConfig, GitSyncConfig, HubSyncConfig, S3SyncConfig, SyncConfig,
+        };
+
+        let source_dir = tempdir().unwrap();
+        let output_dir = tempdir().unwrap();
+        let target_parent = tempdir().unwrap();
+        private_fs().ensure_private_dir(source_dir.path()).unwrap();
+        private_fs().ensure_private_dir(output_dir.path()).unwrap();
+        private_fs()
+            .ensure_private_dir(target_parent.path())
+            .unwrap();
+
+        let source = SmPaths::from_root(source_dir.path().join("source"));
+        let target = SmPaths::from_root(target_parent.path().join("target"));
+
+        let source_vault = Vault::new(source.clone());
+        let password = "cluster-join-master-pw";
+        source_vault.init(password).unwrap();
+        source_vault
+            .set_with_description(
+                "prod/db",
+                SecretKind::Password,
+                "prod-db-secret-value".into(),
+                Some("Shared DB password".into()),
+            )
+            .unwrap();
+
+        let key = MigrationKey::generate();
+        let join_pkg = output_dir.path().join("join.smpkg");
+
+        // Exporting a join package before `machine init` fails with clear guidance.
+        let err_no_machine =
+            export_join_package(&source, &join_pkg, &key, ExportOptions::default()).unwrap_err();
+        assert!(
+            matches!(&err_no_machine, Error::NotFound(msg) if msg.contains("sm machine init")),
+            "unexpected error: {err_no_machine:?}"
+        );
+        assert!(!join_pkg.exists());
+
+        // Initialize cluster identity, machine record, and portable + local sync config on source.
+        let source_id = LocalMachineIdentity::init_cluster(&source, "office-mac").unwrap();
+        let source_machines = MachineStore::new(source.clone());
+        source_machines
+            .upsert(
+                source_id
+                    .to_machine_record(Some("Primary workstation".into()), None, true)
+                    .unwrap(),
+            )
+            .unwrap();
+        // Record a retired machine tombstone for `linux-worker` to verify join supersedes it.
+        let old_worker = LocalMachineIdentity::for_cluster("linux-worker", &source_id.cluster_key)
+            .unwrap()
+            .to_machine_record(None, None, false)
+            .unwrap();
+        source_machines.upsert(old_worker).unwrap();
+        source_machines.remove("linux-worker").unwrap();
+
+        let source_sync_cfg = SyncConfig {
+            auto_sync_on_change: false,
+            direct: DirectSyncConfig {
+                enabled: true,
+                peers: vec!["some-peer".into()],
+            },
+            git: GitSyncConfig {
+                enabled: true,
+                repo_path: Some("/Users/alice/private/sm-sync".into()),
+                remote: Some("origin".into()),
+                branch: Some("main".into()),
+            },
+            s3: S3SyncConfig {
+                enabled: true,
+                endpoint: Some("https://s3.example.com".into()),
+                region: Some("us-east-1".into()),
+                bucket: Some("sm-cluster".into()),
+                prefix: Some("team/".into()),
+                access_key_secret: Some("s3/ak".into()),
+                secret_key_secret: Some("s3/sk".into()),
+                path_style: true,
+            },
+            hub: HubSyncConfig {
+                enabled: true,
+                url: Some("hub.example.com:8443".into()),
+                auth_token_secret: Some("hub/token".into()),
+            },
+            ..SyncConfig::default()
+        };
+        source_sync_cfg.save(&source).unwrap();
+
+        // Debug representation of ClusterJoinBootstrap redacts cluster_key.
+        let preview_bootstrap = ClusterJoinBootstrap::from_source_paths(&source).unwrap();
+        let debug_str = format!("{preview_bootstrap:?}");
+        assert!(!debug_str.contains(&source_id.cluster_key));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        // Export join package and assert neither cluster_key nor secret plaintext appear on disk.
+        export_join_package(&source, &join_pkg, &key, ExportOptions::default()).unwrap();
+        let pkg_bytes = fs::read(&join_pkg).unwrap();
+        for sentinel in [source_id.cluster_key.as_str(), "prod-db-secret-value"] {
+            assert!(!pkg_bytes
+                .windows(sentinel.len())
+                .any(|w| w == sentinel.as_bytes()));
+        }
+
+        // Duplicate active machine name is rejected with zero target leftovers.
+        let dup_target = SmPaths::from_root(target_parent.path().join("dup-target"));
+        assert!(matches!(
+            import_join_package(&join_pkg, &dup_target, &key, "office-mac", true, None),
+            Err(Error::AlreadyExists(_))
+        ));
+        assert!(!dup_target.root().exists());
+
+        // Single-step join succeeds (reusing formerly retired name `linux-worker`).
+        let (_import_summary, new_record) = import_join_package(
+            &join_pkg,
+            &target,
+            &key,
+            "linux-worker",
+            true,
+            Some("Joined Linux worker".into()),
+        )
+        .unwrap();
+        assert_eq!(new_record.name, "linux-worker");
+        assert!(new_record.hub_enabled);
+        assert_eq!(
+            new_record.description.as_deref(),
+            Some("Joined Linux worker")
+        );
+        assert!(new_record.revision > 2); // supersedes historical tombstone for "linux-worker"
+
+        // `.cluster_join.json` MUST be wiped from target `vault/`.
+        assert!(!target.root().join(archive::CLUSTER_JOIN_FILE).exists());
+        assert!(!source.root().join(archive::CLUSTER_JOIN_FILE).exists());
+
+        // Verify machine.json has identical cluster_key bytes and a fresh machine_id.
+        let target_id = LocalMachineIdentity::load(&target).unwrap();
+        assert_eq!(target_id.machine_id, new_record.machine_id);
+        assert_ne!(target_id.machine_id, source_id.machine_id);
+        assert_eq!(target_id.name, "linux-worker");
+        assert_eq!(
+            *target_id.cluster_key_bytes().unwrap(),
+            *source_id.cluster_key_bytes().unwrap()
+        );
+
+        // Verify portable sync.json template was written cleanly.
+        let target_sync_cfg = SyncConfig::load(&target).unwrap();
+        assert!(!target_sync_cfg.auto_sync_on_change);
+        assert!(target_sync_cfg.direct.enabled);
+        assert!(target_sync_cfg.direct.peers.is_empty());
+        assert!(!target_sync_cfg.git.enabled);
+        assert_eq!(target_sync_cfg.git.repo_path, None);
+        assert_eq!(target_sync_cfg.git.remote.as_deref(), Some("origin"));
+        assert_eq!(target_sync_cfg.git.branch.as_deref(), Some("main"));
+        assert_eq!(target_sync_cfg.s3, source_sync_cfg.s3);
+        assert!(target_sync_cfg.hub.enabled);
+        assert_eq!(
+            target_sync_cfg.hub.url.as_deref(),
+            Some("hub.example.com:8443")
+        );
+
+        // Target vault unlocks with original master password and reads all secrets.
+        let target_vault = Vault::new(target.clone());
+        assert!(!target_vault.is_unlocked());
+        target_vault.unlock(password).unwrap();
+        assert_eq!(
+            target_vault.get("prod/db").unwrap().value(),
+            "prod-db-secret-value"
+        );
+
+        // Bidirectional sealed sync between source and newly joined target works out of the box!
+        source_vault
+            .set("from/source", SecretKind::Token, "src-token".into())
+            .unwrap();
+        target_vault
+            .set("from/target", SecretKind::Token, "dst-token".into())
+            .unwrap();
+
+        let cluster_key = source_id.cluster_key_bytes().unwrap();
+        let sealed_from_source =
+            seal_sync_bundle(&export_sync_bundle(&source).unwrap(), &cluster_key).unwrap();
+        let sealed_from_target =
+            seal_sync_bundle(&export_sync_bundle(&target).unwrap(), &cluster_key).unwrap();
+
+        merge_sync_bundle(
+            &target,
+            &open_sync_bundle(&sealed_from_source, &cluster_key).unwrap(),
+        )
+        .unwrap();
+        merge_sync_bundle(
+            &source,
+            &open_sync_bundle(&sealed_from_target, &cluster_key).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            target_vault.get("from/source").unwrap().value(),
+            "src-token"
+        );
+        assert_eq!(
+            source_vault.get("from/target").unwrap().value(),
+            "dst-token"
+        );
+        assert_eq!(
+            source_machines.get("linux-worker").unwrap().machine_id,
+            new_record.machine_id
+        );
+
+        // Verify `hub_enabled = false` disables hub sync in target's sync.json.
+        let no_hub_target = SmPaths::from_root(target_parent.path().join("no-hub-target"));
+        let (_sum, no_hub_rec) =
+            import_join_package(&join_pkg, &no_hub_target, &key, "edge-box", false, None).unwrap();
+        assert!(!no_hub_rec.hub_enabled);
+        assert!(!SyncConfig::load(&no_hub_target).unwrap().hub.enabled);
+        assert!(!no_hub_target
+            .root()
+            .join(archive::CLUSTER_JOIN_FILE)
+            .exists());
+
+        // Plain `import_package` on a join package MUST still wipe `vault/.cluster_join.json`.
+        let plain_target = SmPaths::from_root(target_parent.path().join("plain-target"));
+        import_package(&join_pkg, &plain_target, &key).unwrap();
+        assert!(!plain_target
+            .root()
+            .join(archive::CLUSTER_JOIN_FILE)
+            .exists());
+        assert!(!plain_target.machine_file().exists());
+        assert!(!plain_target.sync_config_file().exists());
+
+        // Regular `export_package` (without join bootstrap) is rejected by `import_join_package`.
+        let regular_pkg = output_dir.path().join("regular.smpkg");
+        export_package(&source, &regular_pkg, &key, ExportOptions::default()).unwrap();
+        let bad_target = SmPaths::from_root(target_parent.path().join("bad-target"));
+        let err_missing_join =
+            import_join_package(&regular_pkg, &bad_target, &key, "node-x", false, None)
+                .unwrap_err();
+        assert!(
+            matches!(&err_missing_join, Error::InvalidInput(msg) if msg.contains("sm machine export-join")),
+            "unexpected error: {err_missing_join:?}"
+        );
+        assert!(!bad_target.root().exists());
     }
 }

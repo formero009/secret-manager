@@ -22,14 +22,17 @@ pub const FORMAT_VERSION: u32 = 1;
 pub struct Manifest {
     pub format_version: u32,
     pub created_at: chrono::DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_id: Option<String>,
     pub entries: Vec<EntryMeta>,
 }
 
 impl Manifest {
-    fn new() -> Self {
+    fn new(lineage_id: Option<String>) -> Self {
         Self {
             format_version: FORMAT_VERSION,
             created_at: Utc::now(),
+            lineage_id,
             entries: Vec::new(),
         }
     }
@@ -101,7 +104,7 @@ impl Vault {
         let wrap = MasterWrap::create(&master, password, &recovery)?;
         write_json_private(&self.paths.master_wrap(), &wrap)?;
 
-        let manifest = Manifest::new();
+        let manifest = Manifest::new(Some(master.lineage_id()));
         write_json_private(&self.paths.manifest(), &manifest)?;
 
         // Minimal config.toml
@@ -126,6 +129,10 @@ impl Vault {
         }
         let wrap: MasterWrap = read_json(&self.paths.master_wrap())?;
         let master = wrap.unlock_auto(secret)?;
+        if self.load_manifest()?.lineage_id.is_none() {
+            let _mutation_lock = acquire_mutation_lock(&self.paths)?;
+            self.backfill_lineage_locked(&master)?;
+        }
         Session::save(&self.paths, &master)?;
         Ok(())
     }
@@ -160,8 +167,18 @@ impl Vault {
         }
         let new_wrap = wrap.change_password(&master, new_password)?;
         write_json_private(&self.paths.master_wrap(), &new_wrap)?;
+        self.backfill_lineage_locked(&master)?;
         // Keep session unlocked with same master.
         Session::save(&self.paths, &master)?;
+        Ok(())
+    }
+
+    fn backfill_lineage_locked(&self, master: &MasterKey) -> Result<()> {
+        let mut manifest = self.load_manifest()?;
+        if manifest.lineage_id.is_none() {
+            manifest.lineage_id = Some(master.lineage_id());
+            self.save_manifest(&manifest)?;
+        }
         Ok(())
     }
 
@@ -772,5 +789,50 @@ mod tests {
         assert_eq!(meta.description, None);
         assert_eq!(meta.revision, 1);
         assert_eq!(meta.updated_by, None);
+    }
+
+    #[test]
+    fn manifest_lineage_populated_on_init_and_backfilled_on_unlock_and_change_password() {
+        let (_dir, v) = temp_vault();
+        v.init("pw-1").unwrap();
+        let master = v.require_master().unwrap();
+        let expected_lineage = master.lineage_id();
+
+        let manifest = Manifest::load_from(v.paths()).unwrap();
+        assert_eq!(
+            manifest.lineage_id.as_deref(),
+            Some(expected_lineage.as_str())
+        );
+
+        // Simulate a legacy manifest.json without the `lineage_id` field.
+        let mut legacy = manifest.clone();
+        legacy.lineage_id = None;
+        legacy.save_to(v.paths()).unwrap();
+        let raw_legacy = fs::read_to_string(v.paths().manifest()).unwrap();
+        assert!(!raw_legacy.contains("lineage_id"));
+
+        // Unlock backfills `manifest.lineage_id`.
+        v.lock().unwrap();
+        v.unlock("pw-1").unwrap();
+        assert_eq!(
+            Manifest::load_from(v.paths())
+                .unwrap()
+                .lineage_id
+                .as_deref(),
+            Some(expected_lineage.as_str())
+        );
+
+        // Remove `lineage_id` again and verify `change_password` also backfills it.
+        let mut legacy2 = Manifest::load_from(v.paths()).unwrap();
+        legacy2.lineage_id = None;
+        legacy2.save_to(v.paths()).unwrap();
+        v.change_password("pw-1", "pw-2").unwrap();
+        assert_eq!(
+            Manifest::load_from(v.paths())
+                .unwrap()
+                .lineage_id
+                .as_deref(),
+            Some(expected_lineage.as_str())
+        );
     }
 }

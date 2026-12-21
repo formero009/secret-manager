@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::crypto::MasterWrap;
 use crate::error::{Error, Result};
 use crate::machine::MachineRecord;
-use crate::migrate::{ExportOptions, MigrationWarning, VAULT_FORMAT_VERSION};
+use crate::migrate::{ClusterJoinBootstrap, ExportOptions, MigrationWarning, VAULT_FORMAT_VERSION};
 use crate::paths::SmPaths;
 use crate::platform::private_fs::private_fs;
 use crate::policy::Policy;
@@ -29,6 +29,9 @@ pub const MAX_PACKAGE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_EXPANDED_PAYLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_SINGLE_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_ARCHIVE_ENTRIES: u64 = 100_000;
+
+pub(crate) const CLUSTER_JOIN_FILE: &str = "vault/.cluster_join.json";
+pub(crate) const MAX_CLUSTER_JOIN_BYTES: u64 = 64 * 1024;
 
 const PAYLOAD_MANIFEST: &str = "payload/manifest.json";
 const LEGACY_MARKER: &str = "sm-migrate.json";
@@ -260,11 +263,15 @@ fn collect_payload_files(snapshot: &Path) -> Result<Vec<PayloadFile>> {
         "vault/policy.json",
         "vault/audit.log",
         "vault/tombstones.json",
+        CLUSTER_JOIN_FILE,
     ] {
         let path = snapshot.join(relative);
         if path.exists() {
             let meta = fs::symlink_metadata(&path)?;
             ensure_export_node(&meta, &path)?;
+            if relative == CLUSTER_JOIN_FILE && meta.len() > MAX_CLUSTER_JOIN_BYTES {
+                return Err(Error::UnsafeMigrationArchive);
+            }
             files.push(PayloadFile {
                 path: relative.into(),
                 size: meta.len(),
@@ -435,7 +442,8 @@ fn extract_archive<R: Read>(
         }
 
         let size = entry.header().size()?;
-        if size > MAX_SINGLE_ENTRY_BYTES
+        if (relative == Path::new(CLUSTER_JOIN_FILE) && size > MAX_CLUSTER_JOIN_BYTES)
+            || size > MAX_SINGLE_ENTRY_BYTES
             || (file_bytes > MAX_EXPANDED_PAYLOAD_BYTES.saturating_sub(size))
         {
             return Err(Error::UnsafeMigrationArchive);
@@ -502,7 +510,7 @@ fn allowed_path(path: &Path, is_dir: bool, mode: ArchiveMode) -> bool {
     if mode == ArchiveMode::LegacyV1 && text == LEGACY_MARKER {
         return true;
     }
-    if mode == ArchiveMode::V2 && text == PAYLOAD_MANIFEST {
+    if mode == ArchiveMode::V2 && (text == PAYLOAD_MANIFEST || text == CLUSTER_JOIN_FILE) {
         return true;
     }
     match text.as_ref() {
@@ -716,6 +724,19 @@ pub(crate) fn validate_vault_snapshot(stage: &Path) -> Result<()> {
         tombstones
             .validate()
             .map_err(|_| Error::UnsafeMigrationArchive)?;
+    }
+
+    let cluster_join_path = stage.join(CLUSTER_JOIN_FILE);
+    if cluster_join_path.exists() {
+        let meta = fs::symlink_metadata(&cluster_join_path)?;
+        if !meta.file_type().is_file() || meta.len() > MAX_CLUSTER_JOIN_BYTES {
+            return Err(Error::UnsafeMigrationArchive);
+        }
+        if let Some(bootstrap) = optional_json::<ClusterJoinBootstrap>(&cluster_join_path)? {
+            bootstrap
+                .validate()
+                .map_err(|_| Error::UnsafeMigrationArchive)?;
+        }
     }
 
     let machines_dir = stage.join("vault/machines");

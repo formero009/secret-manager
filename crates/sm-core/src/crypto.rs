@@ -5,9 +5,11 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     Key, XChaCha20Poly1305, XNonce,
 };
-use data_encoding::BASE32_NOPAD;
+use data_encoding::{BASE32_NOPAD, HEXLOWER};
+use hkdf::Hkdf;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{Error, Result};
@@ -20,6 +22,10 @@ pub const RECOVERY_KEY_BYTES: usize = 32;
 pub const ARGON2_M_KIB: u32 = 64 * 1024; // 64 MiB
 pub const ARGON2_T: u32 = 3;
 pub const ARGON2_P: u32 = 1;
+
+const LINEAGE_HKDF_SALT: &[u8] = b"sm/vault/lineage-salt-v1";
+const LINEAGE_HKDF_INFO: &[u8] = b"sm/vault/lineage-id-v1";
+const RECOVERY_SLOT_LINEAGE_PREFIX: &[u8] = b"sm/vault/recovery-slot-v1:";
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct MasterKey(pub [u8; MASTER_KEY_LEN]);
@@ -37,6 +43,17 @@ impl MasterKey {
 
     pub fn from_bytes(bytes: [u8; MASTER_KEY_LEN]) -> Self {
         Self(bytes)
+    }
+
+    /// Derive a deterministic, one-way 64-character lowercase hex lineage fingerprint
+    /// identifying vaults sharing the same underlying master key without exposing
+    /// any master key material.
+    pub fn lineage_id(&self) -> String {
+        let hkdf = Hkdf::<Sha256>::new(Some(LINEAGE_HKDF_SALT), self.as_bytes());
+        let mut out = [0u8; 32];
+        hkdf.expand(LINEAGE_HKDF_INFO, &mut out)
+            .expect("32-byte HKDF-SHA256 expand never fails");
+        HEXLOWER.encode(&out)
     }
 }
 
@@ -196,6 +213,22 @@ impl MasterWrap {
             format_version: self.format_version,
             slots,
         })
+    }
+
+    /// Compute a stable 64-character lowercase hex fingerprint of the `recovery` wrap
+    /// slot (`SHA-256("sm/vault/recovery-slot-v1:" || salt_b64 || ":" || wrapped_b64)`).
+    ///
+    /// Because migrated vaults preserve the same recovery slot even across password
+    /// rotations, this allows verifying vault lineage while locked or before
+    /// `manifest.lineage_id` has been backfilled.
+    pub fn recovery_slot_lineage_id(&self) -> Option<String> {
+        let slot = self.slots.iter().find(|s| s.id == "recovery")?;
+        let mut hasher = Sha256::new();
+        hasher.update(RECOVERY_SLOT_LINEAGE_PREFIX);
+        hasher.update(slot.kdf.salt_b64.as_bytes());
+        hasher.update(b":");
+        hasher.update(slot.wrapped_b64.as_bytes());
+        Some(HEXLOWER.encode(&hasher.finalize()))
     }
 }
 
@@ -414,5 +447,37 @@ mod tests {
             wrap2.unlock_with_recovery(&recovery).unwrap().as_bytes(),
             master.as_bytes()
         );
+        assert_eq!(
+            wrap.recovery_slot_lineage_id(),
+            wrap2.recovery_slot_lineage_id()
+        );
+    }
+
+    #[test]
+    fn lineage_id_and_recovery_slot_fingerprint_are_deterministic_and_distinct() {
+        let master_a = MasterKey::generate();
+        let master_b = MasterKey::generate();
+        let id_a = master_a.lineage_id();
+        let id_a_again = MasterKey::from_bytes(*master_a.as_bytes()).lineage_id();
+        let id_b = master_b.lineage_id();
+
+        assert_eq!(id_a.len(), 64);
+        assert!(id_a
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_eq!(id_a, id_a_again);
+        assert_ne!(id_a, id_b);
+
+        let rec_a = RecoveryKey::generate();
+        let rec_b = RecoveryKey::generate();
+        let wrap_a = MasterWrap::create(&master_a, "pw-a", &rec_a).unwrap();
+        let wrap_b = MasterWrap::create(&master_b, "pw-b", &rec_b).unwrap();
+        let rec_fp_a = wrap_a.recovery_slot_lineage_id().unwrap();
+        let rec_fp_b = wrap_b.recovery_slot_lineage_id().unwrap();
+        assert_eq!(rec_fp_a.len(), 64);
+        assert_ne!(rec_fp_a, rec_fp_b);
+
+        let wrap_a_rotated = wrap_a.change_password(&master_a, "pw-a-new").unwrap();
+        assert_eq!(wrap_a_rotated.recovery_slot_lineage_id(), Some(rec_fp_a));
     }
 }
