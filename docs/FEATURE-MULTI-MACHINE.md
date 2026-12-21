@@ -159,7 +159,8 @@ $SM_HOME/                                # 默认 ~/.sm（Windows 为 %USERPROFI
 
 - `cluster_key`：32 字节 CSPRNG 随机密钥（文本编码采用 `smc1_` + RFC 4648 Base32 无 padding 或规范 Base64，解码后固定 32 字节），内存中实现 `ZeroizeOnDrop`。
 - `sm machine init` 生成全新 `cluster_key` 与本机 `machine_id` 并写入共享名册 `vault/machines/<machine_id>.json`。
-- `sm machine join` 由人输入同源集群的 `cluster_key`（经隐藏 TTY 或权限合格的 key file，禁止普通 argv 明文），写入本机专属 `machine.json`，绝不覆盖其他节点身份。
+- **单包一键入群（首选）**：`sm machine export-join <dest>` 将 vault 快照与一次性 `vault/.cluster_join.json`（含 `cluster_key` 与可移植同步模板）打包为 package v2 `.smpkg`；新机运行 `sm machine join <pkg> --name <machine_name> [--hub-enabled]` 在私有 staging 中完成校验、擦除 `.cluster_join.json` 并原子落盘本机专属 `machine.json`、`sync.json` 与集群名册，导入后本地 `sm unlock` 即可投入使用。
+- 亦保留 `sm machine join-init` 向后兼容（经隐藏 TTY 或 `0600` 密钥文件提供 `cluster_key`，禁止普通 argv 明文），绝不覆盖其他节点身份。
 - Agent RPC/MCP **绝不可读取 `machine.json` 或返回 `cluster_key`**。
 
 #### 4. 集群共享节点名册 `$SM_HOME/vault/machines/<machine_id>.json`（`MachineRecord`）
@@ -210,6 +211,8 @@ $SM_HOME/                                # 默认 ~/.sm（Windows 为 %USERPROFI
 
 ```json
 {
+  "format_version": 1,
+  "auto_sync_on_change": true,
   "direct": {
     "enabled": true,
     "peers": []
@@ -239,6 +242,7 @@ $SM_HOME/                                # 默认 ~/.sm（Windows 为 %USERPROFI
 ```
 
 - 所有外部后端认证凭据（S3 AK/SK、Hub 准入 Token）均**仅存 vault `secret_ref` 字符串**，绝不写明文。
+- `auto_sync_on_change` 默认为 `true`（可通过 `sm sync config --auto-sync <true|false>` 调整）：当本地 secret/profile/machine 发生写操作时，daemon 经单飞防抖（~150ms 合并批量写）在后台异步同步已启用的后端，不阻塞前台 RPC。
 
 #### 7. 软删除墓碑 `$SM_HOME/vault/tombstones.json`（`TombstoneRecord`）
 
@@ -270,6 +274,8 @@ $SM_HOME/                                # 默认 ~/.sm（Windows 为 %USERPROFI
 - `format_version`: `1`
 - `source_machine_id`: 导出方 `machine_id`
 - `exported_at`: UTC 时间戳
+- `vault_lineage_id`: 可选主密钥同源指纹（来自 `Manifest.lineage_id` 或已解锁会话）
+- `recovery_lineage_id`: 可选恢复密钥槽同源指纹（用于 locked 态与历史库回退校验）
 - `secrets`: `Vec<{ meta: EntryMeta, ciphertext_b64: String }>`（直接携带磁盘上原始 `entries/<id>.bin` 字节）
 - `profiles`: `Vec<Profile>`
 - `machines`: `Vec<MachineRecord>`
@@ -279,6 +285,8 @@ $SM_HOME/                                # 默认 ~/.sm（Windows 为 %USERPROFI
 
 1. **无需解锁即可同步**：`export_sync_bundle` 与 `merge_sync_bundle` 全程不读取 `master_key`，不解密 `entries/<id>.bin`；即使受控机处于 locked 状态，也可安全执行后台或定时密文同步。
 2. **原子串行化**：导出与合并均获取与 Vault/Profile 写操作共用的跨进程 `acquire_mutation_lock`，防止半写或脏读。
+3. **主密钥同源校验（防异源混库）**：`merge_sync_bundle` 校验 `vault_lineage_id`（及 locked 态兜底 `recovery_lineage_id`），拒绝来自不同 `sm init` 主密钥体系的同步包（`vault lineage mismatch`），确保本地 vault 绝不被不可解密的异源密文污染；同源修改口令保持兼容。
+4. **退役机器僵尸包免疫与远端物理 GC**：若远端 `SyncBundle.source_machine_id` 已在本地 `tombstones.json` 中标记为退役机器（且版本未超过墓碑），合并直接安全跳过并置 `SyncMergeSummary.ignored_retired_source = true`；同时 Git / S3 / `sm hub` 后端在同步时依据 `list_retired_machine_ids` 自动删除远端退役机器的孤儿密文包并通过 `SyncPeerReport.pruned_bundles` 回报。
 
 ### 4.2 确定性 LWW + Tombstone 合并规则
 
@@ -363,10 +371,13 @@ Offset  Size   Field
 
 单二进制内嵌 `sm hub serve --listen ...`（生产部署建议前置或内置 TLS/WSS），用于处于 NAT / 异地多网段、无法直连的受控机器互通。
 
-#### 零信任原则
+#### 零信任与 v2 传输层安全（`HUB_PROTOCOL_VERSION = 2`）
 
-- `sm hub` **仅持有**接入鉴权 Token（用于防未授权公网滥用）和不可逆的集群标识 `cluster_id = hex(SHA256(b"sm-cluster-id-v1" || cluster_key))`。
+- `sm hub` **仅持有**接入鉴权 Token（`smhub1_`，用于防未授权公网滥用）和不可逆的集群标识 `cluster_id = hex(SHA256(b"sm-cluster-id-v1" || cluster_key))`。
 - `sm hub` **绝不持有** `cluster_key`、vault 主口令、恢复密钥或 `master_key`。
+- **双向挑战-响应认证（v2）**：服务端发送 32 字节 `server_nonce`；客户端生成独立 32 字节 `client_nonce` 并计算 `sm/hub/client-auth-v2` HMAC-SHA256 绑定角色/集群/机器信息；服务端验证通过后返回 `sm/hub/server-auth-v2` HMAC-SHA256 证明自身持有同一 `HubAuthToken`，彻底防范伪造 Hub 劫持与明文令牌传输。
+- **全连接 AEAD 会话加密**：握手完成后双方经 RFC 5869 HKDF-SHA256（`sm/hub/transport-session-v2`）派生独立方向密钥 `c2s_key` / `s2c_key`，后续所有控制帧、盲存储帧、隧道中继帧均采用 `XChaCha20-Poly1305` AEAD 加密并绑定 `sm/hub/frame-v2:{dir}:{seq}` 防篡改与重排；业务跨机 RPC 载荷在此之上继续叠加基于 `cluster_key` 的 `SME2EE1\0` 端到端加密。
+- **盲存储退役包 GC**：同步客户端经加密通道提交 `SyncPrune` 清理已退役机器的远端孤儿 `.smsync` 包，并在 `HubSyncReport.pruned_bundles` / `SyncPeerReport.pruned_bundles` 回报。
 
 #### 1. 盲存储同步端点（HTTP/REST over TLS）
 
@@ -464,10 +475,11 @@ Offset  Size   Field
   - 基线策略：
     - `(version 1)`、`(allow default)`、`(deny file-write*)`；
     - `workspace-dev` 放行 `(allow file-write* (subpath "<canonical_workspace>"))`，同时显式叠加 `(deny file-write* (subpath "<canonical_workspace>/.git/hooks") (literal "<canonical_workspace>/.git/config"))`；
+    - `workspace-dev` 放行位于 `$SM_HOME` 之外且通过防软链接校验的**隔离持久化构建缓存根**（映射 `XDG_CACHE_HOME`/`NPM_CONFIG_CACHE`/`PIP_CACHE_DIR`/`UV_CACHE_DIR`/`GOCACHE`/`PYTHONPYCACHEPREFIX`，校验失败自动回退单次临时缓存），并对安全可用的 `CARGO_HOME` 仅定向放行包缓存写，同时内核显式拒绝写 `$CARGO_HOME/bin`、`config*`、`credentials*` 并拦截 Cargo 构建劫持环境变量；
     - 放行独占临时目录与标准伪设备写：`(allow file-write* (subpath "<canonical_exec_tmp>") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/dtracehelper"))`；
     - 内核层封锁敏感目录读：对 `$SM_HOME`、`~/.sm`、`~/.ssh`、`~/.aws`、`~/.kube`、`~/.gnupg`、`~/.config/gcloud`、`~/.docker`（已存在路径 canonicalize + 原展开路径双保险）施加 `(deny file-read* (subpath "..."))`。
 - **Linux（`bwrap` Bubblewrap）**：
-  - 构建隔离参数：`bwrap --ro-bind / / --dev /dev --proc /proc` + 工作区挂载（`workspace-dev` 使用 `--bind <canonical_workspace> <canonical_workspace>`，`readonly` 使用 `--ro-bind`）+ `.git/hooks` / `.git/config` 只读重挂载保护 + `--bind <exec_tmp_dir> /tmp` + 对存在的敏感目录施加 `--tmpfs <dir>` 遮蔽使其在沙箱内完全不可见 + `--die-with-parent`。
+  - 构建隔离参数：`bwrap --ro-bind / / --dev /dev --proc /proc` + 工作区挂载（`workspace-dev` 使用 `--bind <canonical_workspace> <canonical_workspace>`，`readonly` 使用 `--ro-bind`）+ `.git/hooks` / `.git/config` 只读重挂载保护 + `--bind <exec_tmp_dir> /tmp` + 挂载隔离持久化构建缓存（并对 `$CARGO_HOME/bin` 与 `config*` 施加只读保护）+ 对存在的敏感目录施加 `--tmpfs <dir>` 遮蔽使其在沙箱内完全不可见 + `--die-with-parent`。
   - 未安装 `bwrap` 时：默认 `require_os_sandbox = true` 直接返回 `policy_denied`；仅在本地策略显式配置允许降级时回退应用层策略并在响应 `sandbox_backend` 标注 `"policy-only"`。
 - **Windows**：遵循仓库 Windows 延期策略，前期标记 `"policy-only"`（应用层四重校验仍全量生效），真实 Windows 内核级隔离纳入后续 Windows 恢复扩展。
 
@@ -535,8 +547,9 @@ Offset  Size   Field
 | `workspace.edit` / `write` | ✅ | ✅ | 工作区受控写入（`readonly` 拒绝；硬黑名单） |
 | `workspace.exec` | ✅ | ✅ | 工作区四层沙箱执行 |
 | `workspace.add` / `workspace.rm` | ✅ | ❌ | 注册/移除工作区及修改沙箱档位（human 专属） |
-| `sync.status` | ✅ | ✅（只读摘要） | 查看同步配置启用状态与最近同步摘要（无凭据/URL 敏感参数） |
-| `sync.now` / `sync.config` | ✅ | ❌ | 触发同步与修改同步后端配置（human 专属） |
+| `sync.status` | ✅ | ✅（只读摘要） | 查看同步后端启用状态、`auto_sync_on_change` 与连接摘要（无凭据明文） |
+| `sync.run` | ✅ | ✅（按需密文同步） | 触发人类已配置后端的密文拉齐/推送，仅返回无敏感计数的合并与 GC 摘要（不可改配置） |
+| `sync.config`（本机 CLI） | ✅ | ❌ | 修改 `$SM_HOME/sync.json` 后端与 `--auto-sync` 开关（human 专属） |
 | `use.ssh` / `use.transfer` / `use.http`（新增可选 `via`） | ✅ | ✅ | 支持按 `via` 或 Profile 默认 `via_machine` 借道 |
 
 ### 8.2 MCP 工具映射增量
@@ -551,6 +564,8 @@ MCP 适配器以 `principal = agent` 暴露以下新增工具（并给现有 `us
 - `workspace_edit` → `workspace.edit`
 - `workspace_write` → `workspace.write`
 - `workspace_exec` → `workspace.exec`
+- `sync_now` → `sync.run`（可选 `peer` 参数）
+- `sync_status` → `sync.status`
 
 **严禁向 MCP 暴露**：`secret_get`、`machine_init/join/rm`、`workspace_add/rm`、`sync_config`、`hub_*`。
 

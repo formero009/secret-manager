@@ -126,7 +126,7 @@ DoD：
 DoD：
 
 - [x] 全仓库 `cargo test`、`cargo clippy --all-targets -- -D warnings`、`cargo fmt --all -- --check` 通过；
-- [x] Agent 通过 RPC 与 MCP 调用 `machine.list`、`workspace.*` 成功，调用 `machine.init/set/delete`、`workspace.add/remove`、`sync.run/status`、`secret.get` 恒返回 `permission_denied`；
+- [x] Agent 通过 RPC 与 MCP 调用 `machine.list`、`workspace.*`、`sync.run`/`sync.status`（MCP `sync_now`/`sync_status`）成功，调用 `machine.init/set/delete`、`workspace.add/remove`、`secret.get` 恒返回 `permission_denied`；
 - [x] `secret.list/describe`、`profile.list/get` 返回 `description` 且脱敏保护生效；
 - [x] 临时 `SM_HOME` 端到端测试（`cli_multi_machine.rs`）验证单机工作区读写、编辑、搜索、沙箱执行与审计落盘全部通过；
 - [x] 既有 SPEC §8.1–§8.7 集成测试全部绿灯。
@@ -203,6 +203,13 @@ DoD：
   - `workspace.exec` 沙箱加固：macOS Seatbelt 采用 POSIX ERE 大小写不敏感字符类封锁 `.env`/私钥读取（豁免 `.env.example`/`.sample`/`.template`、`id_*.pub`）与 `.git` unlink/hooks/config/modules 写入；`Readonly` 锁定安全 `PATH`、剥离危险环境变量、拦截 `git -p`/`-c` 与相对二进制路径；`WorkspaceDev` 补齐 `eval`/`git config`/嵌套 `sm` 黑名单；Linux 默认 fail-closed 要求 `bwrap`（可在 `policy.json` 显式配置 `workspace_allow_unsandboxed_linux`）；`workspace.edit`/`write` 冲突返回标准 `workspace_conflict`；
   - `daemon` 服务端按 `CallOrigin` 隔离可信跨机转发，严禁不可信本地 RPC 伪造 `forwarded_via: true`；`via_machine` 在未初始化 `machine.json` 时显式报 `not_initialized`；`transfer-stage` 严格限定单条目并增加 10 分钟 TTL 清扫与 `Get` 原子落盘防超限残骸；`local_path_prefixes` 改为组件边界匹配；
   - `sm peer-rpc` 实施基于 `cluster_key` 的双向 `SME2EE1\0` 端到端认证与加密；`sm hub` 严格仅从本地可信 `MachineStore` 解析目标 `machine_id`、将 `machine_name`/`platform`/`cluster_id` 绑定入握手 MAC、按 `cluster_id` 隔离盲存储与在线路由、限制并发连接数与空闲超时，并加固 E2EE 重放水位线与同名机器同步冲突合并；
+- 多机架构补强与无感体验总装（2026-12-21）：
+  - **主密钥同源校验防异源混库**：`Manifest.lineage_id` 与 `SyncBundle.{vault_lineage_id, recovery_lineage_id}` 阻断不同主密钥 vault 混库（`vault lineage mismatch`），同源改口令兼容且 locked 态仍生效；
+  - **单包一键入群**：新增 `sm machine export-join` 与 `sm machine join`（封装 `vault/.cluster_join.json` 并在导入 staging 消费擦除，保留 `join-init` 向后兼容）；
+  - **变更后后台单飞防抖自动同步 & Agent 按需密文同步**：`SyncConfig.auto_sync_on_change` 默认开启（`sm sync config --auto-sync <true|false>` 可调），daemon 在 secret/profile/machine 写入落盘后 ~150ms 防抖异步同步；允许 Agent 调用 `sync.run` / `sync.status`（MCP `sync_now` / `sync_status`）；
+  - **退役机器僵尸包免疫与远端物理 GC**：合并阶段忽略已退役节点包（`ignored_retired_source`），Git / S3 / `sm hub` 自动清理远端孤儿密文包并经 `SyncPeerReport.pruned_bundles` 回报；
+  - **`sm hub` v2 双向认证与全连接 AEAD 会话加密**：`HUB_PROTOCOL_VERSION = 2` 双随机数双向 HMAC 验签 + HKDF-SHA256 派生双向密钥全连接 `XChaCha20-Poly1305` 传输加密；
+  - **工作区 `WorkspaceDev` 隔离持久化构建缓存与 Cargo 防逃逸加固**：持久化构建缓存位于 `$SM_HOME` 外并校验防软链接，内核层锁定 `$CARGO_HOME/bin`、`config*`、`credentials*` 并拦截 Cargo 构建劫持环境变量；
 - 更新 `docs/03-rpc-and-cli.md`、`docs/rpc-schema.md`、仓库 `README.md` 与多机/工作区/Hub 部署排障指南；
 - 明确标注 Windows 多机沙箱的当前已知限制（遵守 `WINDOWS-DEFERRED.md` 诚实声明原则）。
 

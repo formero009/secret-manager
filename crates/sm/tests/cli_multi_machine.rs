@@ -482,8 +482,6 @@ fn local_workspace_agent_mcp_and_rpc_full_cycle() {
             "machine.delete",
             serde_json::json!({ "selector": "evil-node" }),
         ),
-        ("sync.run", serde_json::json!({})),
-        ("sync.status", serde_json::json!({})),
     ] {
         let resp = rpc_call(&sock, "agent", agent_token, method, params);
         assert_eq!(
@@ -491,6 +489,20 @@ fn local_workspace_agent_mcp_and_rpc_full_cycle() {
             "{method} must deny agent: {resp}"
         );
     }
+
+    // Agent RPC is allowed to inspect sync status (metadata only, no secrets/config mutation).
+    let sync_status = rpc_call(
+        &sock,
+        "agent",
+        agent_token,
+        "sync.status",
+        serde_json::json!({}),
+    );
+    assert!(
+        sync_status.get("error").is_none(),
+        "sync.status must allow agent: {sync_status}"
+    );
+    assert_eq!(sync_status["result"]["auto_sync_on_change"], true);
 
     // Agent uses MCP for full workspace_list/ls/search/read/edit/write/exec cycle.
     let mut mcp = McpSession::spawn(&home, &[]);

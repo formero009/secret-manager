@@ -73,7 +73,8 @@
 | **受控机器管理（`machine.init` / `join` / `rm`）** | ✅ | ❌ |
 | **`workspace.*`（`list` / `ls` / `search` / `read` / `edit` / `write` / `exec`）** | ✅ | ✅（仅限人已授权工作区；硬黑名单 + 脱敏 + 沙箱档位强制生效） |
 | **工作区管理（`workspace.add` / `rm` / 变更沙箱档位）** | ✅ | ❌ |
-| **同步配置变更（`sync` config）与 `hub` 服务管理** | ✅ | ❌ |
+| **同步执行与状态查询（`sync.run` / `sync.status`，MCP `sync_now` / `sync_status`）** | ✅ | ✅（仅按人类已配置后端拉齐/推送 AEAD 密文并返回无敏感计数的合并摘要） |
+| **同步配置变更（`sync config`）与 `hub` 服务管理** | ✅ | ❌ |
 | 导出 / 导入 / 转换迁移包 | ✅ | ❌ |
 | 审计查询 | ✅ | ❌ 或仅无敏感摘要 |
 
@@ -116,17 +117,19 @@ sm run --with api/github=GITHUB_TOKEN -- gh api user
 sm ssh prod-jumper -- uptime
 sm transfer put --profile prod-jumper --local ./app.tgz --remote /opt/app/app.tgz
 sm machine init --name mac-work          # 初始化多机集群本机身份
-sm machine join --name gpu-box ...       # 加入同源 vault 集群（由人显式准入）
+sm machine export-join ./join.smpkg      # 单文件加密导出集群入群包（含 vault + cluster_key + 同步模板）
+sm machine join ./join.smpkg --name gpu-box --hub-enabled  # 新机一键入群（保留 join-init 兼容）
 sm workspace add repo-a ~/work/repo-a --mode workspace-dev   # 显式授权代码工作区与沙箱档位
-sm sync now                              # 触发条目级密文增量同步（支持 direct/store/hub）
-sm hub serve ...                         # 可选启动内置零信任中控盲存储/转发节点
+sm sync config --auto-sync true          # 变更后默认后台异步自动同步（可按需关闭）
+sm sync                                  # 立即触发条目级密文增量同步（支持 direct/git/s3/hub）
+sm hub run ...                           # 可选启动内置零信任中控盲存储/转发节点（v2 双向认证 + 全连接 AEAD）
 sm migrate export ./backup.smpkg         # 生成或读取独立迁移密钥
 sm lock
 ```
 
 ### 5.4 Agent 用日常（最终效果 · 必备能力总表）
 
-Agent **不能**调用等价于 `secret.get` 的接口，**不能**修改 vault（set/delete/profile.set）、**不能** unlock、**不能** migrate export/import/convert、**不能**管理受控机器准入（`machine.init/join/rm`）、**不能**注册或放宽工作区（`workspace.add/rm`）、**不能**变更同步配置或管理 `hub`。
+Agent **不能**调用等价于 `secret.get` 的接口，**不能**修改 vault（set/delete/profile.set）、**不能** unlock、**不能** migrate export/import/convert、**不能**管理受控机器准入（`machine.init/join/rm`）、**不能**注册或放宽工作区（`workspace.add/rm`）、**不能**变更同步配置（`sync.json`）或管理 `hub` 服务；但可调用 `sync.run` / `sync.status` 在人类已配置的通道上按需拉齐/推送密文状态。
 
 Agent **必须能**完成下列能力（RPC 为内核；MCP 仅为同名语义适配，**不得**另搞一套权限）：
 
@@ -142,6 +145,7 @@ Agent **必须能**完成下列能力（RPC 为内核；MCP 仅为同名语义�
 | A8 | 最小回传 | 所有 `use.*` 与 `workspace.*` | **禁止** password、PEM、Authorization 全量、临时 key 路径、`use.transfer` 文件**正文**、以及敏感黑名单文件内容 |
 | A9 | **发现受控机器** | `machine.list`（见 §5.10） | 列出集群中受控机器元数据（`machine_id`、`name`、`platform`、`description`、可用互联模式）；**无 `cluster_key` 与任何明文秘钥** |
 | A10 | **跨机代码工作区沙箱** | `workspace.list` / `ls` / `search` / `read` / `edit` / `write` / `exec`（见 §5.5b） | 仅针对人显式授权的受控机器代码工作区，提供受限 UTF-8 片段读写、搜索与三级 OS 沙箱 Shell 执行；强制敏感路径硬黑名单、字节/行数上限与全量脱敏 |
+| A11 | **按需安全密文同步** | `sync.run` / `sync.status`（MCP `sync_now` / `sync_status`，见 §5.10） | 在人类已配置好的同步后端上按需拉齐/推送 `SMSYNC1\0` AEAD 密文状态或查看同步状态；仅返回无敏感计数的合并摘要与后端元数据，严禁修改 `sync.json` 或暴露任何凭据明文 |
 
 示例语义（非最终 JSON 字面量）：
 
@@ -273,7 +277,7 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 | 档位 | 文件写入 | `workspace.exec` 策略 | OS 内核级隔离 |
 |------|----------|----------------------|---------------|
 | `readonly` | 禁止 `edit`/`write` | 拒绝任意多行 `script`；仅放行只读命令白名单（如 `ls`/`pwd`/`stat`/`wc`/`head`/`tail`/`cat`/`rg`/`grep`/`find`(禁 `-exec`/`-delete`)/`git`(仅只读子命令)）并校验参数不触碰敏感黑名单 | macOS `sandbox-exec` 禁止一切文件写（除独占临时目录/伪设备）并封锁敏感目录读取；Linux `bwrap` 以 `--ro-bind` 挂载工作区并 `--tmpfs` 遮蔽敏感目录 |
-| `workspace-dev`（**默认**） | 仅允许在工作区内读写（排除敏感黑名单与 `.git/hooks`、`.git/config`） | 允许常规开发/构建/测试命令；静态拦截提权与系统破坏（`sudo`/`su`/`doas`/`pkexec`/`chown`/`chroot`/`mount`/`dd`/`shutdown`/`launchctl`/`systemctl`/`crontab` 等）、破坏性 Git（`git push -f`/`--force`/`--force-with-lease`、`git reset --hard`、`git clean -f`）、递归调 `sm get`/`migrate`/`lock`/`unlock`；过滤 `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` 等加载器环境变量 | macOS `sandbox-exec` 仅允许写规范化工作区与独占临时目录、内核拒绝写 `.git/hooks` 与 `.git/config`、内核拒绝读 `$SM_HOME`/`~/.ssh` 等敏感目录；Linux `bwrap` 只读根挂载 + 工作区可写 `--bind` + `--tmpfs` 遮蔽敏感目录 + `--die-with-parent` |
+| `workspace-dev`（**默认**） | 仅允许在工作区内读写（排除敏感黑名单与 `.git/hooks`、`.git/config`） | 允许常规开发/构建/测试命令；静态拦截提权与系统破坏（`sudo`/`su`/`doas`/`pkexec`/`chown`/`chroot`/`mount`/`dd`/`shutdown`/`launchctl`/`systemctl`/`crontab` 等）、破坏性 Git（`git push -f`/`--force`/`--force-with-lease`、`git reset --hard`、`git clean -f`）、递归调 `sm get`/`migrate`/`lock`/`unlock`；过滤 `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` 及 Cargo 构建劫持环境变量（`CARGO_BUILD_RUSTC_WRAPPER` 等） | macOS `sandbox-exec` / Linux `bwrap` 仅允许写规范化工作区、独占临时目录与位于 `$SM_HOME` 之外且经防软链接校验的**隔离持久化构建缓存**（`XDG_CACHE_HOME`/`NPM_CONFIG_CACHE`/`PIP_CACHE_DIR`/`UV_CACHE_DIR`/`GOCACHE`/`PYTHONPYCACHEPREFIX`），对 `CARGO_HOME` 仅定向放行缓存写入且内核拒绝写入 `$CARGO_HOME/bin`、`config*`、`credentials*`、`.git/hooks` 与 `.git/config`，并封锁读 `$SM_HOME`/`~/.ssh` 等敏感目录 |
 | `full` | 允许工作区内读写（**仍强制保留**敏感路径硬黑名单） | 放开工作区外写入限制与常规命令拦截，仍过滤 `secret.get` 与执行输出脱敏 | 不启用写隔离，由人显式承担本机权限内脚本副作用 |
 
 **脱敏与降级纪律**：
@@ -327,8 +331,8 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 | 要求 | 说明 |
 |------|------|
 | 内核唯一 | 业务与权限只在 daemon RPC；MCP **只做**方法映射与 schema 描述 |
-| 工具集合（最小与多机扩展） | 基础：`secret_list`、`secret_describe`、`profile_list`、`profile_get`、`use_run`、`use_ssh`、`use_http`、**`use_transfer`**；多机与工作区扩展：**`machine_list`**、**`workspace_list`**、**`workspace_ls`**、**`workspace_search`**、**`workspace_read`**、**`workspace_edit`**、**`workspace_write`**、**`workspace_exec`**；`use_ssh` / `use_transfer` / `use_http` 支持可选 `via` 参数 |
-| 禁止工具 | **无** `secret_get`；无 unlock/migrate/profile_set、无 `machine_init/join/rm`、无 `workspace_add/rm`、无 `sync` 配置修改与 `hub` 管理对 agent |
+| 工具集合（最小与多机扩展） | 基础：`secret_list`、`secret_describe`、`profile_list`、`profile_get`、`use_run`、`use_ssh`、`use_http`、**`use_transfer`**；多机与工作区扩展：**`machine_list`**、**`workspace_list`**、**`workspace_ls`**、**`workspace_search`**、**`workspace_read`**、**`workspace_edit`**、**`workspace_write`**、**`workspace_exec`**、**`sync_now`**、**`sync_status`**；`use_ssh` / `use_transfer` / `use_http` 支持可选 `via` 参数 |
+| 禁止工具 | **无** `secret_get`；无 unlock/migrate/profile_set、无 `machine_init/join/rm`、无 `workspace_add/rm`、无 `sync_config` 修改与 `hub` 管理对 agent |
 | 描述文案 | 每个 use 工具说明「传 ref/profile/路径，不要索取明文」；`use_transfer` 说明「路径 not 内容」；`workspace_*` 说明「仅限已授权代码工作区 UTF-8 片段，敏感路径硬禁止」 |
 | 输出上限 | stdout/http body/`workspace.read` **可截断**；须在结果中标明截断，避免模型以为完整 |
 | 并发与超时 | 每个 use / `workspace.exec` 有 timeout；并行调用不得交叉泄漏临时 key 文件或中转临时目录 |
@@ -341,10 +345,11 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 #### 两层机器模型
 
 1. **受控机器（Managed Machine / 自己的机器）**：
-   - 安装 `sm`，由人显式执行 `sm machine init`（初始化集群）或 `sm machine join`（加入同源 vault 集群）完成准入。
+   - 安装 `sm`，由人显式执行 `sm machine init`（初始化集群）或单包一键入群 `sm machine export-join` + `sm machine join`（亦保留 `sm machine join-init` 向后兼容）完成准入。
+   - **单包一键入群**：`sm machine export-join <dest>` 将 vault 快照与一次性集群引导配置 `vault/.cluster_join.json`（含 `cluster_key` 及可移植同步模板，剔除本机 Git 路径与点对点 peer 过滤）打包入 package v2 `.smpkg`；目标机运行 `sm machine join <pkg> --name <machine_name> [--hub-enabled]` 在私有 staging 中解析并立即擦除 `.cluster_join.json`，原子生成本机专属 `machine.json`、`sync.json` 与新节点名册，导入后仍需本地独立 `sm unlock`。
    - 所有受控机器共享同一份 vault 主密钥加密体系，但**每台机器必须在本地由人独立 `sm unlock`**；主口令、恢复密钥与 daemon 解锁会话**绝不跨网络同步或集中托管**。
-   - **本机专属状态**（不纳入跨机共享覆盖）：`$SM_HOME/machine.json`（本机身份与 `cluster_key`，0600）、`$SM_HOME/workspaces.json`（本机授权工作区列表与沙箱档位）、`$SM_HOME/sync.json`（本机同步与互联通道配置，凭据仅存 secret ref）、`$SM_HOME/runtime/`。
-   - **集群共享状态**（纳入条目级密文增量同步）：`vault/manifest.json`、`vault/entries/<id>.bin`、`vault/profiles/*.json`、`vault/machines/<machine_id>.json`（集群节点名册）、`vault/tombstones.json`（软删除墓碑）。
+   - **本机专属状态**（不纳入跨机共享覆盖）：`$SM_HOME/machine.json`（本机身份与 `cluster_key`，0600）、`$SM_HOME/workspaces.json`（本机授权工作区列表与沙箱档位）、`$SM_HOME/sync.json`（本机同步与互联通道配置，含 `auto_sync_on_change`，凭据仅存 secret ref）、`$SM_HOME/runtime/`。
+   - **集群共享状态**（纳入条目级密文增量同步）：`vault/manifest.json`（含主密钥同源指纹 `lineage_id`）、`vault/entries/<id>.bin`、`vault/profiles/*.json`、`vault/machines/<machine_id>.json`（集群节点名册）、`vault/tombstones.json`（软删除墓碑）。
 2. **外部普通目标（External Target）**：
    - 未安装 `sm` 的远端服务器或服务（如客户测试机、生产服务器、内网中间件、外部 HTTP API）。
    - 继续以共享 `SSH profile` / `Config profile` / `use.http` 表示，随 vault 同步到所有受控机器。
@@ -359,6 +364,9 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 
 1. **数据同步平面（`SyncBackend`）**：
    - 采用**条目级密文增量合并**（基于 `revision` + 时间戳/ID 确定性 LWW 与 `tombstones.json` 软删除墓碑，删除后同名重建 `revision` 必须严格高于历史墓碑防复活），直接搬运 `entries/<id>.bin` 原始密文，**全程无需解密 secret 明文**（vault 处于 locked 状态亦可同步密文）。
+   - **主密钥同源指纹防异源混库**：`Manifest.lineage_id` 与 `SyncBundle.{vault_lineage_id, recovery_lineage_id}` 校验确保仅同源主密钥体系的 vault 可合并同步；不同 `sm init` 产生的异源 vault 即使复用同一 `cluster_key` 也会被 `vault lineage mismatch` 安全拦截，防止无法解密的密文污染本地库（同源改口令保持兼容，locked 态通过 `recovery_lineage_id` 同样有效防护）。
+   - **退役机器僵尸包免疫与远端物理 GC**：被 `sm machine rm` 写入墓碑退役的机器所发来的滞留包在合并时被安全忽略（`ignored_retired_source`）；Git / S3 / `sm hub` 后端在同步时自动清理退役机器的远端密文包并通过 `pruned_bundles` 回报。
+   - **变更后后台异步自动同步与 Agent 按需同步**：`SyncConfig.auto_sync_on_change` 默认为 `true`（可由人通过 `sm sync config --auto-sync <true|false>` 切换）；daemon 在 secret/profile/machine 变更落盘后通过单飞防抖（~150ms 合并连续批量写入）后台异步触发已启用的同步后端，不阻塞前台 RPC，失败仅告警日志；同时允许 `Principal::Agent` 调用 `sync.run`（MCP `sync_now`）与 `sync.status`（MCP `sync_status`）按需拉齐/推送密文状态（不可修改 `sync.json`）。
    - 同步包使用魔数 `SMSYNC1\0`、`cluster_key` + HKDF-SHA256 + XChaCha20-Poly1305 封装认证加密，外部存储与网络中继无法获知内容。
    - 支持三种可插拔后端：
      - **`direct`**：经 Tailscale / LAN / SSH 直连对端受控机交换同步包。
@@ -367,7 +375,7 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 2. **实时调用平面（`PeerTransport`）**：
    - 用于承载跨机 `workspace.*` 与 `via_machine` 借道 `use.*` 实时调用，强制透传并校验调用方 `principal`：
      - **`direct`**：复用受控机 `MachineSshEndpoint` 借道系统 OpenSSH 调起对端 `sm peer-rpc`，**零暴露新网络端口**。
-     - **`hub`**：受控机主动向 `sm hub` 建立出站 TLS/WSS 长连接实现 NAT 穿透；业务请求与响应采用 `cluster_key` 派生临时密钥做端到端 AEAD 加密转发，`sm hub` 无法解密内容或伪造集群指令。
+     - **`hub`**：受控机主动向 `sm hub` 建立出站长连接实现 NAT 穿透；协议版本 **`HUB_PROTOCOL_VERSION = 2`** 实施客户端与服务端双随机数 HMAC-SHA256 **双向挑战-响应认证**，握手后立即经 HKDF-SHA256 派生双向会话密钥对全连接做 **`XChaCha20-Poly1305` AEAD 传输层会话加密**；业务请求与响应在此之上继续保持基于 `cluster_key` 的 `SME2EE1\0` 端到端加密转发，`sm hub` 无法解密内容或伪造集群指令。
 
 ---
 
@@ -503,15 +511,15 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 ### 8.8 多机同步、工作区沙箱与借道触达
 
 - [ ] **元数据备注**：`secret` 与 `profile`（SSH/Config）均支持可选 `description`；`secret.list/describe`、`profile.list/get` 返回备注且对已知秘钥执行脱敏保护；仅更新 secret 值时未覆盖则保留原 `description`。
-- [ ] **受控机器准入与本地隔离**：`sm machine init` / `join` 生成 `0600` 的本机 `$SM_HOME/machine.json`；集群名册 `vault/machines/*.json` 跨机同步，但不覆盖他机 `machine.json`、`workspaces.json` 与 `sync.json`；每台受控机均需本地独立 `sm unlock`，未解锁时跨机需解密操作返回 `locked`。
-- [ ] **人机分权不漂移**：Agent 可调用 `machine.list`、`workspace.*` 及带 `via` 的 `use.*`；Agent 调用 `machine.init/join/rm`、`workspace.add/rm`、`sync` 配置变更或 `hub` 管理恒返回 `permission_denied`；跨机 `peer-rpc` 转发保持 `principal=agent`，对端仍拒绝 `secret.get` 等 human-only 操作。
-- [ ] **条目级密文增量同步与防复活**：双受控机双向同步（secrets/profiles/machines/tombstones）确定性收敛且保持 `name` 唯一；同步全程不解密 `entries/<id>.bin`（locked 态可执行密文同步）；软删除经 `tombstones.json` 传播不复活，删除后同名重建 `revision` 严格递增并胜过旧墓碑；`SMSYNC1\0` 信封错钥、篡改、截断全部拒绝。
-- [ ] **三种同步与互联通道**：`direct`（经 SSH 调对端 `sm peer-rpc`，零新开端口）、`store`（Git 仓库与 S3 兼容 SigV4 异步密文同步，凭据仅引用 vault secret）、`hub`（内置 `sm hub` 零信任盲存储 + E2EE 反向长连接转发，`hub` 侧不可解密载荷且防重放/篡改）均完成对应集成验收。
+- [ ] **受控机器准入与本地隔离**：`sm machine init` / `export-join` + `join`（及兼容 `join-init`）生成 `0600` 的本机 `$SM_HOME/machine.json`；单包入群自动消费并擦除 staging 内的 `vault/.cluster_join.json` 且不覆盖他机独立身份；集群名册 `vault/machines/*.json` 跨机同步，但不覆盖他机 `machine.json`、`workspaces.json` 与 `sync.json`；每台受控机均需本地独立 `sm unlock`，未解锁时跨机需解密操作返回 `locked`。
+- [ ] **人机分权不漂移**：Agent 可调用 `machine.list`、`workspace.*`、带 `via` 的 `use.*` 以及按需密文同步 `sync.run` / `sync.status`（MCP `sync_now` / `sync_status`）；Agent 调用 `machine.init/join/rm`、`workspace.add/rm`、`sync` 配置变更或 `hub` 管理恒返回 `permission_denied`；跨机 `peer-rpc` 转发保持 `principal=agent`，对端仍拒绝 `secret.get` 等 human-only 操作。
+- [ ] **条目级密文增量同步、同源防护、僵尸包 GC 与自动同步**：双受控机双向同步（secrets/profiles/machines/tombstones）确定性收敛且保持 `name` 唯一；同步全程不解密 `entries/<id>.bin`（locked 态可执行密文同步）；软删除经 `tombstones.json` 传播不复活，删除后同名重建 `revision` 严格递增并胜过旧墓碑；异源主密钥 vault 同步被 `vault lineage mismatch` 拦截不混库；退役机器历史包被 `ignored_retired_source` 免疫且 Git/S3/Hub 自动物理 GC 并通过 `pruned_bundles` 回报；`auto_sync_on_change` 默认开启并在写操作落盘后后台单飞防抖异步同步；`SMSYNC1\0` 信封错钥、篡改、截断全部拒绝。
+- [ ] **三种同步与互联通道**：`direct`（经 SSH 调对端 `sm peer-rpc`，零新开端口）、`store`（Git 仓库与 S3 兼容 SigV4 异步密文同步，凭据仅引用 vault secret）、`hub`（内置 `sm hub` v2 双向挑战-响应认证 + 全连接 `XChaCha20-Poly1305` AEAD 传输层会话加密 + 盲存储 + `SME2EE1\0` 反向长连接转发，`hub` 侧不可解密载荷且防伪造/重放/篡改）均完成对应集成验收。
 - [ ] **迁移包兼容**：包含 `vault/tombstones.json` 与 `vault/machines/*.json` 的 vault 执行 package v2 `export` / `import` 保持兼容通过，且不把源机 `machine.json` / `workspaces.json` / `sync.json` 冒充为目标机本地配置。
 - [ ] **工作区文件原语与硬黑名单**：仅人可 `sm workspace add/rm`，拒绝将 `$SM_HOME` / `~/.ssh` 等敏感目录注册为工作区；`workspace.ls/search/read/edit/write` 正常执行并全量 `redact` 已知秘钥；访问 `.env`（豁免 `.env.example`/`.env.sample`/`.env.template`）、`*.pem`、`*.key`、`id_rsa`、`$SM_HOME`、工作区外路径、指向外部的软链接以及写 `.git/hooks` / `.git/config` 全部返回 `policy_denied`；读取含 NUL 二进制文件拒绝并引导 `use.transfer`；超字节/行数上限正确截断并标明 `truncated`。
-- [ ] **三级沙箱与 OS 内核写隔离**：`readonly` 拒绝 `edit`/`write`、拒绝任意多行 `script` 且仅放行只读命令白名单；`workspace-dev` 静态拦截高危提权、破坏性 Git 与递归 `sm get`，过滤 `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`，且在 macOS 真实 `sandbox-exec`（及 Linux `bwrap`）内核层阻止写入工作区外目录、篡改 `.git/hooks` 与读取 `$SM_HOME` / `~/.ssh`；独占临时目录执行后彻底清理。
+- [ ] **三级沙箱与 OS 内核写隔离**：`readonly` 拒绝 `edit`/`write`、拒绝任意多行 `script` 且仅放行只读命令白名单；`workspace-dev` 静态拦截高危提权、破坏性 Git、递归 `sm get` 与 Cargo 构建劫持环境变量，过滤 `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`，在 macOS 真实 `sandbox-exec`（及 Linux `bwrap`）内核层阻止写入工作区外目录、篡改 `.git/hooks` 与 `$CARGO_HOME/bin|config*|credentials*`、以及读取 `$SM_HOME` / `~/.ssh`，同时提供位于 `$SM_HOME` 之外的隔离持久化构建缓存（含防软链接回退）；独占临时目录执行后彻底清理。
 - [ ] **外部借道触达（`via_machine`）**：`use.ssh`、`use.transfer`、`use.http` 均支持 Profile 默认 `via_machine` 与请求级 `via` 参数路由至受控机代为触达外部目标；`use.transfer` 借道中转临时目录无论成功失败一律清理且响应无文件正文；防环机制（`max_hops = 1`）阻断循环或隐式多跳借道；双侧审计完整且无明文泄漏。
-- [ ] **MCP 契约一致**：MCP 暴露 `machine_list`、`workspace_*` 工具及带 `via` 的 `use_*` 工具，权限、脱敏与截断语义与 daemon RPC 内核完全一致。
+- [ ] **MCP 契约一致**：MCP 暴露 `machine_list`、`workspace_*`、`sync_now`、`sync_status` 工具及带 `via` 的 `use_*` 工具，权限、脱敏与截断语义与 daemon RPC 内核完全一致。
 
 ---
 
@@ -581,3 +589,4 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 | 2026-07-27 | **Agent 主用户**：必备能力总表（§5.4）；**`use.transfer` put/get**（§5.5a）；MCP 契约（§5.9）；验收 §8.7；明确禁止经模型传文件正文；交互 TTY 仍非目标 |
 | 2026-08-17 | 三平台与安全迁移：Linux/Windows 同语义目标；独立迁移密钥；package/vault 双版本；Windows Named Pipe 身份安全；v1 显式转换；P9/P10/P12–P14 |
 | 2026-12-20 | **多机同步、跨机工作区沙箱与外部借道触达**：`secret`/`profile` 可选非敏感 `description`；两层机器模型（受控机器 vs 外部目标）与 `via_machine` 借道触达（§5.10）；明确区分 `use.transfer` 与授权代码工作区 `workspace.*` 及三级 OS 沙箱/敏感路径硬黑名单（§3、§5.5b）；三种同步与互联通道（`direct`/`store`/`hub` 零信任）；更新权限矩阵（§4）、MCP 契约（§5.9）与验收标准（§8.8）、分期 `MM0`–`MM6` |
+| 2026-12-21 | **多机架构补强与无感自动同步总装**：允许 `Principal::Agent` 调用 `sync.run` / `sync.status`（MCP `sync_now` / `sync_status`）按需拉齐/推送密文（仍禁改 `sync.json`）；新增单包一键入群 `sm machine export-join` / `sm machine join`；新增变更后后台单飞防抖自动同步（`auto_sync_on_change`，默认开启）；新增主密钥同源指纹（`lineage_id`）防异源混库、`WorkspaceDev` 隔离持久化构建缓存与 Cargo 防逃逸、退役机器僵尸包免疫与 Git/S3/Hub 远端物理 GC（`pruned_bundles`）、以及 `sm hub` v2 双向挑战-响应认证与全连接 `XChaCha20-Poly1305` AEAD 传输加密 |

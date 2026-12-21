@@ -17,10 +17,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use sm_core::platform::private_fs;
 use sm_core::{
-    audit_tail, convert_legacy_v1, decode_cluster_key, export_package, generate_cluster_key,
-    import_package, Error, ExportOptions, HubAuthToken, JumpHop, LocalMachineIdentity,
-    MachineSshEndpoint, MachineStore, Profile, ProfileAuth, SecretKind, SmPaths, SyncConfig, Vault,
-    WorkspaceMode, WorkspaceStore,
+    audit_tail, convert_legacy_v1, decode_cluster_key, export_join_package, export_package,
+    generate_cluster_key, import_join_package, import_package, Error, ExportOptions, HubAuthToken,
+    JumpHop, LocalMachineIdentity, MachineSshEndpoint, MachineStore, Profile, ProfileAuth,
+    SecretKind, SmPaths, SyncConfig, Vault, WorkspaceMode, WorkspaceStore,
 };
 use sm_rpc::{
     HubOnlineResult, MachineDeleteParams, MachineInitParams, MachineInitResult, MachineListResult,
@@ -485,6 +485,36 @@ enum MachineCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Export a single-file encrypted cluster join package (.smpkg) for onboarding a new machine
+    ExportJoin {
+        /// Destination join package path (e.g. join.smpkg)
+        dest: PathBuf,
+        /// Read the migration key from a private 0600 file
+        #[arg(long)]
+        migration_key_file: Option<PathBuf>,
+        /// Include audit metadata in the encrypted payload
+        #[arg(long)]
+        include_audit: bool,
+    },
+    /// Join an existing cluster from a single-file package created by `sm machine export-join`
+    Join {
+        /// Source join package path (.smpkg)
+        package: PathBuf,
+        /// Human-friendly name for this machine
+        #[arg(long)]
+        name: String,
+        /// Enable zero-trust Hub connectivity on this machine
+        #[arg(long)]
+        hub_enabled: bool,
+        /// Optional non-secret description for this machine
+        #[arg(long = "desc", alias = "description")]
+        desc: Option<String>,
+        /// Read the migration key from a private 0600 file
+        #[arg(long)]
+        migration_key_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Generate a standalone 256-bit cluster key file (0600, never overwrites)
     KeygenCluster {
         /// Destination key file path
@@ -573,6 +603,9 @@ enum MachineCmd {
 
 #[derive(clap::Args, Debug)]
 struct SyncConfigArgs {
+    /// Automatically trigger background encrypted sync after local secret/profile/machine changes
+    #[arg(long)]
+    auto_sync: Option<bool>,
     #[arg(long)]
     direct_enabled: Option<bool>,
     /// Comma-separated peer names/IDs for direct sync (empty string clears filter)
@@ -796,6 +829,42 @@ fn run() -> anyhow::Result<()> {
             new_password,
         } => return run_passwd(paths, password, new_password),
         Commands::Audit { limit, json } => return run_audit(paths, limit, json),
+        Commands::Machine {
+            cmd:
+                MachineCmd::ExportJoin {
+                    dest,
+                    migration_key_file,
+                    include_audit,
+                },
+        } => {
+            return run_machine_export_join(
+                &paths,
+                &dest,
+                migration_key_file.as_deref(),
+                include_audit,
+            );
+        }
+        Commands::Machine {
+            cmd:
+                MachineCmd::Join {
+                    package,
+                    name,
+                    hub_enabled,
+                    desc,
+                    migration_key_file,
+                    json,
+                },
+        } => {
+            return run_machine_join(
+                &paths,
+                &package,
+                name,
+                hub_enabled,
+                desc,
+                migration_key_file.as_deref(),
+                json,
+            );
+        }
         Commands::Machine {
             cmd: MachineCmd::KeygenCluster { key_file },
         } => return run_machine_keygen_cluster(&key_file),
@@ -1204,6 +1273,65 @@ fn load_cluster_key_for_join(key_file: Option<&Path>) -> anyhow::Result<Zeroizin
     Ok(Zeroizing::new(trimmed.to_string()))
 }
 
+fn run_machine_export_join(
+    paths: &SmPaths,
+    dest: &Path,
+    migration_key_file: Option<&Path>,
+    include_audit: bool,
+) -> anyhow::Result<()> {
+    let (key, generated) = migration_cli::key_for_export(migration_key_file)?;
+    let summary = export_join_package(paths, dest, &key, ExportOptions { include_audit })?;
+    println!("exported cluster join package {}", dest.display());
+    println!(
+        "{} bytes written; runtime/session/tokens excluded",
+        summary.bytes_written
+    );
+    print_migration_warnings(&summary.warnings);
+    if generated {
+        migration_cli::display_generated_key(&key);
+    }
+    Ok(())
+}
+
+fn run_machine_join(
+    paths: &SmPaths,
+    package: &Path,
+    name: String,
+    hub_enabled: bool,
+    desc: Option<String>,
+    migration_key_file: Option<&Path>,
+    json: bool,
+) -> anyhow::Result<()> {
+    let key = migration_cli::key_for_import(migration_key_file)?;
+    let (summary, record) = import_join_package(package, paths, &key, &name, hub_enabled, desc)?;
+    auth_tokens::ensure_tokens(paths)?;
+    notify_running_daemon_refresh(paths);
+    if json {
+        let res = MachineInitResult {
+            machine_id: record.machine_id.clone(),
+            name: record.name.clone(),
+            platform: record.platform.clone(),
+            joined: true,
+        };
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        println!(
+            "imported cluster join package into {}",
+            paths.root().display()
+        );
+        println!("source platform: {}", summary.source_platform);
+        print_migration_warnings(&summary.warnings);
+        println!(
+            "machine '{}' joined cluster (id={} platform={} hub_enabled={})",
+            record.name, record.machine_id, record.platform, record.hub_enabled
+        );
+        println!(
+            "Vault is locked. Run `sm unlock` with the original password or recovery key to start syncing and using secrets."
+        );
+    }
+    Ok(())
+}
+
 fn run_machine_keygen_cluster(key_file: &Path) -> anyhow::Result<()> {
     let key = generate_cluster_key();
     write_cluster_key_file(key_file, &key)?;
@@ -1286,6 +1414,10 @@ fn run_sync_config(paths: &SmPaths, u: SyncConfigArgs) -> anyhow::Result<()> {
     let mut cfg = SyncConfig::load(paths)?;
     let mut mutated = false;
 
+    if let Some(v) = u.auto_sync {
+        cfg.auto_sync_on_change = v;
+        mutated = true;
+    }
     if let Some(v) = u.direct_enabled {
         cfg.direct.enabled = v;
         mutated = true;
@@ -1368,6 +1500,7 @@ fn run_sync_config(paths: &SmPaths, u: SyncConfigArgs) -> anyhow::Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&cfg)?);
     } else {
+        println!("auto_sync_on_change: {}", cfg.auto_sync_on_change);
         println!(
             "direct: enabled={} peers={}",
             cfg.direct.enabled,
@@ -2347,7 +2480,9 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         .await?;
                     println!("removed machine {selector}");
                 }
-                MachineCmd::KeygenCluster { .. }
+                MachineCmd::ExportJoin { .. }
+                | MachineCmd::Join { .. }
+                | MachineCmd::KeygenCluster { .. }
                 | MachineCmd::ExportClusterKey { .. }
                 | MachineCmd::JoinInit { .. } => unreachable!(),
             },
@@ -2365,6 +2500,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                             res.local_machine_id.as_deref().unwrap_or("uninitialized")
                         );
                         println!("peers:    {}", res.peer_count);
+                        println!("auto_sync_on_change: {}", res.auto_sync_on_change);
                         println!("direct:   {}", res.direct_enabled);
                         println!("git:      {}", res.git_enabled);
                         println!("s3:       {}", res.s3_enabled);
@@ -2410,10 +2546,23 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                     let pulled = r.pulled_peers.unwrap_or(0);
                                     let pushed = r.pushed.unwrap_or(false);
                                     let bytes = r.bytes_pushed.unwrap_or(0);
-                                    println!(
-                                        "[{}] {} ok (pulled_peers={} merged_changes={} pushed={} bytes={})",
-                                        r.backend, r.target, pulled, local_n, pushed, bytes
-                                    );
+                                    if r.pruned_bundles.is_empty() {
+                                        println!(
+                                            "[{}] {} ok (pulled_peers={} merged_changes={} pushed={} bytes={})",
+                                            r.backend, r.target, pulled, local_n, pushed, bytes
+                                        );
+                                    } else {
+                                        println!(
+                                            "[{}] {} ok (pulled_peers={} merged_changes={} pushed={} bytes={} pruned={})",
+                                            r.backend,
+                                            r.target,
+                                            pulled,
+                                            local_n,
+                                            pushed,
+                                            bytes,
+                                            r.pruned_bundles.len()
+                                        );
+                                    }
                                 }
                             } else {
                                 eprintln!(
@@ -2674,7 +2823,9 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
             MachineCmd::Set { .. } => {
                 anyhow::bail!("sm machine set requires the daemon; unset SM_NO_DAEMON");
             }
-            MachineCmd::KeygenCluster { .. }
+            MachineCmd::ExportJoin { .. }
+            | MachineCmd::Join { .. }
+            | MachineCmd::KeygenCluster { .. }
             | MachineCmd::ExportClusterKey { .. }
             | MachineCmd::JoinInit { .. } => unreachable!(),
         },

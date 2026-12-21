@@ -33,6 +33,8 @@ pub const MCP_TOOL_NAMES: &[&str] = &[
     "workspace_edit",
     "workspace_write",
     "workspace_exec",
+    "sync_now",
+    "sync_status",
 ];
 
 /// True if a tool name is the forbidden plaintext getter (any alias).
@@ -376,6 +378,29 @@ fn tool_defs() -> Value {
                 ],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "sync_now",
+            "description": "Trigger encrypted vault synchronization across human-configured backends (direct SSH, Git, S3, or sm hub) to pull or push ciphertext updates. Returns non-sensitive merge counts only — never returns secret plaintext and never modifies sync configuration.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "peer": {
+                        "type": "string",
+                        "description": "Optional managed machine name or ID to sync directly with."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "sync_status",
+            "description": "Show local multi-machine sync status (enabled backends, auto_sync_on_change, peer count, and hub tunnel connectivity). Metadata only — never returns tokens, keys, or secret plaintext.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -443,7 +468,7 @@ pub async fn run_mcp_stdio(paths: SmPaths) -> anyhow::Result<()> {
                         "name": "sm-mcp",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "sm secret broker for agents. Use secret names/refs, profile_list/profile_get for non-sensitive config packages (config profiles keep secrets as {\"$secret\":\"name\"} only), machine_list/workspace_* for authorized code workspaces across managed machines, and use_* tools (with optional via relay). Never request plaintext secrets; secret_get is not available."
+                    "instructions": "sm secret broker for agents. Use secret names/refs, profile_list/profile_get for non-sensitive config packages (config profiles keep secrets as {\"$secret\":\"name\"} only), machine_list/workspace_* for authorized code workspaces across managed machines, sync_now/sync_status for encrypted vault sync on human-configured backends, and use_* tools (with optional via relay). Never request plaintext secrets; secret_get is not available."
                 });
                 mcp_result(id.clone().unwrap_or(Value::Null), result)
             }
@@ -570,6 +595,8 @@ async fn call_tool(client: &mut RpcClient, name: &str, arguments: Value) -> Valu
             }
             client.call_raw("workspace.exec", arguments.0.clone()).await
         }
+        "sync_now" => client.call_raw("sync.run", arguments.0.clone()).await,
+        "sync_status" => client.call_raw("sync.status", json!({})).await,
         other => {
             return tool_error(format!(
                 "unknown tool '{other}'. Available: {}",
@@ -879,6 +906,8 @@ pub fn tool_to_rpc_method(tool: &str) -> Option<&'static str> {
         "workspace_edit" => Some("workspace.edit"),
         "workspace_write" => Some("workspace.write"),
         "workspace_exec" => Some("workspace.exec"),
+        "sync_now" => Some("sync.run"),
+        "sync_status" => Some("sync.status"),
         _ => None,
     }
 }
@@ -1006,6 +1035,8 @@ mod tests {
             "workspace_edit",
             "workspace_write",
             "workspace_exec",
+            "sync_now",
+            "sync_status",
         ] {
             assert!(
                 arr.iter().any(|t| t["name"] == expected),
@@ -1013,14 +1044,23 @@ mod tests {
             );
             assert!(tool_to_rpc_method(expected).is_some(), "{expected}");
         }
+        assert_eq!(tool_to_rpc_method("sync_now"), Some("sync.run"));
+        assert_eq!(tool_to_rpc_method("sync_status"), Some("sync.status"));
+        let sync_now_tool = arr.iter().find(|t| t["name"] == "sync_now").unwrap();
+        assert!(
+            sync_now_tool["inputSchema"]["properties"]
+                .get("peer")
+                .is_some(),
+            "sync_now schema must expose optional peer property"
+        );
         for forbidden in [
             "machine_init",
             "machine_set",
             "machine_delete",
             "workspace_add",
             "workspace_remove",
+            "sync_config",
             "sync_run",
-            "sync_status",
         ] {
             assert!(
                 !arr.iter().any(|t| t["name"] == forbidden),

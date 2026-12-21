@@ -62,6 +62,8 @@ pub fn allowed(principal: Principal, method: Method) -> bool {
         | Method::WorkspaceEdit
         | Method::WorkspaceWrite
         | Method::WorkspaceExec
+        | Method::SyncRun
+        | Method::SyncStatus
         | Method::HubOnline => true,
         Method::SessionUnlock | Method::SessionLock => principal == Principal::Human,
         Method::SecretGet | Method::SecretSet | Method::SecretDelete => {
@@ -74,9 +76,7 @@ pub fn allowed(principal: Principal, method: Method) -> bool {
         | Method::MachineSet
         | Method::MachineDelete
         | Method::WorkspaceAdd
-        | Method::WorkspaceRemove
-        | Method::SyncRun
-        | Method::SyncStatus => principal == Principal::Human,
+        | Method::WorkspaceRemove => principal == Principal::Human,
     }
 }
 
@@ -114,8 +114,6 @@ mod tests {
         assert!(!allowed(Principal::Agent, Method::MachineDelete));
         assert!(!allowed(Principal::Agent, Method::WorkspaceAdd));
         assert!(!allowed(Principal::Agent, Method::WorkspaceRemove));
-        assert!(!allowed(Principal::Agent, Method::SyncRun));
-        assert!(!allowed(Principal::Agent, Method::SyncStatus));
     }
 
     #[test]
@@ -138,6 +136,8 @@ mod tests {
         assert!(allowed(Principal::Agent, Method::WorkspaceEdit));
         assert!(allowed(Principal::Agent, Method::WorkspaceWrite));
         assert!(allowed(Principal::Agent, Method::WorkspaceExec));
+        assert!(allowed(Principal::Agent, Method::SyncRun));
+        assert!(allowed(Principal::Agent, Method::SyncStatus));
         assert!(allowed(Principal::Agent, Method::HubOnline));
     }
 
@@ -196,8 +196,6 @@ mod tests {
             Method::MachineDelete,
             Method::WorkspaceAdd,
             Method::WorkspaceRemove,
-            Method::SyncRun,
-            Method::SyncStatus,
         ] {
             let err = check(Principal::Agent, m).unwrap_err();
             assert_eq!(err.code, RpcErrorCode::PermissionDenied, "{m:?}");

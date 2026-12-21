@@ -1887,12 +1887,13 @@ pub async fn sync_with_peer_direct(
     vault: &Vault,
     local_identity: &LocalMachineIdentity,
     peer: &MachineRecord,
+    audit_actor: &str,
 ) -> SyncPeerReport {
     match sync_with_peer_direct_inner(paths, vault, local_identity, peer).await {
         Ok((local_merged, remote_merged)) => {
             let _ = audit_append(
                 paths,
-                &AuditEvent::new("human", "sync.run")
+                &AuditEvent::new(audit_actor, "sync.run")
                     .with_host(&peer.name)
                     .with_result("ok"),
             );
@@ -1906,12 +1907,13 @@ pub async fn sync_with_peer_direct(
                 pulled_peers: Some(1),
                 pushed: Some(true),
                 bytes_pushed: None,
+                pruned_bundles: Vec::new(),
             }
         }
         Err(err) => {
             let _ = audit_append(
                 paths,
-                &AuditEvent::new("human", "sync.run")
+                &AuditEvent::new(audit_actor, "sync.run")
                     .with_host(&peer.name)
                     .with_result("error")
                     .with_error_code(err.code.as_str()),
@@ -1926,6 +1928,7 @@ pub async fn sync_with_peer_direct(
                 pulled_peers: None,
                 pushed: Some(false),
                 bytes_pushed: None,
+                pruned_bundles: Vec::new(),
             }
         }
     }
@@ -2319,16 +2322,39 @@ mod tests {
         let dir_a = tempdir().unwrap();
         let dir_b = tempdir().unwrap();
         let dir_c = tempdir().unwrap();
-        let paths_a = SmPaths::from_root(dir_a.path());
-        let paths_b = SmPaths::from_root(dir_b.path());
-        let paths_c = SmPaths::from_root(dir_c.path());
+        let pkg_dir = tempdir().unwrap();
+        let paths_a = SmPaths::from_root(dir_a.path().join("home-a"));
+        let paths_b = SmPaths::from_root(dir_b.path().join("home-b"));
+        let paths_c = SmPaths::from_root(dir_c.path().join("home-c"));
 
         let vault_a = Vault::new(paths_a.clone());
-        let vault_b = Vault::new(paths_b.clone());
         let vault_c = Vault::new(paths_c.clone());
-        vault_a.init("pass-a").unwrap();
-        vault_b.init("pass-b").unwrap();
+        vault_a.init("pass-shared").unwrap();
         vault_c.init("pass-c").unwrap();
+
+        let id_a = LocalMachineIdentity::init_cluster(&paths_a, "node-a").unwrap();
+        let rec_a = id_a.to_machine_record(None, None, false).unwrap();
+        sm_core::MachineStore::new(paths_a.clone())
+            .upsert(rec_a)
+            .unwrap();
+
+        // Onboard node-b from node-a's single-file join package so both share the
+        // same vault master key lineage and cluster_key.
+        let join_pkg = pkg_dir.path().join("join.smpkg");
+        let mig_key = sm_core::MigrationKey::generate();
+        sm_core::export_join_package(
+            &paths_a,
+            &join_pkg,
+            &mig_key,
+            sm_core::ExportOptions::default(),
+        )
+        .unwrap();
+        let (_summary, _rec_b) =
+            sm_core::import_join_package(&join_pkg, &paths_b, &mig_key, "node-b", false, None)
+                .unwrap();
+
+        let vault_b = Vault::new(paths_b.clone());
+        vault_b.unlock("pass-shared").unwrap();
 
         vault_a
             .set_with_description(
@@ -2353,9 +2379,6 @@ mod tests {
         assert!(!vault_a.is_unlocked());
         assert!(!vault_b.is_unlocked());
 
-        let id_a = LocalMachineIdentity::init_cluster(&paths_a, "node-a").unwrap();
-        let _id_b =
-            LocalMachineIdentity::join_cluster(&paths_b, "node-b", &id_a.cluster_key).unwrap();
         let id_c = LocalMachineIdentity::init_cluster(&paths_c, "rogue-c").unwrap();
 
         // Rogue node C with different cluster_key is rejected by B without mutating B.

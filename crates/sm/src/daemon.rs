@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context};
 use fs_err as fs;
@@ -40,7 +41,7 @@ use sm_rpc::{
     DAEMON_API_ID,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::auth_tokens::{ensure_tokens, verify_peer_forward_token, verify_token};
@@ -75,11 +76,36 @@ struct ActiveHubTunnel {
     handle: crate::hub::HubTunnelHandle,
 }
 
+const AUTO_SYNC_DEBOUNCE: Duration = Duration::from_millis(150);
+
+#[derive(Clone, Default)]
+struct AutoSyncController {
+    notify: Arc<Notify>,
+    pending: Arc<AtomicBool>,
+}
+
+impl AutoSyncController {
+    fn trigger(&self) {
+        self.pending.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub struct DaemonState {
     pub paths: SmPaths,
     pub vault: Vault,
     pub build_id: String,
     hub_tunnel: Arc<Mutex<Option<ActiveHubTunnel>>>,
+    auto_sync: AutoSyncController,
+    sync_run_lock: Arc<Mutex<()>>,
 }
 
 impl DaemonState {
@@ -90,8 +116,104 @@ impl DaemonState {
             vault,
             build_id,
             hub_tunnel: Arc::new(Mutex::new(None)),
+            auto_sync: AutoSyncController::default(),
+            sync_run_lock: Arc::new(Mutex::new(())),
         }
     }
+}
+
+fn has_any_enabled_sync_backend(cfg: &SyncConfig) -> bool {
+    cfg.direct.enabled || cfg.git.enabled || cfg.s3.enabled || cfg.hub.enabled
+}
+
+async fn trigger_auto_sync_if_enabled(state: &Arc<Mutex<DaemonState>>) {
+    let controller = {
+        let st = state.lock().await;
+        let has_identity = LocalMachineIdentity::load_optional(&st.paths)
+            .ok()
+            .flatten()
+            .is_some();
+        if !has_identity {
+            return;
+        }
+        let Ok(cfg) = SyncConfig::load(&st.paths) else {
+            return;
+        };
+        if !cfg.auto_sync_on_change || !has_any_enabled_sync_backend(&cfg) {
+            return;
+        }
+        st.auto_sync.clone()
+    };
+    controller.trigger();
+}
+
+fn spawn_auto_sync_worker(
+    state: Arc<Mutex<DaemonState>>,
+    controller: AutoSyncController,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if !controller.pending.load(Ordering::SeqCst) {
+                controller.notify.notified().await;
+            }
+            tokio::time::sleep(AUTO_SYNC_DEBOUNCE).await;
+            if !controller.pending.swap(false, Ordering::SeqCst) {
+                continue;
+            }
+            let should_run = {
+                let st = state.lock().await;
+                let has_identity = LocalMachineIdentity::load_optional(&st.paths)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if !has_identity {
+                    false
+                } else {
+                    SyncConfig::load(&st.paths)
+                        .map(|cfg| cfg.auto_sync_on_change && has_any_enabled_sync_backend(&cfg))
+                        .unwrap_or(false)
+                }
+            };
+            if !should_run {
+                continue;
+            }
+            match execute_sync_run(&state, "daemon", SyncRunParams { peer: None }).await {
+                Ok(res) => {
+                    if !res.ok {
+                        let failed: Vec<String> = res
+                            .reports
+                            .iter()
+                            .filter(|r| !r.ok)
+                            .map(|r| {
+                                format!(
+                                    "{}({}): {}",
+                                    r.backend,
+                                    r.target,
+                                    r.error.as_deref().unwrap_or("unknown error")
+                                )
+                            })
+                            .collect();
+                        tracing::warn!(
+                            errors = ?failed,
+                            "background auto-sync completed with backend errors"
+                        );
+                    } else {
+                        tracing::debug!(
+                            reports = res.reports.len(),
+                            "background auto-sync completed"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        code = err.code.as_str(),
+                        error = %err.message,
+                        "background auto-sync failed"
+                    );
+                }
+            }
+        }
+    })
 }
 
 /// Idempotently synchronize the background Hub reverse-tunnel worker with
@@ -437,6 +559,14 @@ pub async fn run_foreground(paths: SmPaths) -> anyhow::Result<()> {
     tracing::info!(socket = %sock.display(), "sm daemon listening");
 
     let state = Arc::new(Mutex::new(DaemonState::new(paths.clone(), build_id)));
+    let auto_sync_controller = {
+        let st = state.lock().await;
+        st.auto_sync.clone()
+    };
+    let _auto_sync_worker = AbortOnDrop(spawn_auto_sync_worker(
+        Arc::clone(&state),
+        auto_sync_controller,
+    ));
     // Auto-start Hub reverse tunnel if session is already unlocked and hub.enabled == true.
     refresh_hub_tunnel_if_configured(&state).await;
 
@@ -678,13 +808,18 @@ async fn handle_method(
                 }
             };
             refresh_hub_tunnel_if_configured(state).await;
+            trigger_auto_sync_if_enabled(state).await;
             Ok(serde_json::to_value(result).unwrap())
         }
         Method::SecretDelete => {
-            let st = state.lock().await;
-            let p: NameParams = serde_json::from_value(params)
-                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-            st.vault.rm(&p.name).map_err(|e| RpcError::from_core(&e))?;
+            {
+                let st = state.lock().await;
+                let p: NameParams = serde_json::from_value(params)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                st.vault.rm(&p.name).map_err(|e| RpcError::from_core(&e))?;
+            }
+            refresh_hub_tunnel_if_configured(state).await;
+            trigger_auto_sync_if_enabled(state).await;
             Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
         }
         Method::ProfileList => {
@@ -729,113 +864,122 @@ async fn handle_method(
             Ok(serde_json::to_value(ProfileGetResult { profile }).unwrap())
         }
         Method::ProfileSet => {
-            let st = state.lock().await;
-            let p: ProfileSetParams = serde_json::from_value(params)
-                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-            let store = ProfileStore::new(st.paths.clone());
-            let action = p
-                .action
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("ssh");
-            let result = match action {
-                "ssh" => {
-                    let host = p.host.filter(|s| !s.is_empty()).ok_or_else(|| {
-                        RpcError::invalid_params("host is required for ssh profile")
-                    })?;
-                    let user = p.user.filter(|s| !s.is_empty()).ok_or_else(|| {
-                        RpcError::invalid_params("user is required for ssh profile")
-                    })?;
-                    let auth = p.auth.ok_or_else(|| {
-                        RpcError::invalid_params("auth is required for ssh profile")
-                    })?;
-                    let port = p.port.unwrap_or(22);
-                    let profile = store
-                        .set_ssh(SshProfileInput {
-                            name: p.name,
-                            host,
-                            port,
-                            user,
-                            auth,
-                            jumps: p.jumps,
-                            options: p.options,
-                            description: p.description,
-                            via_machine: p.via_machine,
-                        })
-                        .map_err(|e| RpcError::from_core(&e))?;
-                    ProfileSetResult {
-                        name: profile.name,
-                        id: profile.id,
-                        action: profile.action.as_str().into(),
+            let result = {
+                let st = state.lock().await;
+                let p: ProfileSetParams = serde_json::from_value(params)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                let store = ProfileStore::new(st.paths.clone());
+                let action = p
+                    .action
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("ssh");
+                match action {
+                    "ssh" => {
+                        let host = p.host.filter(|s| !s.is_empty()).ok_or_else(|| {
+                            RpcError::invalid_params("host is required for ssh profile")
+                        })?;
+                        let user = p.user.filter(|s| !s.is_empty()).ok_or_else(|| {
+                            RpcError::invalid_params("user is required for ssh profile")
+                        })?;
+                        let auth = p.auth.ok_or_else(|| {
+                            RpcError::invalid_params("auth is required for ssh profile")
+                        })?;
+                        let port = p.port.unwrap_or(22);
+                        let profile = store
+                            .set_ssh(SshProfileInput {
+                                name: p.name,
+                                host,
+                                port,
+                                user,
+                                auth,
+                                jumps: p.jumps,
+                                options: p.options,
+                                description: p.description,
+                                via_machine: p.via_machine,
+                            })
+                            .map_err(|e| RpcError::from_core(&e))?;
+                        ProfileSetResult {
+                            name: profile.name,
+                            id: profile.id,
+                            action: profile.action.as_str().into(),
+                        }
                     }
-                }
-                "config" => {
-                    let data = p.data.ok_or_else(|| {
-                        RpcError::invalid_params(
-                            "data is required for config profile (JSON object with optional {\"$secret\":\"name\"} leaves)",
-                        )
-                    })?;
-                    let profile = store
-                        .set_config(ConfigProfileInput {
-                            name: p.name,
-                            data,
-                            labels: p.labels,
-                            description: p.description,
-                            via_machine: p.via_machine,
-                        })
-                        .map_err(|e| RpcError::from_core(&e))?;
-                    ProfileSetResult {
-                        name: profile.name,
-                        id: profile.id,
-                        action: profile.action.as_str().into(),
+                    "config" => {
+                        let data = p.data.ok_or_else(|| {
+                            RpcError::invalid_params(
+                                "data is required for config profile (JSON object with optional {\"$secret\":\"name\"} leaves)",
+                            )
+                        })?;
+                        let profile = store
+                            .set_config(ConfigProfileInput {
+                                name: p.name,
+                                data,
+                                labels: p.labels,
+                                description: p.description,
+                                via_machine: p.via_machine,
+                            })
+                            .map_err(|e| RpcError::from_core(&e))?;
+                        ProfileSetResult {
+                            name: profile.name,
+                            id: profile.id,
+                            action: profile.action.as_str().into(),
+                        }
                     }
-                }
-                other => {
-                    return Err(RpcError::invalid_params(format!(
-                        "unknown profile action '{other}' (expected ssh|config)"
-                    )));
+                    other => {
+                        return Err(RpcError::invalid_params(format!(
+                            "unknown profile action '{other}' (expected ssh|config)"
+                        )));
+                    }
                 }
             };
+            trigger_auto_sync_if_enabled(state).await;
             Ok(serde_json::to_value(result).unwrap())
         }
         Method::ProfileClone => {
-            let st = state.lock().await;
-            let p: ProfileCloneParams = serde_json::from_value(params)
-                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-            let store = ProfileStore::new(st.paths.clone());
-            let source = store.get_ssh(&p.source).map_err(|e| match e {
-                sm_core::Error::NotFound(n) => RpcError::not_found(n),
-                other => RpcError::from_core(&other),
-            })?;
-            let profile = store
-                .set_ssh(SshProfileInput {
-                    name: p.name,
-                    host: p.host.filter(|v| !v.is_empty()).unwrap_or(source.host),
-                    port: p.port.unwrap_or(source.port),
-                    user: p.user.filter(|v| !v.is_empty()).unwrap_or(source.user),
-                    auth: source.auth,
-                    jumps: source.jumps,
-                    options: source.options,
-                    description: source.description,
-                    via_machine: source.via_machine,
-                })
-                .map_err(|e| RpcError::from_core(&e))?;
-            Ok(serde_json::to_value(ProfileSetResult {
-                name: profile.name,
-                id: profile.id,
-                action: profile.action.as_str().into(),
-            })
-            .unwrap())
+            let result = {
+                let st = state.lock().await;
+                let p: ProfileCloneParams = serde_json::from_value(params)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                let store = ProfileStore::new(st.paths.clone());
+                let source = store.get_ssh(&p.source).map_err(|e| match e {
+                    sm_core::Error::NotFound(n) => RpcError::not_found(n),
+                    other => RpcError::from_core(&other),
+                })?;
+                let profile = store
+                    .set_ssh(SshProfileInput {
+                        name: p.name,
+                        host: p.host.filter(|v| !v.is_empty()).unwrap_or(source.host),
+                        port: p.port.unwrap_or(source.port),
+                        user: p.user.filter(|v| !v.is_empty()).unwrap_or(source.user),
+                        auth: source.auth,
+                        jumps: source.jumps,
+                        options: source.options,
+                        description: source.description,
+                        via_machine: source.via_machine,
+                    })
+                    .map_err(|e| RpcError::from_core(&e))?;
+                ProfileSetResult {
+                    name: profile.name,
+                    id: profile.id,
+                    action: profile.action.as_str().into(),
+                }
+            };
+            trigger_auto_sync_if_enabled(state).await;
+            Ok(serde_json::to_value(result).unwrap())
         }
         Method::ProfileDelete => {
-            let st = state.lock().await;
-            let p: NameParams = serde_json::from_value(params)
-                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-            let store = ProfileStore::new(st.paths.clone());
-            store.delete(&p.name).map_err(|e| match e {
-                sm_core::Error::NotFound(n) => RpcError::not_found(n),
-                other => RpcError::from_core(&other),
-            })?;
+            {
+                let st = state.lock().await;
+                let p: NameParams = serde_json::from_value(params)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                let store = ProfileStore::new(st.paths.clone());
+                store.delete(&p.name).map_err(|e| match e {
+                    sm_core::Error::NotFound(n) => RpcError::not_found(n),
+                    other => RpcError::from_core(&other),
+                })?;
+            }
+            trigger_auto_sync_if_enabled(state).await;
             Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
         }
         Method::UseRun => handle_use_run(state, principal, params).await,
@@ -855,7 +999,7 @@ async fn handle_method(
         Method::WorkspaceEdit => handle_workspace_edit(state, principal, params).await,
         Method::WorkspaceWrite => handle_workspace_write(state, principal, params).await,
         Method::WorkspaceExec => handle_workspace_exec(state, principal, params).await,
-        Method::SyncRun => handle_sync_run(state, params).await,
+        Method::SyncRun => handle_sync_run(state, principal, params).await,
         Method::SyncStatus => handle_sync_status(state).await,
         Method::HubOnline => handle_hub_online(state).await,
     }
@@ -2638,6 +2782,7 @@ async fn handle_machine_init(
         }
     };
     refresh_hub_tunnel_if_configured(state).await;
+    trigger_auto_sync_if_enabled(state).await;
     Ok(serde_json::to_value(res).unwrap())
 }
 
@@ -2716,6 +2861,7 @@ async fn handle_machine_set(
         saved
     };
     refresh_hub_tunnel_if_configured(state).await;
+    trigger_auto_sync_if_enabled(state).await;
     Ok(serde_json::to_value(MachineSetResult { machine: saved }).unwrap())
 }
 
@@ -2725,18 +2871,21 @@ async fn handle_machine_delete(
 ) -> Result<serde_json::Value, RpcError> {
     let p: MachineDeleteParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
-    let st = state.lock().await;
-    let store = MachineStore::new(st.paths.clone());
-    let removed = store.remove(&p.selector).map_err(|e| match e {
-        sm_core::Error::NotFound(m) => RpcError::not_found(m),
-        other => RpcError::from_core(&other),
-    })?;
-    let _ = audit_append(
-        &st.paths,
-        &AuditEvent::new("human", "machine.delete")
-            .with_host(&removed.name)
-            .with_result("ok"),
-    );
+    {
+        let st = state.lock().await;
+        let store = MachineStore::new(st.paths.clone());
+        let removed = store.remove(&p.selector).map_err(|e| match e {
+            sm_core::Error::NotFound(m) => RpcError::not_found(m),
+            other => RpcError::from_core(&other),
+        })?;
+        let _ = audit_append(
+            &st.paths,
+            &AuditEvent::new("human", "machine.delete")
+                .with_host(&removed.name)
+                .with_result("ok"),
+        );
+    }
+    trigger_auto_sync_if_enabled(state).await;
     Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
 }
 
@@ -3238,6 +3387,7 @@ async fn handle_sync_status(
         machine_initialized: local.is_some(),
         local_machine_id: local.as_ref().map(|l| l.machine_id.clone()),
         local_machine_name: local.as_ref().map(|l| l.name.clone()),
+        auto_sync_on_change: config.auto_sync_on_change,
         direct_enabled: config.direct.enabled,
         direct_peers: config.direct.peers,
         git_enabled: config.git.enabled,
@@ -3288,14 +3438,30 @@ fn resolve_s3_credentials(
 
 async fn handle_sync_run(
     state: &Arc<Mutex<DaemonState>>,
+    principal: Principal,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
     let p: SyncRunParams = serde_json::from_value(params).unwrap_or_default();
+    let res = execute_sync_run(state, principal.as_str(), p).await?;
+    Ok(serde_json::to_value(res).unwrap())
+}
+
+async fn execute_sync_run(
+    state: &Arc<Mutex<DaemonState>>,
+    audit_actor: &str,
+    p: SyncRunParams,
+) -> Result<SyncRunResult, RpcError> {
+    let sync_run_lock = {
+        let st = state.lock().await;
+        Arc::clone(&st.sync_run_lock)
+    };
+    let _sync_guard = sync_run_lock.lock().await;
+
     let (paths, local_identity, sync_config, all_machines, s3_creds, hub_sync_creds) = {
         let st = state.lock().await;
         let local_identity = LocalMachineIdentity::load(&st.paths).map_err(|e| match e {
             sm_core::Error::NotFound(_) => RpcError::invalid_params(
-                "local machine identity not initialized; run `sm machine init` or `sm machine join-init` first",
+                "local machine identity not initialized; run `sm machine init` or `sm machine join` first",
             ),
             other => RpcError::from_core(&other),
         })?;
@@ -3348,6 +3514,7 @@ async fn handle_sync_run(
             &sync_config,
             &all_machines,
             p.peer.as_deref(),
+            audit_actor,
         )
         .await?;
         reports.extend(direct_reports);
@@ -3366,7 +3533,7 @@ async fn handle_sync_run(
                 Ok(r) => {
                     let _ = audit_append(
                         &paths,
-                        &AuditEvent::new("human", "sync.run")
+                        &AuditEvent::new(audit_actor, "sync.run")
                             .with_host(format!("git:{target}"))
                             .with_result("ok"),
                     );
@@ -3380,12 +3547,13 @@ async fn handle_sync_run(
                         pulled_peers: Some(r.pulled_peers.len()),
                         pushed: Some(r.pushed || r.committed),
                         bytes_pushed: Some(r.bytes_written),
+                        pruned_bundles: r.pruned_bundles,
                     }
                 }
                 Err(err) => {
                     let _ = audit_append(
                         &paths,
-                        &AuditEvent::new("human", "sync.run")
+                        &AuditEvent::new(audit_actor, "sync.run")
                             .with_host(format!("git:{target}"))
                             .with_result("error")
                             .with_error_code("exec_failed"),
@@ -3400,6 +3568,7 @@ async fn handle_sync_run(
                         pulled_peers: None,
                         pushed: Some(false),
                         bytes_pushed: None,
+                        pruned_bundles: Vec::new(),
                     }
                 }
             };
@@ -3423,7 +3592,7 @@ async fn handle_sync_run(
                 Ok(r) => {
                     let _ = audit_append(
                         &paths,
-                        &AuditEvent::new("human", "sync.run")
+                        &AuditEvent::new(audit_actor, "sync.run")
                             .with_host(format!("s3:{target}"))
                             .with_result("ok"),
                     );
@@ -3437,12 +3606,13 @@ async fn handle_sync_run(
                         pulled_peers: Some(r.pulled_peers.len()),
                         pushed: Some(r.pushed),
                         bytes_pushed: Some(r.bytes_uploaded),
+                        pruned_bundles: r.pruned_bundles,
                     }
                 }
                 Err(err) => {
                     let _ = audit_append(
                         &paths,
-                        &AuditEvent::new("human", "sync.run")
+                        &AuditEvent::new(audit_actor, "sync.run")
                             .with_host(format!("s3:{target}"))
                             .with_result("error")
                             .with_error_code("exec_failed"),
@@ -3457,6 +3627,7 @@ async fn handle_sync_run(
                         pulled_peers: None,
                         pushed: Some(false),
                         bytes_pushed: None,
+                        pruned_bundles: Vec::new(),
                     }
                 }
             };
@@ -3470,7 +3641,7 @@ async fn handle_sync_run(
                 Ok(r) => {
                     let _ = audit_append(
                         &paths,
-                        &AuditEvent::new("human", "sync.run")
+                        &AuditEvent::new(audit_actor, "sync.run")
                             .with_host(format!("hub:{hub_url}"))
                             .with_result("ok"),
                     );
@@ -3484,13 +3655,14 @@ async fn handle_sync_run(
                         pulled_peers: Some(r.pulled_peers),
                         pushed: Some(r.pushed_bytes > 0),
                         bytes_pushed: Some(r.pushed_bytes),
+                        pruned_bundles: r.pruned_bundles,
                     }
                 }
                 Err(err) => {
                     let mapped = crate::peer::map_hub_error(err);
                     let _ = audit_append(
                         &paths,
-                        &AuditEvent::new("human", "sync.run")
+                        &AuditEvent::new(audit_actor, "sync.run")
                             .with_host(format!("hub:{hub_url}"))
                             .with_result("error")
                             .with_error_code(mapped.code.as_str()),
@@ -3505,6 +3677,7 @@ async fn handle_sync_run(
                         pulled_peers: None,
                         pushed: Some(false),
                         bytes_pushed: None,
+                        pruned_bundles: Vec::new(),
                     }
                 }
             };
@@ -3517,7 +3690,7 @@ async fn handle_sync_run(
     refresh_hub_tunnel_if_configured(state).await;
 
     let ok = reports.iter().all(|r| r.ok);
-    Ok(serde_json::to_value(SyncRunResult { ok, reports }).unwrap())
+    Ok(SyncRunResult { ok, reports })
 }
 
 async fn run_direct_sync(
@@ -3527,6 +3700,7 @@ async fn run_direct_sync(
     sync_config: &SyncConfig,
     all_machines: &[MachineRecord],
     peer_filter: Option<&str>,
+    audit_actor: &str,
 ) -> Result<Vec<SyncPeerReport>, RpcError> {
     let targets: Vec<MachineRecord> =
         if let Some(sel) = peer_filter.map(str::trim).filter(|s| !s.is_empty()) {
@@ -3556,7 +3730,9 @@ async fn run_direct_sync(
 
     let mut reports = Vec::with_capacity(targets.len());
     for peer in &targets {
-        let report = crate::peer::sync_with_peer_direct(paths, vault, local_identity, peer).await;
+        let report =
+            crate::peer::sync_with_peer_direct(paths, vault, local_identity, peer, audit_actor)
+                .await;
         reports.push(report);
     }
     Ok(reports)

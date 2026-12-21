@@ -981,12 +981,18 @@ pub struct SyncPeerReport {
     pub pushed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes_pushed: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pruned_bundles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncRunResult {
     pub ok: bool,
     pub reports: Vec<SyncPeerReport>,
+}
+
+fn default_auto_sync_on_change() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -996,6 +1002,8 @@ pub struct SyncStatusResult {
     pub local_machine_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_machine_name: Option<String>,
+    #[serde(default = "default_auto_sync_on_change")]
+    pub auto_sync_on_change: bool,
     pub direct_enabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_peers: Vec<String>,
@@ -1068,11 +1076,13 @@ mod tests {
         assert!(sr.pulled_peers.is_none());
         assert!(sr.pushed.is_none());
         assert!(sr.bytes_pushed.is_none());
+        assert!(sr.pruned_bundles.is_empty());
 
         let ss: SyncStatusResult = serde_json::from_str(
             r#"{"machine_initialized":true,"direct_enabled":false,"git_enabled":false,"s3_enabled":false,"hub_enabled":false,"peer_count":0}"#,
         )
         .unwrap();
+        assert!(ss.auto_sync_on_change);
         assert!(ss.hub_url.is_none());
         assert!(!ss.hub_tunnel_connected);
     }

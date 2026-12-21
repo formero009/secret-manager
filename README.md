@@ -119,9 +119,9 @@ Agent ──MCP/RPC（agent token）▶ │  sm daemon  │ ── run / ssh / h
 | `sm set` / `get` / `list` / `rm` | 人用 CRUD（支持 `--desc` 非敏感备注；get 仅 human） |
 | `sm run --with NAME[=ENV] -- cmd…` | 注入 env 后执行（策略 allowlist） |
 | `sm profile …` / `sm ssh` / `sm http` / `sm transfer` | profile 管理（支持 `--desc`/`--via`）与远程命令/HTTP/文件传输 |
-| `sm machine init\|join-init\|set\|list\|rm` | 多机集群身份与受控机名册管理 |
+| `sm machine init\|export-join\|join\|set\|list\|rm` | 多机集群身份、单文件一键入群与受控机名册管理 |
 | `sm workspace add\|list\|rm` | 本机授权代码工作区与沙箱档位管理 |
-| `sm sync [status\|config]` | 多机密文增量同步（Direct / Git / S3 / Hub） |
+| `sm sync [status\|config]` | 多机密文增量同步（Direct / Git / S3 / Hub，支持变更后自动后台同步） |
 | `sm hub keygen\|run\|online` | 内置零信任中控服务与在线受控机查看 |
 | `sm migrate keygen\|export\|import\|convert-v1` | 安全迁移（`.smpkg`） |
 | `sm passwd` | 改口令（保留恢复密钥 slot） |
@@ -158,7 +158,8 @@ Agent 连接：先 `rpc.hello`（`principal=agent` + agent token），再 `secre
 
 MCP 工具集：`secret_list`、`secret_describe`、`profile_list`、`profile_get`、`use_run`、
 `use_ssh`、`use_transfer`、`use_http`、`machine_list`、`workspace_list`、`workspace_ls`、
-`workspace_search`、`workspace_read`、`workspace_edit`、`workspace_write`、`workspace_exec`；
+`workspace_search`、`workspace_read`、`workspace_edit`、`workspace_write`、`workspace_exec`、
+`sync_now`、`sync_status`；
 `profile_get` 对 config 返回完整非敏感 JSON，敏感字段保持 `{"$secret":"name"}`。示例客户端：
 `python3 examples/agent_client.py`（list 成功；get → permission_denied）。
 
@@ -175,23 +176,25 @@ MCP 工具集：`secret_list`、`secret_describe`、`profile_list`、`profile_ge
 | **Direct SSH** | 两台受控机之间可 SSH 直连（含局域网/Tailscale） | 支持 | 经现有 OpenSSH 调对端 `sm peer-rpc`，强制 `agent` 边界 |
 | **Git** | 离线/异步跨设备同步（私有 Git 仓库） | 仅同步 | 仅存 `bundles/<machine_id>.smsync`（`SMSYNC1\0` AEAD），无明文条目名/备注 |
 | **S3 (SigV4)** | AWS S3 / MinIO / R2 / OSS 离线同步 | 仅同步 | AK/SK 仅存 secret ref，不落盘于 `sync.json`，对象全密文 |
-| **`sm hub`** | **双端都在内网（无公网 IP / 无 Tailscale）** | **支持（反向长连接）** | Hub 仅持 `smhub1_` 接入令牌，无 `cluster_key`；跨机 RPC 全程 `SME2EE1\0` 端到端加密 |
+| **`sm hub`** | **双端都在内网（无公网 IP / 无 Tailscale）** | **支持（反向长连接）** | Hub v2 双向挑战-响应认证 + 全连接 `XChaCha20-Poly1305` 传输加密；仅持 `smhub1_` 接入令牌，无 `cluster_key`；跨机 RPC 叠加 `SME2EE1\0` 端到端加密 |
 
-### 1. 组建多机集群
+### 1. 组建多机集群（单包一键入群）
 
 ```bash
-# 机器 A：初始化集群并导出 0600 集群密钥（切勿写入公开仓库）
-sm machine init --name mac-office --hub-enabled --cluster-key-out /secure/cluster.key
-sm migrate keygen /secure/migration.key
-sm migrate export /secure/seed.smpkg --migration-key-file /secure/migration.key
+# 机器 A：初始化集群、配置好同步后端（如 Hub/S3），然后导出单个加密入群包
+sm machine init --name mac-office --hub-enabled
+sm machine export-join /secure/join.smpkg
+# （终端一次性显示 smk1_ 迁移密钥；自动化场景可传 --migration-key-file /secure/migration.key）
 
-# 机器 B（空的 SM_HOME）：导入同主密钥并加入同一集群
-sm machine join-init --name linux-home --hub-enabled \
-  --cluster-key-file /secure/cluster.key \
-  --migrate-package /secure/seed.smpkg \
-  --migration-key-file /secure/migration.key
+# 机器 B（空的 SM_HOME）：凭单个 .smpkg 与迁移密钥一键入群并解锁
+sm machine join /secure/join.smpkg --name linux-home --hub-enabled
 sm unlock
 ```
+
+- **同源校验防混库**：集群内所有节点基于主密钥指纹（`lineage_id`）强制校验同源性，误用独立 `sm init` 产生的新库会被自动拦截，不会污染已有 vault。
+- **变更后无感自动同步**：`auto_sync_on_change` 默认开启——在任一节点执行 `sm set`/`rm`/`profile set`/`machine` 变更落盘后，daemon 会在后台防抖（~150ms 合并批量写入）自动异步推送密文同步，无需每次手动敲 `sm sync`（可用 `sm sync config --auto-sync false` 关闭）。Agent 也可经 MCP `sync_now` / `sync_status` 按需拉齐最新密文，但无权修改同步配置。
+- **退役节点自动 GC**：使用 `sm machine rm <name>` 退役机器后，旧机器的滞留同步包会被忽略，Git / S3 / `sm hub` 会在同步时自动物理清理退役机器的孤儿密文包。
+- （如需手动拆分迁移包与集群密钥，旧版 `sm machine join-init` 命令仍保持向后兼容。）
 
 ### 2. 配置同步后端并执行 `sm sync`
 
@@ -237,7 +240,7 @@ sm workspace list
 
 - **三档沙箱**：`readonly`（只读白名单、禁写与禁多行脚本）、`workspace-dev`（默认，仅工作区内可写，封锁工作区外写与 `.git/hooks`/`.git/config` 改写、拦截提权/破坏性命令）、`full`（放开执行限制，仍保留敏感路径黑名单与输出脱敏）
 - **敏感文件硬黑名单**：无论何种模式均禁止读写 `.env`（豁免 `.env.example`/`.env.sample`/`.env.template`）、`*.pem`、`*.key`、`id_rsa*`、`$SM_HOME`、`~/.ssh`、`~/.aws` 等敏感路径；所有返回文本与命令输出自动对已知 secret 做 `***REDACTED***` 脱敏
-- **OS 内核隔离**：macOS 已启用 `sandbox-exec`（Seatbelt）内核沙箱并实测；Linux 已实现 `bwrap` 隔离；Windows 多机内核沙箱按延期清单另行验收
+- **OS 内核隔离与构建缓存**：macOS 已启用 `sandbox-exec`（Seatbelt）内核沙箱并实测；Linux 已实现 `bwrap` 隔离；`workspace-dev` 自动提供位于 `$SM_HOME` 之外的隔离持久化构建缓存（Cargo/npm/pip/uv/Go/XDG）并内核锁定 `$CARGO_HOME/bin`、`config*`、`credentials*` 防构建逃逸；Windows 多机内核沙箱按延期清单另行验收
 
 ### 4. 外部服务器 `via` 借道触达
 

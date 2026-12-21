@@ -803,6 +803,8 @@ fn cli_sync_git_and_mock_s3_end_to_end() {
             .args([
                 "sync",
                 "config",
+                "--auto-sync",
+                "false",
                 "--git-enabled",
                 "true",
                 "--git-repo-path",
