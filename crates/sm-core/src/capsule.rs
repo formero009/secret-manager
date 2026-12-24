@@ -135,6 +135,22 @@ pub struct CapsuleCreateParams<'a> {
     pub hub_url: Option<&'a str>,
 }
 
+/// Parameters for creating a [`DeviceCapsule`] during invite-code onboarding,
+/// where the inviter has already computed `pw_key = Argon2id(root_password, kdf)`
+/// so the plaintext `root_password` never leaves the inviter machine.
+pub struct CapsulePrecomputedEmParams<'a> {
+    pub machine_id: &'a str,
+    pub master: &'a MasterKey,
+    pub s_hub: &'a [u8; MASTER_KEY_LEN],
+    pub s_device_vault: &'a [u8; MASTER_KEY_LEN],
+    pub cluster_key: &'a str,
+    pub em_kdf: KdfParams,
+    pub em_pw_key: &'a [u8; MASTER_KEY_LEN],
+    pub k_keychain: &'a [u8; DEVICE_KEY_LEN],
+    pub hub_token: Option<&'a str>,
+    pub hub_url: Option<&'a str>,
+}
+
 impl DeviceCapsule {
     pub fn create(params: CapsuleCreateParams<'_>) -> Result<Self> {
         validate_machine_id(params.machine_id)?;
@@ -173,6 +189,51 @@ impl DeviceCapsule {
             params.machine_id,
             DEVICE_CAPSULE_FORMAT_VERSION,
             params.root_password,
+            params.k_keychain,
+            &emergency_payload,
+        )?;
+
+        Ok(Self {
+            format_version: DEVICE_CAPSULE_FORMAT_VERSION,
+            machine_id: params.machine_id.to_string(),
+            online_slot,
+            emergency_slot,
+        })
+    }
+
+    pub fn create_with_precomputed_em_kdf(params: CapsulePrecomputedEmParams<'_>) -> Result<Self> {
+        validate_machine_id(params.machine_id)?;
+        let combined = combine_master_shares(params.s_hub, params.s_device_vault);
+        if combined.as_bytes() != params.master.as_bytes() {
+            return Err(Error::Crypto(
+                "master key shares do not match master key".into(),
+            ));
+        }
+
+        let online_payload = OnlineSlotPayload {
+            s_device_vault_b64: BASE64.encode(params.s_device_vault),
+            hub_token: params.hub_token.map(str::to_string),
+            hub_url: params.hub_url.map(str::to_string),
+        };
+        let emergency_payload = EmergencySlotPayload {
+            master_key_b64: BASE64.encode(params.master.as_bytes()),
+            s_hub_b64: BASE64.encode(params.s_hub),
+            cluster_key: params.cluster_key.to_string(),
+            hub_token: params.hub_token.map(str::to_string),
+            hub_url: params.hub_url.map(str::to_string),
+        };
+
+        let online_slot = seal_online_slot(
+            params.machine_id,
+            DEVICE_CAPSULE_FORMAT_VERSION,
+            params.k_keychain,
+            &online_payload,
+        )?;
+        let emergency_slot = seal_emergency_slot_with_pw_key(
+            params.machine_id,
+            DEVICE_CAPSULE_FORMAT_VERSION,
+            params.em_kdf,
+            params.em_pw_key,
             params.k_keychain,
             &emergency_payload,
         )?;
@@ -475,8 +536,26 @@ fn seal_emergency_slot(
 ) -> Result<EmergencySlot> {
     let kdf = KdfParams::new_random();
     let pw_key = derive_wrapping_key(root_password.as_bytes(), &kdf)?;
+    seal_emergency_slot_with_pw_key(
+        machine_id,
+        format_version,
+        kdf,
+        &pw_key,
+        k_keychain,
+        payload,
+    )
+}
+
+fn seal_emergency_slot_with_pw_key(
+    machine_id: &str,
+    format_version: u32,
+    kdf: KdfParams,
+    pw_key: &[u8; MASTER_KEY_LEN],
+    k_keychain: &[u8; DEVICE_KEY_LEN],
+    payload: &EmergencySlotPayload,
+) -> Result<EmergencySlot> {
     let mut ikm = Zeroizing::new([0u8; MASTER_KEY_LEN + DEVICE_KEY_LEN]);
-    ikm[..MASTER_KEY_LEN].copy_from_slice(&*pw_key);
+    ikm[..MASTER_KEY_LEN].copy_from_slice(pw_key);
     ikm[MASTER_KEY_LEN..].copy_from_slice(k_keychain);
 
     let mut hkdf_salt = [0u8; HKDF_SALT_LEN];

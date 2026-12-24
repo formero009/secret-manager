@@ -510,8 +510,12 @@ esac
         );
         let sync_json: serde_json::Value = serde_json::from_slice(&sync_out.stdout).unwrap();
         assert_eq!(sync_json["ok"], true, "{sync_json}");
-        assert_eq!(sync_json["reports"][0]["backend"], "hub");
-        assert_eq!(sync_json["reports"][0]["pushed"], true);
+        let hub_report = sync_json["reports"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|r| r["backend"] == "hub"))
+            .unwrap_or_else(|| panic!("missing hub sync report in {sync_json}"));
+        assert_eq!(hub_report["ok"], true, "{hub_report}");
+        assert_eq!(hub_report["pushed"], true, "{hub_report}");
     }
 
     // Confirm machine roster on A knows node-b with NO SSH endpoint and hub_enabled=true.

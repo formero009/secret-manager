@@ -21,14 +21,14 @@
 //!   strict AAD binding on `(request_id, from_machine, to_machine, direction)`
 //!   plus an encrypted UTC timestamp window and in-memory replay guard.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context};
 use fs_err as fs;
@@ -331,6 +331,13 @@ pub enum HubRequest {
     VerifyRootPassword {
         root_password: String,
     },
+    InviteRegister {
+        invite_id: String,
+        ttl_ms: u64,
+    },
+    InviteCancel {
+        invite_id: String,
+    },
     Ping,
 }
 
@@ -361,6 +368,30 @@ pub enum HubResponse {
     },
 }
 
+/// Unauthenticated, strictly rate-limited invite relay frame sent on frame 2
+/// (after `HubChallengeFrame`) by a new machine joining with `--code`.
+///
+/// The Hub server only holds temporary `(invite_id -> cluster_id, inviter_machine_id, expires_at)`
+/// routing metadata; it never sees `secret_code`, vault shares, or plaintext payloads.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubInviteExchangeFrame {
+    pub version: u32,
+    pub op: String, // "invite_exchange"
+    pub invite_id: String,
+    pub payload_json: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubInviteExchangeReply {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_json: Option<serde_json::Value>,
+    #[serde(default)]
+    pub destroyed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Server-to-worker frames sent over an active reverse tunnel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -370,6 +401,11 @@ pub enum HubToTunnelFrame {
         from_machine_id: String,
         to_machine_id: String,
         e2ee_frame: String,
+    },
+    InviteRelay {
+        request_id: String,
+        invite_id: String,
+        payload_json: serde_json::Value,
     },
     Revoked {
         reason: String,
@@ -394,6 +430,12 @@ pub enum TunnelToHubFrame {
         request_id: String,
         code: HubErrorCode,
         message: String,
+    },
+    InviteRelayResponse {
+        request_id: String,
+        payload_json: serde_json::Value,
+        #[serde(default)]
+        destroyed: bool,
     },
     Ping {
         ts: i64,
@@ -1184,12 +1226,129 @@ fn validate_cluster_namespace(cluster_id: Option<&str>) -> Result<String, &'stat
     Ok(raw.to_string())
 }
 
+const MAX_INVITE_ROUTES: usize = 1024;
+const INVITE_IP_WINDOW: Duration = Duration::from_secs(60);
+const INVITE_IP_MAX_REQUESTS: usize = 30;
+const INVITE_IP_MAX_TRACKED: usize = 4096;
+
+struct InviteRouteEntry {
+    cluster_id: String,
+    inviter_machine_id: String,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct InviteRouteTable {
+    routes: HashMap<String, InviteRouteEntry>,
+}
+
+impl InviteRouteTable {
+    fn prune(&mut self) {
+        let now = Instant::now();
+        self.routes.retain(|_, entry| entry.expires_at > now);
+    }
+
+    fn register(
+        &mut self,
+        invite_id: String,
+        cluster_id: String,
+        inviter_machine_id: String,
+        ttl_ms: u64,
+    ) -> Result<(), (HubErrorCode, String)> {
+        self.prune();
+        if ttl_ms == 0 || ttl_ms > sm_core::MAX_INVITE_TTL_MS {
+            return Err((
+                HubErrorCode::InvalidRequest,
+                "invite ttl_ms must be between 1 and 3600000".into(),
+            ));
+        }
+        if self.routes.contains_key(&invite_id) {
+            return Err((
+                HubErrorCode::InvalidRequest,
+                "invite_id already registered".into(),
+            ));
+        }
+        if self.routes.len() >= MAX_INVITE_ROUTES {
+            return Err((
+                HubErrorCode::PayloadTooLarge,
+                "hub invite route capacity reached".into(),
+            ));
+        }
+        self.routes.insert(
+            invite_id,
+            InviteRouteEntry {
+                cluster_id,
+                inviter_machine_id,
+                expires_at: Instant::now() + Duration::from_millis(ttl_ms),
+            },
+        );
+        Ok(())
+    }
+
+    fn lookup(&mut self, invite_id: &str) -> Option<(String, String)> {
+        self.prune();
+        self.routes
+            .get(invite_id)
+            .map(|e| (e.cluster_id.clone(), e.inviter_machine_id.clone()))
+    }
+
+    fn remove(&mut self, invite_id: &str) {
+        self.routes.remove(invite_id);
+    }
+
+    fn cancel_by_owner(&mut self, invite_id: &str, cluster_id: &str, machine_id: &str) {
+        self.prune();
+        let owns = self
+            .routes
+            .get(invite_id)
+            .is_some_and(|e| e.cluster_id == cluster_id && e.inviter_machine_id == machine_id);
+        if owns {
+            self.routes.remove(invite_id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct InviteIpRateLimiter {
+    buckets: HashMap<IpAddr, VecDeque<Instant>>,
+}
+
+impl InviteIpRateLimiter {
+    fn check_and_record(&mut self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        if self.buckets.len() > INVITE_IP_MAX_TRACKED {
+            self.buckets.retain(|_, q| {
+                while q
+                    .front()
+                    .is_some_and(|ts| now.saturating_duration_since(*ts) > INVITE_IP_WINDOW)
+                {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+        }
+        let queue = self.buckets.entry(ip).or_default();
+        while queue
+            .front()
+            .is_some_and(|ts| now.saturating_duration_since(*ts) > INVITE_IP_WINDOW)
+        {
+            queue.pop_front();
+        }
+        if queue.len() >= INVITE_IP_MAX_REQUESTS {
+            return false;
+        }
+        queue.push_back(now);
+        true
+    }
+}
+
 enum TunnelReply {
     Ok(String),
     Err(HubErrorCode, String),
 }
 
 type PendingRelayMap = Arc<Mutex<HashMap<String, oneshot::Sender<TunnelReply>>>>;
+type PendingInviteMap = Arc<Mutex<HashMap<String, oneshot::Sender<(serde_json::Value, bool)>>>>;
 
 struct TunnelPeerHandle {
     conn_id: u64,
@@ -1199,6 +1358,7 @@ struct TunnelPeerHandle {
     connected_at: String,
     tx: mpsc::Sender<HubToTunnelFrame>,
     pending: PendingRelayMap,
+    pending_invites: PendingInviteMap,
     cancel_tx: watch::Sender<bool>,
 }
 
@@ -1207,6 +1367,7 @@ struct TunnelPeerTarget {
     machine_id: String,
     tx: mpsc::Sender<HubToTunnelFrame>,
     pending: PendingRelayMap,
+    pending_invites: PendingInviteMap,
 }
 
 #[derive(Default)]
@@ -1290,6 +1451,7 @@ impl TunnelRegistry {
             machine_id: peer.machine_id.clone(),
             tx: peer.tx.clone(),
             pending: Arc::clone(&peer.pending),
+            pending_invites: Arc::clone(&peer.pending_invites),
         })
     }
 
@@ -1328,6 +1490,8 @@ struct HubState {
     conn_semaphore: Arc<Semaphore>,
     next_conn_id: AtomicU64,
     registry: Mutex<TunnelRegistry>,
+    invite_routes: Mutex<InviteRouteTable>,
+    invite_ip_limiter: Mutex<InviteIpRateLimiter>,
     storage_lock: Mutex<()>,
     persisted: Mutex<Option<HubPersistedState>>,
     root_limiter: Mutex<RootAuthRateLimiter>,
@@ -1354,6 +1518,8 @@ impl HubState {
             conn_semaphore: Arc::new(Semaphore::new(config.max_connections.max(1))),
             next_conn_id: AtomicU64::new(1),
             registry: Mutex::new(TunnelRegistry::default()),
+            invite_routes: Mutex::new(InviteRouteTable::default()),
+            invite_ip_limiter: Mutex::new(InviteIpRateLimiter::default()),
             storage_lock: Mutex::new(()),
             persisted: Mutex::new(persisted),
             root_limiter: Mutex::new(RootAuthRateLimiter::default()),
@@ -1819,7 +1985,7 @@ impl HubServer {
                             let conn_shutdown = shutdown_rx.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                if let Err(err) = handle_hub_connection(stream, state, conn_shutdown).await {
+                                if let Err(err) = handle_hub_connection(stream, peer_addr, state, conn_shutdown).await {
                                     tracing::debug!(peer = %peer_addr, "hub connection ended: {err:#}");
                                 }
                             });
@@ -1881,6 +2047,7 @@ pub async fn run_hub_server(
 
 async fn handle_hub_connection(
     mut stream: TcpStream,
+    peer_addr: SocketAddr,
     state: Arc<HubState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
@@ -1895,8 +2062,8 @@ async fn handle_hub_connection(
     };
     write_frame(&mut stream, &challenge, MAX_AUTH_FRAME_BYTES).await?;
 
-    // 2. Receive client auth frame within strict handshake timeout and frame limit (frame 2).
-    let auth_opt: Option<HubAuthFrame> = tokio::select! {
+    // 2. Receive client auth frame (or restricted unauthenticated invite_exchange frame).
+    let raw_opt: Option<serde_json::Value> = tokio::select! {
         changed = shutdown_rx.changed() => {
             let _ = changed;
             return Ok(());
@@ -1905,9 +2072,22 @@ async fn handle_hub_connection(
             res.context("hub auth handshake timed out")??
         }
     };
-    let Some(auth) = auth_opt else {
+    let Some(raw_frame) = raw_opt else {
         return Ok(());
     };
+
+    if raw_frame.get("op").and_then(|v| v.as_str()) == Some("invite_exchange") {
+        return handle_invite_exchange_connection(
+            stream,
+            peer_addr.ip(),
+            state,
+            raw_frame,
+            shutdown_rx,
+        )
+        .await;
+    }
+
+    let auth: HubAuthFrame = serde_json::from_value(raw_frame).context("invalid hub auth frame")?;
 
     if auth.version != HUB_PROTOCOL_VERSION {
         let _ = write_frame(
@@ -2100,6 +2280,205 @@ async fn handle_hub_connection(
             .await
         }
     }
+}
+
+async fn handle_invite_exchange_connection(
+    mut stream: TcpStream,
+    peer_ip: IpAddr,
+    state: Arc<HubState>,
+    first_raw: serde_json::Value,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    // Allow at most 2 frames (Hello + Prove) on a single unauthenticated invite connection.
+    let mut current_raw = Some(first_raw);
+    for _step in 0..2 {
+        let raw = match current_raw.take() {
+            Some(v) => v,
+            None => {
+                let next_opt: Option<serde_json::Value> = tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        let _ = changed;
+                        return Ok(());
+                    }
+                    res = time::timeout(Duration::from_secs(30), read_frame(&mut stream, MAX_AUTH_FRAME_BYTES)) => {
+                        match res {
+                            Ok(Ok(v)) => v,
+                            _ => return Ok(()),
+                        }
+                    }
+                };
+                match next_opt {
+                    Some(v) => v,
+                    None => return Ok(()),
+                }
+            }
+        };
+
+        if !state
+            .invite_ip_limiter
+            .lock()
+            .await
+            .check_and_record(peer_ip)
+        {
+            let _ = write_frame(
+                &mut stream,
+                &HubInviteExchangeReply {
+                    ok: false,
+                    payload_json: None,
+                    destroyed: false,
+                    error: Some("too many pairing requests from this IP; retry later".into()),
+                },
+                MAX_AUTH_FRAME_BYTES,
+            )
+            .await;
+            return Ok(());
+        }
+
+        let req: HubInviteExchangeFrame =
+            match serde_json::from_value::<HubInviteExchangeFrame>(raw) {
+                Ok(r) if r.op == "invite_exchange" && r.version == HUB_PROTOCOL_VERSION => r,
+                _ => {
+                    let _ = write_frame(
+                        &mut stream,
+                        &HubInviteExchangeReply {
+                            ok: false,
+                            payload_json: None,
+                            destroyed: true,
+                            error: Some("invalid invite_exchange frame".into()),
+                        },
+                        MAX_AUTH_FRAME_BYTES,
+                    )
+                    .await;
+                    return Ok(());
+                }
+            };
+
+        let invite_id = match sm_core::validate_invite_id(&req.invite_id) {
+            Ok(id) => id,
+            Err(_) => {
+                let _ = write_frame(
+                    &mut stream,
+                    &HubInviteExchangeReply {
+                        ok: false,
+                        payload_json: None,
+                        destroyed: true,
+                        error: Some("invalid invite_id".into()),
+                    },
+                    MAX_AUTH_FRAME_BYTES,
+                )
+                .await;
+                return Ok(());
+            }
+        };
+
+        let route = state.invite_routes.lock().await.lookup(&invite_id);
+        let Some((cluster_id, inviter_machine_id)) = route else {
+            let _ = write_frame(
+                &mut stream,
+                &HubInviteExchangeReply {
+                    ok: false,
+                    payload_json: None,
+                    destroyed: true,
+                    error: Some("pairing code not found, expired, or already used".into()),
+                },
+                MAX_AUTH_FRAME_BYTES,
+            )
+            .await;
+            return Ok(());
+        };
+
+        let target = state
+            .registry
+            .lock()
+            .await
+            .find(&cluster_id, &inviter_machine_id);
+        let Some(target) = target else {
+            let _ = write_frame(
+                &mut stream,
+                &HubInviteExchangeReply {
+                    ok: false,
+                    payload_json: None,
+                    destroyed: false,
+                    error: Some("inviter machine is currently offline on Hub".into()),
+                },
+                MAX_AUTH_FRAME_BYTES,
+            )
+            .await;
+            return Ok(());
+        };
+
+        let request_id = new_hub_request_id();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        target
+            .pending_invites
+            .lock()
+            .await
+            .insert(request_id.clone(), reply_tx);
+
+        if target
+            .tx
+            .send(HubToTunnelFrame::InviteRelay {
+                request_id: request_id.clone(),
+                invite_id: invite_id.clone(),
+                payload_json: req.payload_json,
+            })
+            .await
+            .is_err()
+        {
+            target.pending_invites.lock().await.remove(&request_id);
+            let _ = write_frame(
+                &mut stream,
+                &HubInviteExchangeReply {
+                    ok: false,
+                    payload_json: None,
+                    destroyed: false,
+                    error: Some("inviter tunnel disconnected".into()),
+                },
+                MAX_AUTH_FRAME_BYTES,
+            )
+            .await;
+            return Ok(());
+        }
+
+        let relay_res = tokio::time::timeout(Duration::from_secs(30), reply_rx).await;
+        match relay_res {
+            Ok(Ok((payload_json, destroyed))) => {
+                if destroyed {
+                    state.invite_routes.lock().await.remove(&invite_id);
+                }
+                write_frame(
+                    &mut stream,
+                    &HubInviteExchangeReply {
+                        ok: true,
+                        payload_json: Some(payload_json),
+                        destroyed,
+                        error: None,
+                    },
+                    sm_core::MAX_JOIN_RESPONSE_BYTES,
+                )
+                .await?;
+                if destroyed {
+                    return Ok(());
+                }
+            }
+            _ => {
+                target.pending_invites.lock().await.remove(&request_id);
+                let _ = write_frame(
+                    &mut stream,
+                    &HubInviteExchangeReply {
+                        ok: false,
+                        payload_json: None,
+                        destroyed: false,
+                        error: Some("inviter timed out responding to pairing request".into()),
+                    },
+                    MAX_AUTH_FRAME_BYTES,
+                )
+                .await;
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn handle_client_session(
@@ -2305,6 +2684,41 @@ async fn handle_client_session(
                     Err((code, message)) => HubResponse::Error { code, message },
                 }
             }
+            HubRequest::InviteRegister { invite_id, ttl_ms } => {
+                match sm_core::validate_invite_id(&invite_id) {
+                    Err(_) => HubResponse::Error {
+                        code: HubErrorCode::InvalidRequest,
+                        message: "invalid invite_id".into(),
+                    },
+                    Ok(canonical_id) => match state.invite_routes.lock().await.register(
+                        canonical_id,
+                        cluster_id.clone(),
+                        auth_machine_id.clone(),
+                        ttl_ms,
+                    ) {
+                        Ok(()) => HubResponse::Ok {
+                            bundles: None,
+                            peers: None,
+                            relay: None,
+                        },
+                        Err((code, message)) => HubResponse::Error { code, message },
+                    },
+                }
+            }
+            HubRequest::InviteCancel { invite_id } => {
+                if let Ok(canonical_id) = sm_core::validate_invite_id(&invite_id) {
+                    state.invite_routes.lock().await.cancel_by_owner(
+                        &canonical_id,
+                        &cluster_id,
+                        &auth_machine_id,
+                    );
+                }
+                HubResponse::Ok {
+                    bundles: None,
+                    peers: None,
+                    relay: None,
+                }
+            }
         };
 
         transport.write_frame(&resp, MAX_HUB_FRAME_BYTES).await?;
@@ -2434,6 +2848,7 @@ async fn handle_tunnel_session(
     let conn_id = state.next_conn_id();
     let (tx, mut rx) = mpsc::channel::<HubToTunnelFrame>(TUNNEL_CHANNEL_CAPACITY);
     let pending: PendingRelayMap = Arc::new(Mutex::new(HashMap::new()));
+    let pending_invites: PendingInviteMap = Arc::new(Mutex::new(HashMap::new()));
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
 
     // Register BEFORE acknowledging authentication so the peer is guaranteed
@@ -2450,6 +2865,7 @@ async fn handle_tunnel_session(
                 connected_at: now_rfc3339(),
                 tx: tx.clone(),
                 pending: Arc::clone(&pending),
+                pending_invites: Arc::clone(&pending_invites),
                 cancel_tx,
             },
         );
@@ -2571,6 +2987,15 @@ async fn handle_tunnel_session(
                     let _ = reply_tx.send(TunnelReply::Err(code, message));
                 }
             }
+            TunnelToHubFrame::InviteRelayResponse {
+                request_id,
+                payload_json,
+                destroyed,
+            } => {
+                if let Some(reply_tx) = pending_invites.lock().await.remove(&request_id) {
+                    let _ = reply_tx.send((payload_json, destroyed));
+                }
+            }
         }
     }
 
@@ -2585,6 +3010,7 @@ async fn handle_tunnel_session(
     drop(tx);
     let _ = writer_task.await;
     pending.lock().await.clear();
+    pending_invites.lock().await.clear();
     tracing::info!(machine_id = %machine_id, conn_id, "hub tunnel disconnected");
     Ok(())
 }
@@ -3300,6 +3726,217 @@ pub async fn hub_verify_root_password(
     }
 }
 
+/// Async handler for one-time pairing-code relay frames arriving over the Hub tunnel.
+/// Returns `(response_json, destroyed_or_consumed)`.
+pub type HubInviteHandler = Arc<
+    dyn Fn(
+            String,
+            serde_json::Value,
+        ) -> Pin<Box<dyn Future<Output = (serde_json::Value, bool)> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Register a short-lived `invite_id` route on the Hub (stores zero secret material).
+pub async fn hub_register_invite(
+    hub_addr: &str,
+    hub_token: &HubAuthToken,
+    machine_id: &str,
+    cluster_id: &str,
+    invite_id: &str,
+    ttl_ms: u64,
+) -> anyhow::Result<()> {
+    let mut transport = connect_and_authenticate(
+        hub_addr,
+        hub_token,
+        HubClientRole::Client,
+        machine_id,
+        None,
+        None,
+        Some(cluster_id),
+    )
+    .await?;
+    let resp = send_client_request(
+        &mut transport,
+        &HubRequest::InviteRegister {
+            invite_id: invite_id.to_string(),
+            ttl_ms,
+        },
+        Duration::from_secs(10),
+    )
+    .await?;
+    match resp {
+        HubResponse::Ok { .. } => Ok(()),
+        HubResponse::Error { code, message } => {
+            Err(HubClientError::from_wire(code, message).into())
+        }
+        _ => Err(
+            HubClientError::Protocol("unexpected hub response to invite_register".into()).into(),
+        ),
+    }
+}
+
+/// Remove a previously registered `invite_id` route on the Hub (best-effort cleanup).
+#[allow(dead_code)]
+pub async fn hub_cancel_invite(
+    hub_addr: &str,
+    hub_token: &HubAuthToken,
+    machine_id: &str,
+    cluster_id: &str,
+    invite_id: &str,
+) -> anyhow::Result<()> {
+    let mut transport = connect_and_authenticate(
+        hub_addr,
+        hub_token,
+        HubClientRole::Client,
+        machine_id,
+        None,
+        None,
+        Some(cluster_id),
+    )
+    .await?;
+    let _ = send_client_request(
+        &mut transport,
+        &HubRequest::InviteCancel {
+            invite_id: invite_id.to_string(),
+        },
+        Duration::from_secs(5),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Complete the two-step one-time pairing handshake relayed through an untrusted `sm hub`.
+pub async fn invite_exchange_via_hub(
+    hub_addr: &str,
+    invite_id: &str,
+    secret_code: &str,
+) -> anyhow::Result<sm_core::InvitePayload> {
+    let addr = parse_hub_addr(hub_addr)?;
+    let mut stream = time::timeout(Duration::from_secs(5), TcpStream::connect(&addr))
+        .await
+        .with_context(|| format!("connect to hub {addr} timed out"))?
+        .with_context(|| format!("connect to hub {addr}"))?;
+    let _ = stream.set_nodelay(true);
+
+    // Discard challenge nonce (frame 1); invite exchange uses its own per-invite nonces + PAKE proof.
+    let _challenge: HubChallengeFrame = time::timeout(
+        DEFAULT_HUB_AUTH_TIMEOUT,
+        read_frame(&mut stream, MAX_AUTH_FRAME_BYTES),
+    )
+    .await
+    .context("hub invite challenge timed out")??
+    .ok_or_else(|| anyhow!("hub closed connection before challenge"))?;
+
+    let mut joiner_nonce = [0u8; sm_core::LAN_NONCE_LEN];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut joiner_nonce);
+
+    let hello_req = sm_core::InviteWireRequest::Hello {
+        invite_id: invite_id.to_string(),
+        joiner_nonce_b64: encode_base64(&joiner_nonce),
+    };
+    write_frame(
+        &mut stream,
+        &HubInviteExchangeFrame {
+            version: HUB_PROTOCOL_VERSION,
+            op: "invite_exchange".into(),
+            invite_id: invite_id.to_string(),
+            payload_json: serde_json::to_value(&hello_req)?,
+        },
+        MAX_AUTH_FRAME_BYTES,
+    )
+    .await?;
+
+    let reply1: HubInviteExchangeReply = time::timeout(
+        Duration::from_secs(30),
+        read_frame(&mut stream, MAX_AUTH_FRAME_BYTES),
+    )
+    .await
+    .context("hub invite hello reply timed out")??
+    .ok_or_else(|| anyhow!("hub closed connection after invite hello"))?;
+    if !reply1.ok {
+        anyhow::bail!(
+            "{}",
+            reply1
+                .error
+                .unwrap_or_else(|| "hub rejected invite request".into())
+        );
+    }
+    let hello_resp: sm_core::InviteWireResponse = serde_json::from_value(
+        reply1
+            .payload_json
+            .ok_or_else(|| anyhow!("missing invite reply"))?,
+    )?;
+    let inviter_nonce = match hello_resp {
+        sm_core::InviteWireResponse::Challenge {
+            inviter_nonce_b64, ..
+        } => {
+            let bytes =
+                decode_base64(&inviter_nonce_b64).map_err(|_| anyhow!("invalid inviter nonce"))?;
+            if bytes.len() != sm_core::LAN_NONCE_LEN {
+                anyhow::bail!("invalid inviter nonce length");
+            }
+            let mut arr = [0u8; sm_core::LAN_NONCE_LEN];
+            arr.copy_from_slice(&bytes);
+            arr
+        }
+        sm_core::InviteWireResponse::Error { message, .. } => anyhow::bail!("{message}"),
+        sm_core::InviteWireResponse::Accepted { .. } => {
+            anyhow::bail!("unexpected accepted response during hello")
+        }
+    };
+
+    let id_owned = invite_id.to_string();
+    let secret_owned = Zeroizing::new(secret_code.to_string());
+    let cn = joiner_nonce;
+    let sn = inviter_nonce;
+    let (prove_req, keys) = tokio::task::spawn_blocking(move || {
+        sm_core::build_invite_prove_sync(&id_owned, secret_owned.as_str(), &cn, &sn)
+    })
+    .await??;
+
+    write_frame(
+        &mut stream,
+        &HubInviteExchangeFrame {
+            version: HUB_PROTOCOL_VERSION,
+            op: "invite_exchange".into(),
+            invite_id: invite_id.to_string(),
+            payload_json: serde_json::to_value(&prove_req)?,
+        },
+        MAX_AUTH_FRAME_BYTES,
+    )
+    .await?;
+
+    let reply2: HubInviteExchangeReply = time::timeout(
+        Duration::from_secs(35),
+        read_frame(&mut stream, sm_core::MAX_JOIN_RESPONSE_BYTES),
+    )
+    .await
+    .context("hub invite prove reply timed out")??
+    .ok_or_else(|| anyhow!("hub closed connection after invite prove"))?;
+    if !reply2.ok {
+        anyhow::bail!(
+            "{}",
+            reply2
+                .error
+                .unwrap_or_else(|| "hub rejected invite prove request".into())
+        );
+    }
+    let prove_resp: sm_core::InviteWireResponse = serde_json::from_value(
+        reply2
+            .payload_json
+            .ok_or_else(|| anyhow!("missing invite prove reply"))?,
+    )?;
+    Ok(sm_core::open_invite_accepted_response(
+        prove_resp,
+        invite_id,
+        &joiner_nonce,
+        &inviter_nonce,
+        &keys.mac_key,
+        &keys.enc_key,
+    )?)
+}
+
 /// Spawn a background worker that maintains an outbound reverse tunnel to the
 /// Hub (requiring zero inbound listening ports), automatically reconnects with
 /// exponential backoff, authenticates incoming E2EE frames, enforces replay
@@ -3310,18 +3947,48 @@ pub fn spawn_hub_tunnel_worker(
     local_identity: LocalMachineIdentity,
     handler: HubTunnelHandler,
 ) -> HubTunnelHandle {
-    spawn_hub_tunnel_worker_with_callbacks(hub_addr, hub_token, local_identity, handler, None, None)
+    spawn_hub_tunnel_worker_full(
+        hub_addr,
+        hub_token,
+        local_identity,
+        handler,
+        None,
+        None,
+        None,
+    )
 }
 
 /// Callback invoked when the reverse tunnel connects or when the Hub signals revocation.
 pub type HubTunnelCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Variant of [`spawn_hub_tunnel_worker`] accepting optional `on_connected` and `on_revoked` hooks.
+#[allow(dead_code)]
 pub fn spawn_hub_tunnel_worker_with_callbacks(
     hub_addr: String,
     hub_token: HubAuthToken,
     local_identity: LocalMachineIdentity,
     handler: HubTunnelHandler,
+    on_connected: Option<HubTunnelCallback>,
+    on_revoked: Option<HubTunnelCallback>,
+) -> HubTunnelHandle {
+    spawn_hub_tunnel_worker_full(
+        hub_addr,
+        hub_token,
+        local_identity,
+        handler,
+        None,
+        on_connected,
+        on_revoked,
+    )
+}
+
+/// Full variant of [`spawn_hub_tunnel_worker`] also handling relayed pairing-code handshakes.
+pub fn spawn_hub_tunnel_worker_full(
+    hub_addr: String,
+    hub_token: HubAuthToken,
+    local_identity: LocalMachineIdentity,
+    handler: HubTunnelHandler,
+    invite_handler: Option<HubInviteHandler>,
     on_connected: Option<HubTunnelCallback>,
     on_revoked: Option<HubTunnelCallback>,
 ) -> HubTunnelHandle {
@@ -3334,6 +4001,7 @@ pub fn spawn_hub_tunnel_worker_with_callbacks(
             hub_token,
             local_identity,
             handler,
+            invite_handler,
             on_connected,
             on_revoked,
             state_tx,
@@ -3355,6 +4023,7 @@ async fn run_tunnel_worker_loop(
     hub_token: HubAuthToken,
     local_identity: LocalMachineIdentity,
     handler: HubTunnelHandler,
+    invite_handler: Option<HubInviteHandler>,
     on_connected: Option<HubTunnelCallback>,
     on_revoked: Option<HubTunnelCallback>,
     state_tx: watch::Sender<(bool, u64)>,
@@ -3414,6 +4083,7 @@ async fn run_tunnel_worker_loop(
                     Arc::clone(&cluster_key),
                     Arc::clone(&replay_guard),
                     Arc::clone(&handler),
+                    invite_handler.clone(),
                     &mut shutdown_rx,
                 )
                 .await
@@ -3476,6 +4146,7 @@ async fn run_single_tunnel_connection(
     cluster_key: Arc<zeroize::Zeroizing<[u8; 32]>>,
     replay_guard: Arc<Mutex<E2eeReplayGuard>>,
     handler: HubTunnelHandler,
+    invite_handler: Option<HubInviteHandler>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<bool> {
     let mut was_revoked = false;
@@ -3553,6 +4224,38 @@ async fn run_single_tunnel_connection(
                 }
             }
             HubToTunnelFrame::Pong { .. } => {}
+            HubToTunnelFrame::InviteRelay {
+                request_id,
+                invite_id,
+                payload_json,
+            } => {
+                let Some(inv_handler) = invite_handler.clone() else {
+                    let _ = out_tx
+                        .send(TunnelToHubFrame::InviteRelayResponse {
+                            request_id,
+                            payload_json: serde_json::json!({
+                                "status": "error",
+                                "code": "unsupported",
+                                "message": "inviter does not support invite relay",
+                                "destroyed": true
+                            }),
+                            destroyed: true,
+                        })
+                        .await;
+                    continue;
+                };
+                let out_tx_clone = out_tx.clone();
+                tokio::spawn(async move {
+                    let (resp_json, destroyed) = (inv_handler)(invite_id, payload_json).await;
+                    let _ = out_tx_clone
+                        .send(TunnelToHubFrame::InviteRelayResponse {
+                            request_id,
+                            payload_json: resp_json,
+                            destroyed,
+                        })
+                        .await;
+                });
+            }
             HubToTunnelFrame::RelayRequest {
                 request_id,
                 from_machine_id,

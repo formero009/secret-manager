@@ -84,7 +84,6 @@ pub enum PeerWireRequest {
         from_machine: Option<String>,
     },
     /// Bidirectional zero-plaintext ciphertext sync exchange (`SMSYNC1\0` envelope).
-    #[allow(dead_code)]
     SyncExchange {
         sealed_bundle_b64: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -170,6 +169,7 @@ pub struct TransferStageGetChunkResult {
 /// Transport actually used when reaching a managed peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerTransportUsed {
+    LanTcp(std::net::SocketAddr),
     HubTunnel,
 }
 
@@ -672,7 +672,6 @@ pub fn sanitize_forwarded_params(
 
 /// Local handler for `sync_exchange`: authenticate with local `cluster_key`, merge incoming
 /// bundle into local vault (works even when vault is locked), re-export and seal the merged state.
-#[allow(dead_code)]
 pub fn handle_sync_exchange_local(
     paths: &SmPaths,
     sealed_bundle_b64: &str,
@@ -863,22 +862,145 @@ pub async fn send_peer_wire_request_via_hub(
     }
 }
 
-/// Peer wire transport router (currently Hub E2EE tunnel; stage 4 will add LAN TCP priority).
+/// Send a single [`PeerWireRequest`] over a specific already-selected transport.
+pub async fn send_peer_wire_request_with_transport(
+    paths: &SmPaths,
+    vault: &Vault,
+    machine: &MachineRecord,
+    transport: PeerTransportUsed,
+    request: &PeerWireRequest,
+    timeout_ms: u64,
+) -> Result<serde_json::Value, RpcError> {
+    match transport {
+        PeerTransportUsed::LanTcp(addr) => crate::lan::send_peer_wire_request_via_lan(
+            paths,
+            &machine.machine_id,
+            addr,
+            request,
+            timeout_ms,
+        )
+        .await
+        .map_err(crate::lan::LanCallError::into_rpc_error),
+        PeerTransportUsed::HubTunnel => {
+            send_peer_wire_request_via_hub(paths, vault, machine, request, timeout_ms).await
+        }
+    }
+}
+
+/// Smart peer wire transport router:
+/// 1. When `sync.json -> lan_enabled` is true and the peer is active in `lan_peers`,
+///    try LAN TCP E2EE direct transport first (500ms connect timeout).
+/// 2. On transport error (or when peer is not on LAN), seamlessly fall back to
+///    the `sm hub` E2EE reverse tunnel if both local Hub and `machine.hub_enabled` are true.
+///    Application-level `RpcError`s returned by an authenticated LAN peer are NOT retried on Hub.
 pub async fn send_peer_wire_request_auto(
     paths: &SmPaths,
     vault: &Vault,
     machine: &MachineRecord,
+    lan_peers: Option<&crate::lan::LanPeerTable>,
     request: &PeerWireRequest,
     timeout_ms: u64,
 ) -> Result<(serde_json::Value, PeerTransportUsed), RpcError> {
-    if !machine.hub_enabled {
+    let sync_cfg = SyncConfig::load(paths).unwrap_or_default();
+    let mut lan_error: Option<String> = None;
+
+    if sync_cfg.lan_enabled {
+        if let Some(peer_info) = lan_peers.and_then(|t| t.get(&machine.machine_id)) {
+            match crate::lan::send_peer_wire_request_via_lan(
+                paths,
+                &machine.machine_id,
+                peer_info.addr,
+                request,
+                timeout_ms,
+            )
+            .await
+            {
+                Ok(val) => return Ok((val, PeerTransportUsed::LanTcp(peer_info.addr))),
+                Err(crate::lan::LanCallError::Remote(err)) => return Err(err),
+                Err(crate::lan::LanCallError::Transport(msg)) => {
+                    // Evict stale LAN entry so subsequent calls fail fast or go straight to Hub.
+                    if let Some(table) = lan_peers {
+                        table.remove(&machine.machine_id);
+                    }
+                    tracing::debug!(
+                        peer = %machine.name,
+                        addr = %peer_info.addr,
+                        error = %msg,
+                        "LAN direct transport failed; considering Hub fallback"
+                    );
+                    lan_error = Some(msg);
+                }
+            }
+        }
+    }
+
+    if sync_cfg.hub.enabled && machine.hub_enabled {
+        let val =
+            send_peer_wire_request_via_hub(paths, vault, machine, request, timeout_ms).await?;
+        return Ok((val, PeerTransportUsed::HubTunnel));
+    }
+
+    if let Some(msg) = lan_error {
         return Err(RpcError::peer_unreachable(format!(
-            "managed machine '{}' has hub_enabled=false (LAN peer transport not yet enabled)",
+            "cannot reach peer '{}' over LAN ({msg}) and Hub fallback is unavailable",
             machine.name
         )));
     }
-    let val = send_peer_wire_request_via_hub(paths, vault, machine, request, timeout_ms).await?;
-    Ok((val, PeerTransportUsed::HubTunnel))
+    Err(RpcError::peer_unreachable(format!(
+        "peer '{}' is neither active on LAN nor reachable via Hub",
+        machine.name
+    )))
+}
+
+/// Perform a bidirectional zero-plaintext `SyncExchange` with a peer directly over LAN TCP E2EE.
+pub async fn sync_exchange_via_lan(
+    paths: &SmPaths,
+    peer_info: &crate::lan::LanPeerInfo,
+    timeout_ms: u64,
+) -> Result<(SyncMergeSummary, SyncMergeSummary), RpcError> {
+    let local_identity = LocalMachineIdentity::load(paths).map_err(|e| RpcError::from_core(&e))?;
+    let cluster_key = local_identity
+        .cluster_key_bytes()
+        .map_err(|e| RpcError::from_core(&e))?;
+
+    let outgoing = export_sync_bundle(paths).map_err(|e| RpcError::from_core(&e))?;
+    let sealed_out =
+        seal_sync_bundle(&outgoing, &cluster_key).map_err(|e| RpcError::from_core(&e))?;
+
+    let req = PeerWireRequest::SyncExchange {
+        sealed_bundle_b64: base64_encode(&sealed_out),
+        from_machine: Some(local_identity.machine_id.clone()),
+    };
+
+    let resp_val = crate::lan::send_peer_wire_request_via_lan(
+        paths,
+        &peer_info.machine_id,
+        peer_info.addr,
+        &req,
+        timeout_ms,
+    )
+    .await
+    .map_err(crate::lan::LanCallError::into_rpc_error)?;
+
+    let reply: SyncExchangeResult = serde_json::from_value(resp_val).map_err(|e| {
+        RpcError::new(
+            RpcErrorCode::Internal,
+            format!(
+                "invalid sync_exchange response from '{}': {e}",
+                peer_info.machine_name
+            ),
+        )
+    })?;
+    let raw = base64_decode(&reply.sealed_bundle_b64)
+        .map_err(|msg| RpcError::sync_auth_failed(format!("invalid sync reply base64: {msg}")))?;
+    let incoming = open_sync_bundle(&raw, &cluster_key).map_err(|e| match e {
+        sm_core::Error::Crypto(msg) => {
+            RpcError::sync_auth_failed(format!("sync reply auth failed: {msg}"))
+        }
+        other => RpcError::from_core(&other),
+    })?;
+    let local_merged = merge_sync_bundle(paths, &incoming).map_err(|e| RpcError::from_core(&e))?;
+    Ok((local_merged, reply.remote_merged))
 }
 
 /// Forward an allowlisted RPC call to a managed peer using automatic peer routing.
@@ -886,6 +1008,7 @@ pub async fn call_remote_rpc_auto(
     paths: &SmPaths,
     vault: &Vault,
     machine: &MachineRecord,
+    lan_peers: Option<&crate::lan::LanPeerTable>,
     method: &str,
     params: serde_json::Value,
     timeout_ms: u64,
@@ -899,7 +1022,8 @@ pub async fn call_remote_rpc_auto(
         params,
         from_machine,
     };
-    let (val, _) = send_peer_wire_request_auto(paths, vault, machine, &req, timeout_ms).await?;
+    let (val, _) =
+        send_peer_wire_request_auto(paths, vault, machine, lan_peers, &req, timeout_ms).await?;
     Ok(val)
 }
 
@@ -922,11 +1046,7 @@ pub async fn call_remote_rpc_with_transport(
         params,
         from_machine,
     };
-    match transport {
-        PeerTransportUsed::HubTunnel => {
-            send_peer_wire_request_via_hub(paths, vault, machine, &req, timeout_ms).await
-        }
-    }
+    send_peer_wire_request_with_transport(paths, vault, machine, transport, &req, timeout_ms).await
 }
 
 /// Allocate a private staging path on a managed peer via automatic peer routing.
@@ -934,6 +1054,7 @@ pub async fn prepare_remote_stage_auto(
     paths: &SmPaths,
     vault: &Vault,
     machine: &MachineRecord,
+    lan_peers: Option<&crate::lan::LanPeerTable>,
     recursive: bool,
     file_name: Option<String>,
     timeout_ms: u64,
@@ -943,7 +1064,7 @@ pub async fn prepare_remote_stage_auto(
         file_name,
     };
     let (val, transport) =
-        send_peer_wire_request_auto(paths, vault, machine, &req, timeout_ms).await?;
+        send_peer_wire_request_auto(paths, vault, machine, lan_peers, &req, timeout_ms).await?;
     let info: TransferStageInfo = serde_json::from_value(val).map_err(|e| {
         RpcError::new(
             RpcErrorCode::Internal,
@@ -967,20 +1088,19 @@ pub async fn cleanup_remote_stage_with_transport(
     let req = PeerWireRequest::TransferStageCleanup {
         stage_id: stage_id.to_string(),
     };
-    match transport {
-        PeerTransportUsed::HubTunnel => {
-            let _ = send_peer_wire_request_via_hub(paths, vault, machine, &req, 15_000).await?;
-        }
-    }
+    let _ = send_peer_wire_request_with_transport(paths, vault, machine, transport, &req, 15_000)
+        .await?;
     Ok(())
 }
 
-/// Upload a local regular file into a remote peer's `0600` staging file over the cluster-key
-/// E2EE Hub tunnel. Never exposes file bytes in any Agent/MCP response; returns `(bytes, sha256)`.
-pub async fn upload_stage_file_via_hub(
+/// Upload a local regular file into a remote peer's `0600` staging file over the selected
+/// E2EE peer transport (`LanTcp` or `HubTunnel`). Never exposes file bytes in any Agent/MCP response.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_stage_file_with_transport(
     paths: &SmPaths,
     vault: &Vault,
     machine: &MachineRecord,
+    transport: PeerTransportUsed,
     stage: &TransferStageInfo,
     local_path: &Path,
     max_bytes: u64,
@@ -989,14 +1109,14 @@ pub async fn upload_stage_file_via_hub(
     let stage_file_name = stage
         .file_name
         .as_deref()
-        .ok_or_else(|| RpcError::invalid_params("hub transfer staging requires a single file"))?;
+        .ok_or_else(|| RpcError::invalid_params("peer transfer staging requires a single file"))?;
     let effective_limit = max_bytes.min(HUB_TRANSFER_STAGE_MAX_BYTES);
     let data = fs::read(local_path)
         .map_err(|e| RpcError::invalid_params(format!("failed to read local_path: {e}")))?;
     let total_bytes = data.len() as u64;
     if total_bytes > effective_limit {
         return Err(RpcError::policy_denied(format!(
-            "transfer size {total_bytes} exceeds Hub tunnel relay limit {effective_limit}; configure a direct SSH endpoint on relay machine '{}' for larger transfers",
+            "transfer size {total_bytes} exceeds peer tunnel relay limit {effective_limit}; configure a direct SSH endpoint on relay machine '{}' for larger transfers",
             machine.name
         )));
     }
@@ -1009,7 +1129,10 @@ pub async fn upload_stage_file_via_hub(
             chunk_b64: String::new(),
             append: false,
         };
-        let _ = send_peer_wire_request_via_hub(paths, vault, machine, &req, timeout_ms).await?;
+        let _ = send_peer_wire_request_with_transport(
+            paths, vault, machine, transport, &req, timeout_ms,
+        )
+        .await?;
     } else {
         for (idx, chunk) in data.chunks(HUB_TRANSFER_CHUNK_BYTES).enumerate() {
             let req = PeerWireRequest::TransferStagePutChunk {
@@ -1018,18 +1141,23 @@ pub async fn upload_stage_file_via_hub(
                 chunk_b64: base64_encode(chunk),
                 append: idx > 0,
             };
-            let _ = send_peer_wire_request_via_hub(paths, vault, machine, &req, timeout_ms).await?;
+            let _ = send_peer_wire_request_with_transport(
+                paths, vault, machine, transport, &req, timeout_ms,
+            )
+            .await?;
         }
     }
     Ok((total_bytes, digest))
 }
 
-/// Download a remote peer's `0600` staging file to `local_path` over the cluster-key E2EE
-/// Hub tunnel. Returns `(bytes, sha256)`.
-pub async fn download_stage_file_via_hub(
+/// Download a remote peer's `0600` staging file to `local_path` over the selected E2EE
+/// peer transport (`LanTcp` or `HubTunnel`). Returns `(bytes, sha256)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_stage_file_with_transport(
     paths: &SmPaths,
     vault: &Vault,
     machine: &MachineRecord,
+    transport: PeerTransportUsed,
     stage: &TransferStageInfo,
     local_path: &Path,
     max_bytes: u64,
@@ -1038,7 +1166,7 @@ pub async fn download_stage_file_via_hub(
     let stage_file_name = stage
         .file_name
         .as_deref()
-        .ok_or_else(|| RpcError::invalid_params("hub transfer staging requires a single file"))?;
+        .ok_or_else(|| RpcError::invalid_params("peer transfer staging requires a single file"))?;
     let effective_limit = max_bytes.min(HUB_TRANSFER_STAGE_MAX_BYTES);
 
     let mut out = Vec::new();
@@ -1050,7 +1178,10 @@ pub async fn download_stage_file_via_hub(
             offset,
             max_bytes: HUB_TRANSFER_CHUNK_BYTES,
         };
-        let val = send_peer_wire_request_via_hub(paths, vault, machine, &req, timeout_ms).await?;
+        let val = send_peer_wire_request_with_transport(
+            paths, vault, machine, transport, &req, timeout_ms,
+        )
+        .await?;
         let chunk_res: TransferStageGetChunkResult = serde_json::from_value(val).map_err(|e| {
             RpcError::new(
                 RpcErrorCode::Internal,

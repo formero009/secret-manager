@@ -27,17 +27,18 @@ use sm_core::{
 };
 use sm_rpc::{
     allowed, AuthParams, HelloResult, HubOnlinePeerItem, HubOnlineResult, JsonRpcRequest,
-    JsonRpcResponse, MachineDeleteParams, MachineInitParams, MachineInitResult, MachineListItem,
-    MachineListResult, MachineSetParams, MachineSetResult, Method, NameParams, OfflineUnlockParams,
-    OkResult, Principal, ProfileCloneParams, ProfileGetResult, ProfileListItem, ProfileListParams,
-    ProfileListResult, ProfileSetParams, ProfileSetResult, RpcError, RpcErrorCode,
-    SecretDescribeResult, SecretListEntry, SecretListResult, SecretSetParams, SecretSetResult,
-    SessionStatusResult, SyncPeerReport, SyncRunParams, SyncRunResult, SyncStatusResult,
-    TransferDirection, UseHttpParams, UseHttpResult, UseRunParams, UseRunResult, UseSshAuth,
-    UseSshParams, UseSshResult, UseTransferParams, UseTransferResult, WorkspaceAddParams,
-    WorkspaceAddResult, WorkspaceEditParams, WorkspaceExecParams, WorkspaceItem,
-    WorkspaceListParams, WorkspaceListResult, WorkspaceLsParams, WorkspaceReadParams,
-    WorkspaceRemoveParams, WorkspaceSearchParams, WorkspaceWriteParams, DAEMON_API_ID,
+    JsonRpcResponse, MachineDeleteParams, MachineInitParams, MachineInitResult,
+    MachineInviteParams, MachineInviteResult, MachineListItem, MachineListResult, MachineSetParams,
+    MachineSetResult, Method, NameParams, OfflineUnlockParams, OkResult, Principal,
+    ProfileCloneParams, ProfileGetResult, ProfileListItem, ProfileListParams, ProfileListResult,
+    ProfileSetParams, ProfileSetResult, RpcError, RpcErrorCode, SecretDescribeResult,
+    SecretListEntry, SecretListResult, SecretSetParams, SecretSetResult, SessionStatusResult,
+    SyncPeerReport, SyncRunParams, SyncRunResult, SyncStatusResult, TransferDirection,
+    UseHttpParams, UseHttpResult, UseRunParams, UseRunResult, UseSshAuth, UseSshParams,
+    UseSshResult, UseTransferParams, UseTransferResult, WorkspaceAddParams, WorkspaceAddResult,
+    WorkspaceEditParams, WorkspaceExecParams, WorkspaceItem, WorkspaceListParams,
+    WorkspaceListResult, WorkspaceLsParams, WorkspaceReadParams, WorkspaceRemoveParams,
+    WorkspaceSearchParams, WorkspaceWriteParams, DAEMON_API_ID,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify};
@@ -169,6 +170,9 @@ pub struct DaemonState {
     pub build_id: String,
     keys: InMemoryKeyState,
     hub_tunnel: Arc<Mutex<Option<ActiveHubTunnel>>>,
+    lan_peers: Arc<crate::lan::LanPeerTable>,
+    invites: Arc<crate::lan::InviteRegistry>,
+    lan_service: Arc<Mutex<Option<crate::lan::LanServiceHandle>>>,
     auto_sync: AutoSyncController,
     sync_run_lock: Arc<Mutex<()>>,
 }
@@ -182,6 +186,9 @@ impl DaemonState {
             build_id,
             keys: InMemoryKeyState::default(),
             hub_tunnel: Arc::new(Mutex::new(None)),
+            lan_peers: Arc::new(crate::lan::LanPeerTable::default()),
+            invites: Arc::new(crate::lan::InviteRegistry::default()),
+            lan_service: Arc::new(Mutex::new(None)),
             auto_sync: AutoSyncController::default(),
             sync_run_lock: Arc::new(Mutex::new(())),
         }
@@ -446,65 +453,215 @@ async fn revoke_machines_on_hub_best_effort(paths: &SmPaths, machine_ids: Vec<St
 /// `$SM_HOME/sync.json`, `$SM_HOME/machine.json`, and `device_capsule.json -> online_slot`.
 ///
 /// Never holds the main `DaemonState` lock across network/shutdown awaits.
-async fn refresh_hub_tunnel_if_configured(state: &Arc<Mutex<DaemonState>>) {
-    let (hub_tunnel_slot, desired) = {
-        let st = state.lock().await;
-        let slot = Arc::clone(&st.hub_tunnel);
-        let desired = if st.keys.revoked || st.keys.paused_online {
-            None
-        } else {
-            compute_desired_hub_tunnel(&st.paths)
+fn refresh_hub_tunnel_if_configured<'a>(
+    state: &'a Arc<Mutex<DaemonState>>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        let (hub_tunnel_slot, desired) = {
+            let st = state.lock().await;
+            let slot = Arc::clone(&st.hub_tunnel);
+            let desired = if st.keys.revoked || st.keys.paused_online {
+                None
+            } else {
+                compute_desired_hub_tunnel(&st.paths)
+            };
+            (slot, desired)
         };
-        (slot, desired)
+
+        let mut slot_guard = hub_tunnel_slot.lock().await;
+        match desired {
+            Some((key, hub_url, hub_token, local_identity)) => {
+                if slot_guard.as_ref().is_some_and(|active| active.key == key) {
+                    return;
+                }
+                if let Some(old) = slot_guard.take() {
+                    let _ = old.handle.shutdown().await;
+                }
+                let state_for_handler = Arc::clone(state);
+                let handler: crate::hub::HubTunnelHandler =
+                    Arc::new(move |from_machine_id, req_val| {
+                        let st = Arc::clone(&state_for_handler);
+                        Box::pin(async move {
+                            handle_hub_tunnel_request(st, from_machine_id, req_val).await
+                        })
+                    });
+                let state_for_connected = Arc::clone(state);
+                let on_connected: crate::hub::HubTunnelCallback = Arc::new(move || {
+                    let st = Arc::clone(&state_for_connected);
+                    tokio::spawn(async move {
+                        ensure_online_master(&st).await;
+                    });
+                });
+                let state_for_revoked = Arc::clone(state);
+                let on_revoked: crate::hub::HubTunnelCallback = Arc::new(move || {
+                    let st = Arc::clone(&state_for_revoked);
+                    tokio::spawn(async move {
+                        tracing::warn!("hub revoked this machine; zeroizing in-memory master key");
+                        st.lock().await.keys.mark_revoked();
+                    });
+                });
+                let state_for_invite = Arc::clone(state);
+                let invite_handler: crate::hub::HubInviteHandler =
+                    Arc::new(move |_invite_id, payload_json| {
+                        let st = Arc::clone(&state_for_invite);
+                        Box::pin(async move {
+                            let req: sm_core::InviteWireRequest =
+                                match serde_json::from_value(payload_json) {
+                                    Ok(r) => r,
+                                    Err(_) => {
+                                        return (
+                                            serde_json::json!({
+                                                "status": "error",
+                                                "code": "invalid_request",
+                                                "message": "invalid invite relay payload",
+                                                "destroyed": false
+                                            }),
+                                            false,
+                                        );
+                                    }
+                                };
+                            let (paths, invites) = {
+                                let guard = st.lock().await;
+                                (guard.paths.clone(), Arc::clone(&guard.invites))
+                            };
+                            let outcome =
+                                crate::lan::handle_invite_wire_request(&paths, &invites, req).await;
+                            (
+                                serde_json::to_value(&outcome.response).unwrap(),
+                                outcome.destroyed_or_consumed,
+                            )
+                        })
+                    });
+                let handle = crate::hub::spawn_hub_tunnel_worker_full(
+                    hub_url,
+                    hub_token,
+                    local_identity,
+                    handler,
+                    Some(invite_handler),
+                    Some(on_connected),
+                    Some(on_revoked),
+                );
+                *slot_guard = Some(ActiveHubTunnel { key, handle });
+            }
+            None => {
+                if let Some(old) = slot_guard.take() {
+                    let _ = old.handle.shutdown().await;
+                }
+            }
+        }
+    })
+}
+
+async fn refresh_lan_service_if_configured(state: &Arc<Mutex<DaemonState>>) {
+    let (lan_slot, paths, lan_peers, invites, desired) = {
+        let st = state.lock().await;
+        let slot = Arc::clone(&st.lan_service);
+        let paths = st.paths.clone();
+        let lan_peers = Arc::clone(&st.lan_peers);
+        let invites = Arc::clone(&st.invites);
+        let desired = compute_desired_lan_service(&st.paths, st.keys.revoked);
+        (slot, paths, lan_peers, invites, desired)
     };
 
-    let mut slot_guard = hub_tunnel_slot.lock().await;
+    let mut slot_guard = lan_slot.lock().await;
     match desired {
-        Some((key, hub_url, hub_token, local_identity)) => {
+        Some((key, identity)) => {
             if slot_guard.as_ref().is_some_and(|active| active.key == key) {
                 return;
             }
             if let Some(old) = slot_guard.take() {
-                let _ = old.handle.shutdown().await;
+                old.shutdown().await;
             }
-            let state_for_handler = Arc::clone(state);
-            let handler: crate::hub::HubTunnelHandler =
-                Arc::new(move |from_machine_id, req_val| {
-                    let st = Arc::clone(&state_for_handler);
-                    Box::pin(async move {
-                        handle_hub_tunnel_request(st, from_machine_id, req_val).await
-                    })
-                });
-            let state_for_connected = Arc::clone(state);
-            let on_connected: crate::hub::HubTunnelCallback = Arc::new(move || {
-                let st = Arc::clone(&state_for_connected);
+            lan_peers.clear();
+            let state_for_discover = Arc::clone(state);
+            let on_peer_discovered: crate::lan::OnLanSyncCallback = Arc::new(move || {
+                let st = Arc::clone(&state_for_discover);
                 tokio::spawn(async move {
+                    trigger_auto_sync_if_enabled(&st).await;
+                });
+            });
+            let state_for_merged = Arc::clone(state);
+            let on_sync_merged: crate::lan::OnLanSyncCallback = Arc::new(move || {
+                let st = Arc::clone(&state_for_merged);
+                tokio::spawn(async move {
+                    let paths = st.lock().await.paths.clone();
+                    if let Ok(retired) = list_retired_machine_ids(&paths) {
+                        if !retired.is_empty() {
+                            revoke_machines_on_hub_best_effort(&paths, retired).await;
+                        }
+                    }
                     ensure_online_master(&st).await;
+                    Box::pin(refresh_hub_tunnel_if_configured(&st)).await;
                 });
             });
-            let state_for_revoked = Arc::clone(state);
-            let on_revoked: crate::hub::HubTunnelCallback = Arc::new(move || {
-                let st = Arc::clone(&state_for_revoked);
-                tokio::spawn(async move {
-                    tracing::warn!("hub revoked this machine; zeroizing in-memory master key");
-                    st.lock().await.keys.mark_revoked();
-                });
-            });
-            let handle = crate::hub::spawn_hub_tunnel_worker_with_callbacks(
-                hub_url,
-                hub_token,
-                local_identity,
-                handler,
-                Some(on_connected),
-                Some(on_revoked),
-            );
-            *slot_guard = Some(ActiveHubTunnel { key, handle });
+            match crate::lan::start_lan_service(
+                paths,
+                identity,
+                key,
+                lan_peers,
+                invites,
+                Some(on_peer_discovered),
+                Some(on_sync_merged),
+            )
+            .await
+            {
+                Ok(handle) => {
+                    *slot_guard = Some(handle);
+                }
+                Err(err) => {
+                    tracing::warn!("failed to start LAN discovery/TCP service: {err:#}");
+                }
+            }
         }
         None => {
             if let Some(old) = slot_guard.take() {
-                let _ = old.handle.shutdown().await;
+                old.shutdown().await;
             }
+            lan_peers.clear();
         }
+    }
+}
+
+fn compute_desired_lan_service(
+    paths: &SmPaths,
+    revoked: bool,
+) -> Option<(crate::lan::LanServiceKey, LocalMachineIdentity)> {
+    if revoked {
+        return None;
+    }
+    let sync_cfg = SyncConfig::load(paths).ok()?;
+    if !sync_cfg.lan_enabled {
+        return None;
+    }
+    let identity = LocalMachineIdentity::load_optional(paths).ok().flatten()?;
+    let cluster_key = identity.cluster_key_bytes().ok()?;
+    let key = crate::lan::LanServiceKey {
+        machine_id: identity.machine_id.clone(),
+        machine_name: identity.name.clone(),
+        platform: identity.platform.clone(),
+        cluster_key_fingerprint: sha256_digest(&cluster_key[..]),
+        bind_ip: crate::lan::configured_bind_ip(),
+        discovery_port: crate::lan::configured_discovery_port(),
+    };
+    Some((key, identity))
+}
+
+async fn send_lan_probe_and_wait(state: &Arc<Mutex<DaemonState>>, wait: Duration) {
+    let lan_slot = {
+        let st = state.lock().await;
+        Arc::clone(&st.lan_service)
+    };
+    let sent = {
+        let guard = lan_slot.lock().await;
+        if let Some(active) = guard.as_ref() {
+            active.send_probe().await;
+            true
+        } else {
+            false
+        }
+    };
+    if sent && !wait.is_zero() {
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -799,9 +956,10 @@ pub async fn run_foreground(paths: SmPaths) -> anyhow::Result<()> {
     let _expired_sweep_worker = AbortOnDrop(spawn_expired_sweep_worker(Arc::clone(&state)));
     let _offline_expiry_worker = AbortOnDrop(spawn_offline_expiry_worker(Arc::clone(&state)));
     // Fetch online share from Hub (using hub_token sealed in device_capsule online_slot)
-    // and start the reverse tunnel without requiring any plaintext disk session.
+    // and start Hub reverse tunnel + LAN encrypted discovery/TCP server.
     ensure_online_master(&state).await;
     refresh_hub_tunnel_if_configured(&state).await;
+    refresh_lan_service_if_configured(&state).await;
 
     loop {
         let stream = transport.accept(&mut listener).await?;
@@ -1342,6 +1500,7 @@ async fn handle_method(
         Method::MachineInit => handle_machine_init(state, params).await,
         Method::MachineSet => handle_machine_set(state, params).await,
         Method::MachineDelete => handle_machine_delete(state, params).await,
+        Method::MachineInvite => handle_machine_invite(state, params).await,
         Method::WorkspaceList => handle_workspace_list(state, principal, params).await,
         Method::WorkspaceAdd => handle_workspace_add(state, principal, params).await,
         Method::WorkspaceRemove => handle_workspace_remove(state, principal, params).await,
@@ -1587,9 +1746,9 @@ async fn handle_use_ssh(
             profile_via.as_deref(),
             is_forwarded,
         )?;
-        target_machine.map(|m| (m, st.paths.clone()))
+        target_machine.map(|m| (m, st.paths.clone(), Arc::clone(&st.lan_peers)))
     };
-    if let Some((target_machine, paths)) = via_relay {
+    if let Some((target_machine, paths, lan_peers)) = via_relay {
         let mut forwarded = p.clone();
         forwarded.via = None;
         forwarded.forwarded_via = true;
@@ -1599,6 +1758,7 @@ async fn handle_use_ssh(
             &paths,
             &vault_copy,
             &target_machine,
+            Some(&lan_peers),
             "use.ssh",
             serde_json::to_value(&forwarded).unwrap(),
             timeout_ms,
@@ -2048,14 +2208,21 @@ async fn handle_use_transfer(
                 .check_transfer_local_path(&p.local_path)
                 .map_err(RpcError::policy_denied)?;
             let max_bytes = policy.transfer_max_bytes(principal.to_policy());
-            Some((machine, st.paths.clone(), local_path, max_bytes))
+            Some((
+                machine,
+                st.paths.clone(),
+                Arc::clone(&st.lan_peers),
+                local_path,
+                max_bytes,
+            ))
         } else {
             None
         }
     };
-    if let Some((target_machine, paths, local_path, max_bytes)) = via_relay {
+    if let Some((target_machine, paths, lan_peers, local_path, max_bytes)) = via_relay {
         return handle_use_transfer_via_machine(
             &paths,
+            Some(&lan_peers),
             principal,
             &p,
             &target_machine,
@@ -2417,9 +2584,9 @@ async fn handle_use_http(
             profile_via.as_deref(),
             is_forwarded,
         )?;
-        target_machine.map(|m| (m, st.paths.clone()))
+        target_machine.map(|m| (m, st.paths.clone(), Arc::clone(&st.lan_peers)))
     };
-    if let Some((target_machine, paths)) = via_relay {
+    if let Some((target_machine, paths, lan_peers)) = via_relay {
         let mut forwarded = p.clone();
         forwarded.via = None;
         forwarded.forwarded_via = true;
@@ -2429,6 +2596,7 @@ async fn handle_use_http(
             &paths,
             &vault_copy,
             &target_machine,
+            Some(&lan_peers),
             "use.http",
             serde_json::to_value(&forwarded).unwrap(),
             timeout_ms,
@@ -2779,6 +2947,7 @@ fn resolve_workspace_target(
 
 async fn handle_use_transfer_via_machine(
     paths: &SmPaths,
+    lan_peers: Option<&crate::lan::LanPeerTable>,
     principal: Principal,
     p: &UseTransferParams,
     target_machine: &MachineRecord,
@@ -2817,6 +2986,7 @@ async fn handle_use_transfer_via_machine(
         paths,
         &vault_copy,
         target_machine,
+        lan_peers,
         p.recursive,
         file_name,
         timeout_ms.min(30_000),
@@ -2829,96 +2999,89 @@ async fn handle_use_transfer_via_machine(
         forwarded.via = None;
         forwarded.forwarded_via = true;
 
-        match transport {
-            crate::peer::PeerTransportUsed::HubTunnel => {
-                if p.recursive {
+        if p.recursive {
+            return Err(RpcError::policy_denied(format!(
+                "recursive directory transfer via peer relay is not supported for relay machine '{}'",
+                target_machine.name
+            )));
+        }
+        match p.direction {
+            TransferDirection::Put => {
+                let (bytes, sha256) = crate::peer::upload_stage_file_with_transport(
+                    paths,
+                    &vault_copy,
+                    target_machine,
+                    transport,
+                    &stage,
+                    local_path,
+                    max_bytes,
+                    timeout_ms,
+                )
+                .await?;
+
+                let remote_val = crate::peer::call_remote_rpc_with_transport(
+                    paths,
+                    &vault_copy,
+                    target_machine,
+                    transport,
+                    "use.transfer",
+                    serde_json::to_value(&forwarded).unwrap(),
+                    timeout_ms.saturating_add(10_000),
+                )
+                .await?;
+                let mut res: UseTransferResult = serde_json::from_value(remote_val)
+                    .map_err(|e| RpcError::exec_failed(format!("invalid relay result: {e}")))?;
+                res.bytes = bytes;
+                res.sha256 = Some(sha256);
+                res.duration_ms = started.elapsed().as_millis() as u64;
+                Ok(res)
+            }
+            TransferDirection::Get => {
+                let remote_val = crate::peer::call_remote_rpc_with_transport(
+                    paths,
+                    &vault_copy,
+                    target_machine,
+                    transport,
+                    "use.transfer",
+                    serde_json::to_value(&forwarded).unwrap(),
+                    timeout_ms.saturating_add(10_000),
+                )
+                .await?;
+                let remote_res: UseTransferResult = serde_json::from_value(remote_val)
+                    .map_err(|e| RpcError::exec_failed(format!("invalid relay result: {e}")))?;
+                if remote_res.timed_out || remote_res.exit_code != Some(0) {
+                    return Ok(UseTransferResult {
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        ..remote_res
+                    });
+                }
+                let effective_limit = max_bytes.min(crate::peer::HUB_TRANSFER_STAGE_MAX_BYTES);
+                if remote_res.bytes > effective_limit {
                     return Err(RpcError::policy_denied(format!(
-                        "recursive directory transfer via Hub tunnel is not supported for relay machine '{}'",
-                        target_machine.name
+                        "received transfer size {} exceeds peer relay limit {effective_limit} for relay machine '{}'",
+                        remote_res.bytes, target_machine.name
                     )));
                 }
-                match p.direction {
-                    TransferDirection::Put => {
-                        let (bytes, sha256) = crate::peer::upload_stage_file_via_hub(
-                            paths,
-                            &vault_copy,
-                            target_machine,
-                            &stage,
-                            local_path,
-                            max_bytes,
-                            timeout_ms,
-                        )
-                        .await?;
-
-                        let remote_val = crate::peer::call_remote_rpc_with_transport(
-                            paths,
-                            &vault_copy,
-                            target_machine,
-                            transport,
-                            "use.transfer",
-                            serde_json::to_value(&forwarded).unwrap(),
-                            timeout_ms.saturating_add(10_000),
-                        )
-                        .await?;
-                        let mut res: UseTransferResult = serde_json::from_value(remote_val)
-                            .map_err(|e| {
-                                RpcError::exec_failed(format!("invalid relay result: {e}"))
-                            })?;
-                        res.bytes = bytes;
-                        res.sha256 = Some(sha256);
-                        res.duration_ms = started.elapsed().as_millis() as u64;
-                        Ok(res)
-                    }
-                    TransferDirection::Get => {
-                        let remote_val = crate::peer::call_remote_rpc_with_transport(
-                            paths,
-                            &vault_copy,
-                            target_machine,
-                            transport,
-                            "use.transfer",
-                            serde_json::to_value(&forwarded).unwrap(),
-                            timeout_ms.saturating_add(10_000),
-                        )
-                        .await?;
-                        let remote_res: UseTransferResult = serde_json::from_value(remote_val)
-                            .map_err(|e| {
-                                RpcError::exec_failed(format!("invalid relay result: {e}"))
-                            })?;
-                        if remote_res.timed_out || remote_res.exit_code != Some(0) {
-                            return Ok(UseTransferResult {
-                                duration_ms: started.elapsed().as_millis() as u64,
-                                ..remote_res
-                            });
-                        }
-                        let effective_limit =
-                            max_bytes.min(crate::peer::HUB_TRANSFER_STAGE_MAX_BYTES);
-                        if remote_res.bytes > effective_limit {
-                            return Err(RpcError::policy_denied(format!(
-                                "received transfer size {} exceeds Hub tunnel relay limit {effective_limit} for relay machine '{}'",
-                                remote_res.bytes, target_machine.name
-                            )));
-                        }
-                        let (bytes, sha256) = crate::peer::download_stage_file_via_hub(
-                            paths,
-                            &vault_copy,
-                            target_machine,
-                            &stage,
-                            local_path,
-                            max_bytes,
-                            timeout_ms,
-                        )
-                        .await?;
-                        Ok(UseTransferResult {
-                            exit_code: remote_res.exit_code,
-                            bytes,
-                            sha256: Some(sha256),
-                            stderr_redacted: remote_res.stderr_redacted,
-                            duration_ms: started.elapsed().as_millis() as u64,
-                            timed_out: false,
-                            redacted: remote_res.redacted,
-                        })
-                    }
-                }
+                let (bytes, sha256) = crate::peer::download_stage_file_with_transport(
+                    paths,
+                    &vault_copy,
+                    target_machine,
+                    transport,
+                    &stage,
+                    local_path,
+                    max_bytes,
+                    timeout_ms,
+                )
+                .await?;
+                Ok(UseTransferResult {
+                    exit_code: remote_res.exit_code,
+                    bytes,
+                    sha256: Some(sha256),
+                    stderr_redacted: remote_res.stderr_redacted,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    timed_out: false,
+                    redacted: remote_res.redacted,
+                })
             }
         }
     }
@@ -2974,9 +3137,63 @@ async fn handle_use_transfer_via_machine(
 async fn handle_machine_list(
     state: &Arc<Mutex<DaemonState>>,
 ) -> Result<serde_json::Value, RpcError> {
+    refresh_lan_service_if_configured(state).await;
+
+    let (paths, local, sync_cfg, lan_peers_arc) = {
+        let st = state.lock().await;
+        let local =
+            LocalMachineIdentity::load_optional(&st.paths).map_err(|e| RpcError::from_core(&e))?;
+        let sync_cfg = SyncConfig::load(&st.paths).unwrap_or_default();
+        (st.paths.clone(), local, sync_cfg, Arc::clone(&st.lan_peers))
+    };
+
+    if sync_cfg.lan_enabled && local.is_some() {
+        send_lan_probe_and_wait(state, crate::lan::LAN_PROBE_COLLECT_WAIT).await;
+    }
+
+    let retired_ids: std::collections::HashSet<String> = list_retired_machine_ids(&paths)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+    let lan_map: HashMap<String, crate::lan::LanPeerInfo> = if sync_cfg.lan_enabled {
+        lan_peers_arc
+            .list_active()
+            .into_iter()
+            .filter(|p| !retired_ids.contains(&p.machine_id))
+            .map(|p| (p.machine_id.clone(), p))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    // Best-effort query to Hub online peers (degrades silently if Hub is unreachable/offline).
+    let hub_online_ids: std::collections::HashSet<String> = if sync_cfg.hub.enabled
+        && local.is_some()
+    {
+        if let Some((hub_url, hub_token, _s_dv, id)) = load_online_hub_bootstrap(&paths) {
+            if let Ok(ck) = id.cluster_key_bytes() {
+                let cid = derive_cluster_id(&ck);
+                match tokio::time::timeout(
+                    Duration::from_secs(2),
+                    crate::hub::hub_list_online(&hub_url, &hub_token, &id.machine_id, Some(&cid)),
+                )
+                .await
+                {
+                    Ok(Ok(peers)) => peers.into_iter().map(|p| p.machine_id).collect(),
+                    _ => std::collections::HashSet::new(),
+                }
+            } else {
+                std::collections::HashSet::new()
+            }
+        } else {
+            std::collections::HashSet::new()
+        }
+    } else {
+        std::collections::HashSet::new()
+    };
+
     let mut st = state.lock().await;
-    let local =
-        LocalMachineIdentity::load_optional(&st.paths).map_err(|e| RpcError::from_core(&e))?;
     let local_id = local.as_ref().map(|l| l.machine_id.clone());
     let local_name = local.as_ref().map(|l| l.name.clone());
     let records = MachineStore::new(st.paths.clone())
@@ -2990,6 +3207,24 @@ async fn handle_machine_list(
             let is_local = local_id.as_deref() == Some(r.machine_id.as_str());
             let mut item = MachineListItem::from_record(r, is_local);
             item.description = redact_optional_str(item.description, &known_secrets);
+            if is_local {
+                item.status = "local".to_string();
+            } else {
+                let mut transports = Vec::new();
+                if let Some(info) = lan_map.get(&r.machine_id) {
+                    transports.push("lan".to_string());
+                    item.lan_addr = Some(info.addr.to_string());
+                }
+                if hub_online_ids.contains(&r.machine_id) {
+                    transports.push("hub".to_string());
+                }
+                if transports.is_empty() {
+                    item.status = "offline".to_string();
+                } else {
+                    item.status = "online".to_string();
+                    item.transports = transports;
+                }
+            }
             item
         })
         .collect();
@@ -3043,6 +3278,7 @@ async fn handle_machine_init(
         }
     };
     refresh_hub_tunnel_if_configured(state).await;
+    refresh_lan_service_if_configured(state).await;
     trigger_auto_sync_if_enabled(state).await;
     Ok(serde_json::to_value(res).unwrap())
 }
@@ -3116,6 +3352,7 @@ async fn handle_machine_set(
         saved
     };
     refresh_hub_tunnel_if_configured(state).await;
+    refresh_lan_service_if_configured(state).await;
     trigger_auto_sync_if_enabled(state).await;
     Ok(serde_json::to_value(MachineSetResult { machine: saved }).unwrap())
 }
@@ -3146,6 +3383,171 @@ async fn handle_machine_delete(
     Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
 }
 
+async fn handle_machine_invite(
+    state: &Arc<Mutex<DaemonState>>,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let mut p: MachineInviteParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    if p.ttl_ms == 0 || p.ttl_ms > sm_core::MAX_INVITE_TTL_MS {
+        p.root_password.zeroize();
+        return Err(RpcError::invalid_params(
+            "invite ttl must be between 1ms and 1h",
+        ));
+    }
+
+    let (paths, invites, lan_slot) = {
+        let st = state.lock().await;
+        (
+            st.paths.clone(),
+            Arc::clone(&st.invites),
+            Arc::clone(&st.lan_service),
+        )
+    };
+
+    let local_identity = LocalMachineIdentity::load(&paths).map_err(|e| match e {
+        sm_core::Error::NotFound(_) => RpcError::new(
+            RpcErrorCode::NotInitialized,
+            "local machine identity not initialized; run `sm init` first",
+        ),
+        other => RpcError::from_core(&other),
+    })?;
+    let sync_cfg = SyncConfig::load(&paths).map_err(|e| RpcError::from_core(&e))?;
+    LocalBackoff::check_allowed(&paths).map_err(|e| RpcError::from_core(&e))?;
+
+    // If Hub is online, verify root_password there first to honor server-side lockout.
+    let hub_bootstrap = load_online_hub_bootstrap(&paths);
+    if let Some((ref hub_url, ref hub_token, _, ref id)) = hub_bootstrap {
+        if let Ok(ck) = id.cluster_key_bytes() {
+            let cid = derive_cluster_id(&ck);
+            if let Ok(Err(err)) = tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::hub::hub_verify_root_password(
+                    hub_url,
+                    hub_token,
+                    &id.machine_id,
+                    &cid,
+                    &p.root_password,
+                ),
+            )
+            .await
+            {
+                if matches!(
+                    err.downcast_ref::<crate::hub::HubClientError>(),
+                    Some(crate::hub::HubClientError::AuthFailed(_))
+                ) {
+                    let _ = LocalBackoff::record_failure(&paths);
+                    p.root_password.zeroize();
+                    return Err(RpcError::new(RpcErrorCode::UnlockFailed, err.to_string()));
+                }
+            }
+        }
+    }
+
+    let capsule = DeviceCapsule::load(&paths).map_err(|e| {
+        RpcError::new(
+            RpcErrorCode::UnlockFailed,
+            format!("device_capsule.json unavailable: {e}"),
+        )
+    })?;
+    let k_keychain = DeviceKeystore::get(&capsule.machine_id).map_err(|e| {
+        RpcError::new(
+            RpcErrorCode::UnlockFailed,
+            format!("device key unavailable in local keystore: {e}"),
+        )
+    })?;
+    let em = match capsule.unlock_emergency(&p.root_password, &k_keychain) {
+        Ok(em) => {
+            let _ = LocalBackoff::record_success(&paths);
+            em
+        }
+        Err(_) => {
+            let _ = LocalBackoff::record_failure(&paths);
+            p.root_password.zeroize();
+            return Err(RpcError::new(
+                RpcErrorCode::UnlockFailed,
+                "unlock failed: wrong root password or missing device key",
+            ));
+        }
+    };
+
+    let master = em.master_key().map_err(|e| RpcError::from_core(&e))?;
+    let s_hub = em.s_hub_bytes().map_err(|e| RpcError::from_core(&e))?;
+    let mut s_device_vault = Zeroizing::new([0u8; 32]);
+    for i in 0..32 {
+        s_device_vault[i] = master.as_bytes()[i] ^ s_hub[i];
+    }
+
+    let resolved_hub_url = sync_cfg.hub.url.clone().or_else(|| em.hub_url.clone());
+    let resolved_hub_token = em
+        .hub_token
+        .as_deref()
+        .map(|s| Zeroizing::new(s.to_string()));
+    let root_password_z = Zeroizing::new(std::mem::take(&mut p.root_password));
+    let cluster_key_z = Zeroizing::new(em.cluster_key.clone());
+
+    let info = invites
+        .create(crate::lan::InviteCreateMaterial {
+            root_password: root_password_z,
+            s_hub,
+            s_device_vault,
+            cluster_key: cluster_key_z,
+            hub_url: resolved_hub_url.clone(),
+            hub_token: resolved_hub_token,
+            ttl_ms: p.ttl_ms,
+            lan_enabled: sync_cfg.lan_enabled,
+        })
+        .await;
+
+    refresh_lan_service_if_configured(state).await;
+    if sync_cfg.lan_enabled {
+        let guard = lan_slot.lock().await;
+        if let Some(active) = guard.as_ref() {
+            active.send_invite_announce_now(&info.invite_id).await;
+        }
+    }
+
+    let mut hub_registered = false;
+    if let Some((hub_url, hub_token, _, id)) = hub_bootstrap {
+        if let Ok(ck) = id.cluster_key_bytes() {
+            let cid = derive_cluster_id(&ck);
+            match crate::hub::hub_register_invite(
+                &hub_url,
+                &hub_token,
+                &id.machine_id,
+                &cid,
+                &info.invite_id,
+                p.ttl_ms,
+            )
+            .await
+            {
+                Ok(()) => hub_registered = true,
+                Err(err) => {
+                    tracing::warn!("failed to register invite route on hub: {err:#}");
+                }
+            }
+        }
+    }
+
+    let _ = audit_append(
+        &paths,
+        &AuditEvent::new("human", "machine.invite")
+            .with_host(&local_identity.name)
+            .with_result("ok"),
+    );
+
+    let result = MachineInviteResult {
+        code: info.code.as_str().to_string(),
+        invite_id: info.invite_id,
+        expires_at_unix_secs: info.expires_at_unix_secs,
+        max_attempts: info.max_attempts,
+        lan_enabled: sync_cfg.lan_enabled,
+        hub_registered,
+        hub_url: resolved_hub_url,
+    };
+    Ok(serde_json::to_value(result).unwrap())
+}
+
 // --- workspace.* handlers ---
 
 async fn forward_workspace_if_remote(
@@ -3158,9 +3560,10 @@ async fn forward_workspace_if_remote(
 ) -> Result<Option<serde_json::Value>, RpcError> {
     let remote = {
         let st = state.lock().await;
-        resolve_workspace_target(&st.paths, machine)?.map(|m| (m, st.paths.clone()))
+        resolve_workspace_target(&st.paths, machine)?
+            .map(|m| (m, st.paths.clone(), Arc::clone(&st.lan_peers)))
     };
-    let Some((target_machine, paths)) = remote else {
+    let Some((target_machine, paths, lan_peers)) = remote else {
         return Ok(None);
     };
     let mut forwarded = raw_params.clone();
@@ -3172,6 +3575,7 @@ async fn forward_workspace_if_remote(
         &paths,
         &vault_copy,
         &target_machine,
+        Some(&lan_peers),
         method,
         forwarded,
         timeout_ms,
@@ -3631,6 +4035,7 @@ async fn handle_sync_status(
     state: &Arc<Mutex<DaemonState>>,
 ) -> Result<serde_json::Value, RpcError> {
     refresh_hub_tunnel_if_configured(state).await;
+    refresh_lan_service_if_configured(state).await;
     let (local, config, peer_count) = {
         let st = state.lock().await;
         let local =
@@ -3682,9 +4087,11 @@ async fn execute_sync_run(
     };
     let _sync_guard = sync_run_lock.lock().await;
 
-    let (paths, hub_sync_creds) = {
+    refresh_lan_service_if_configured(state).await;
+
+    let (paths, sync_config, local_identity, lan_peers_arc, hub_sync_creds) = {
         let st = state.lock().await;
-        let _local_identity = LocalMachineIdentity::load(&st.paths).map_err(|e| match e {
+        let local_identity = LocalMachineIdentity::load(&st.paths).map_err(|e| match e {
             sm_core::Error::NotFound(_) => RpcError::invalid_params(
                 "local machine identity not initialized; run `sm machine init` or `sm machine join` first",
             ),
@@ -3692,24 +4099,126 @@ async fn execute_sync_run(
         })?;
         let sync_config = SyncConfig::load(&st.paths).map_err(|e| RpcError::from_core(&e))?;
 
-        if p.peer.is_some() {
-            return Err(RpcError::peer_unreachable(
-                "direct SSH peer sync has been removed; run `sm sync` with Hub (LAN peer sync arrives in a later phase)",
-            ));
-        }
-
-        let hub_creds = if sync_config.hub.enabled {
-            let ctx = crate::peer::resolve_hub_client_context(&st.paths, &st.vault)?
-                .ok_or_else(|| RpcError::invalid_params("hub sync backend is not enabled"))?;
-            Some((ctx.hub_url, ctx.hub_token))
+        let hub_creds = if sync_config.hub.enabled && p.peer.is_none() {
+            crate::peer::resolve_hub_client_context(&st.paths, &st.vault)?
+                .map(|ctx| (ctx.hub_url, ctx.hub_token))
         } else {
             None
         };
 
-        (st.paths.clone(), hub_creds)
+        (
+            st.paths.clone(),
+            sync_config,
+            local_identity,
+            Arc::clone(&st.lan_peers),
+            hub_creds,
+        )
     };
 
     let mut reports: Vec<SyncPeerReport> = Vec::new();
+
+    // LAN encrypted peer discovery + direct E2EE TCP bidirectional ciphertext sync.
+    if sync_config.lan_enabled {
+        send_lan_probe_and_wait(state, crate::lan::LAN_PROBE_COLLECT_WAIT).await;
+        let retired_ids: std::collections::HashSet<String> = list_retired_machine_ids(&paths)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let active_lan_peers: Vec<crate::lan::LanPeerInfo> = lan_peers_arc
+            .list_active()
+            .into_iter()
+            .filter(|peer| {
+                peer.machine_id != local_identity.machine_id
+                    && !retired_ids.contains(&peer.machine_id)
+            })
+            .collect();
+
+        let targets: Vec<crate::lan::LanPeerInfo> = if let Some(ref selector) = p.peer {
+            let trimmed = selector.trim();
+            let store_match_id = MachineStore::new(paths.clone())
+                .get(trimmed)
+                .ok()
+                .map(|r| r.machine_id);
+            let matched: Vec<crate::lan::LanPeerInfo> = active_lan_peers
+                .into_iter()
+                .filter(|peer| {
+                    peer.machine_name == trimmed
+                        || peer.machine_id == trimmed
+                        || store_match_id.as_deref() == Some(peer.machine_id.as_str())
+                })
+                .collect();
+            if matched.is_empty() {
+                return Err(RpcError::peer_unreachable(format!(
+                    "peer '{trimmed}' is not currently reachable on LAN"
+                )));
+            }
+            matched
+        } else {
+            active_lan_peers
+        };
+
+        for peer_info in targets {
+            match crate::peer::sync_exchange_via_lan(&paths, &peer_info, 30_000).await {
+                Ok((local_merged, remote_merged)) => {
+                    let _ = audit_append(
+                        &paths,
+                        &AuditEvent::new(audit_actor, "sync.run")
+                            .with_host(format!("lan:{}", peer_info.machine_name))
+                            .with_result("ok"),
+                    );
+                    reports.push(SyncPeerReport {
+                        backend: "lan".to_string(),
+                        target: peer_info.machine_name.clone(),
+                        ok: true,
+                        error: None,
+                        local_merged: Some(local_merged),
+                        remote_merged: Some(remote_merged),
+                        pulled_peers: Some(1),
+                        pushed: Some(true),
+                        bytes_pushed: None,
+                        pruned_bundles: Vec::new(),
+                    });
+                }
+                Err(err) => {
+                    if err.code == RpcErrorCode::PeerUnreachable {
+                        // Evict stale cached peer entry whose listener is no longer reachable.
+                        lan_peers_arc.remove(&peer_info.machine_id);
+                        if p.peer.is_none() && hub_sync_creds.is_some() {
+                            tracing::debug!(
+                                peer = %peer_info.machine_name,
+                                error = %err,
+                                "skipping unreachable cached LAN peer; Hub sync remains active"
+                            );
+                            continue;
+                        }
+                    }
+                    let _ = audit_append(
+                        &paths,
+                        &AuditEvent::new(audit_actor, "sync.run")
+                            .with_host(format!("lan:{}", peer_info.machine_name))
+                            .with_result("error")
+                            .with_error_code(err.code.as_str()),
+                    );
+                    reports.push(SyncPeerReport {
+                        backend: "lan".to_string(),
+                        target: peer_info.machine_name.clone(),
+                        ok: false,
+                        error: Some(err.to_string()),
+                        local_merged: None,
+                        remote_merged: None,
+                        pulled_peers: None,
+                        pushed: Some(false),
+                        bytes_pushed: None,
+                        pruned_bundles: Vec::new(),
+                    });
+                }
+            }
+        }
+    } else if p.peer.is_some() {
+        return Err(RpcError::peer_unreachable(
+            "LAN peer sync is disabled (`sm sync config lan on` to enable)",
+        ));
+    }
 
     // Zero-trust Hub blind storage sync backend.
     if let Some((hub_url, hub_token)) = hub_sync_creds {
@@ -3768,9 +4277,10 @@ async fn execute_sync_run(
         }
     }
 
-    // Refresh Hub reverse tunnel in case sync pulled new credentials/config.
+    // Refresh Hub reverse tunnel & LAN service in case sync pulled new credentials/config.
     ensure_online_master(state).await;
     refresh_hub_tunnel_if_configured(state).await;
+    refresh_lan_service_if_configured(state).await;
 
     let ok = reports.iter().all(|r| r.ok);
     Ok(SyncRunResult { ok, reports })

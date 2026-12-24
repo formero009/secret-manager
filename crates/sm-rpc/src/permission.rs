@@ -77,6 +77,7 @@ pub fn allowed(principal: Principal, method: Method) -> bool {
         Method::MachineInit
         | Method::MachineSet
         | Method::MachineDelete
+        | Method::MachineInvite
         | Method::WorkspaceAdd
         | Method::WorkspaceRemove => principal == Principal::Human,
     }
@@ -116,6 +117,7 @@ mod tests {
         assert!(!allowed(Principal::Agent, Method::MachineInit));
         assert!(!allowed(Principal::Agent, Method::MachineSet));
         assert!(!allowed(Principal::Agent, Method::MachineDelete));
+        assert!(!allowed(Principal::Agent, Method::MachineInvite));
         assert!(!allowed(Principal::Agent, Method::WorkspaceAdd));
         assert!(!allowed(Principal::Agent, Method::WorkspaceRemove));
     }
@@ -169,6 +171,7 @@ mod tests {
             Method::MachineInit,
             Method::MachineSet,
             Method::MachineDelete,
+            Method::MachineInvite,
             Method::WorkspaceList,
             Method::WorkspaceAdd,
             Method::WorkspaceRemove,
@@ -200,6 +203,7 @@ mod tests {
             Method::MachineInit,
             Method::MachineSet,
             Method::MachineDelete,
+            Method::MachineInvite,
             Method::WorkspaceAdd,
             Method::WorkspaceRemove,
         ] {

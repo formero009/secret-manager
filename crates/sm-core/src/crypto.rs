@@ -154,6 +154,24 @@ impl KdfParams {
         }
     }
 
+    pub fn new_with_salt_b64(salt_b64: String) -> Result<Self> {
+        let _ = SaltString::from_b64(&salt_b64)
+            .map_err(|e| Error::InvalidInput(format!("invalid argon2 salt: {e}")))?;
+        Ok(Self {
+            algorithm: "argon2id".into(),
+            m_kib: ARGON2_M_KIB,
+            t: ARGON2_T,
+            p: ARGON2_P,
+            salt_b64,
+        })
+    }
+
+    pub fn generate_salt_b64() -> String {
+        SaltString::generate(&mut rand::thread_rng())
+            .as_str()
+            .to_string()
+    }
+
     fn argon2(&self) -> Result<Argon2<'static>> {
         let params = Params::new(self.m_kib, self.t, self.p, Some(MASTER_KEY_LEN))
             .map_err(|e| Error::Crypto(format!("argon2 params: {e}")))?;

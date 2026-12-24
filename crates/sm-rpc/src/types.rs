@@ -702,6 +702,19 @@ pub struct MachineListItem {
     pub is_local: bool,
     #[serde(default = "sm_core::default_revision")]
     pub revision: u64,
+    /// Unified online state: `"local"` | `"online"` | `"offline"`.
+    #[serde(default = "default_machine_status")]
+    pub status: String,
+    /// Active transports when online (e.g. `["lan"]`, `["hub"]`, `["lan", "hub"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transports: Vec<String>,
+    /// Non-sensitive LAN socket address metadata when discovered via LAN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_addr: Option<String>,
+}
+
+fn default_machine_status() -> String {
+    "offline".to_string()
 }
 
 impl MachineListItem {
@@ -714,6 +727,9 @@ impl MachineListItem {
             hub_enabled: r.hub_enabled,
             is_local,
             revision: r.revision,
+            status: if is_local { "local" } else { "offline" }.to_string(),
+            transports: Vec::new(),
+            lan_addr: None,
         }
     }
 }
@@ -775,6 +791,32 @@ pub struct MachineSetResult {
 pub struct MachineDeleteParams {
     #[serde(alias = "name")]
     pub selector: String,
+}
+
+/// Parameters for `machine.invite` (human-only; root password is read strictly from `/dev/tty`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineInviteParams {
+    pub root_password: String,
+    /// Invite lifetime in milliseconds (`1..=3_600_000`, default 5m).
+    pub ttl_ms: u64,
+}
+
+impl Drop for MachineInviteParams {
+    fn drop(&mut self) {
+        self.root_password.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineInviteResult {
+    pub code: String,
+    pub invite_id: String,
+    pub expires_at_unix_secs: i64,
+    pub max_attempts: u8,
+    pub lan_enabled: bool,
+    pub hub_registered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_url: Option<String>,
 }
 
 // --- workspace.* (MM2/MM3) ---

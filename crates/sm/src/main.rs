@@ -5,6 +5,7 @@ mod completions;
 mod daemon;
 #[allow(dead_code)]
 mod hub;
+mod lan;
 mod mcp;
 mod migration_cli;
 mod peer;
@@ -19,22 +20,25 @@ use std::process::ExitCode;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use sm_core::platform::private_fs;
 use sm_core::{
-    audit_tail, convert_legacy_v1, decode_cluster_key, derive_cluster_id,
+    audit_tail, convert_legacy_v1, decode_base64, decode_cluster_key, derive_cluster_id,
     export_join_package_with_hub_token, export_package, format_ttl_remaining,
     format_ttl_remaining_rfc3339, generate_cluster_key, import_join_package_with_hub_token,
-    import_package, split_master_key, CapsuleCreateParams, DeviceCapsule, DeviceKeystore, Error,
-    ExportOptions, HubAuthToken, JumpHop, LocalBackoff, LocalMachineIdentity, MachineStore,
-    MasterKey, MasterWrap, Policy, Profile, ProfileAuth, RecoveryKey, SecretKind, SmPaths,
-    SyncConfig, SyncScope, Vault, WorkspaceMode, WorkspaceStore,
+    import_package, install_cluster_vault_from_tar_gz, parse_invite_code, split_master_key,
+    validate_cluster_import_target, validate_machine_name, CapsuleCreateParams,
+    CapsulePrecomputedEmParams, DeviceCapsule, DeviceKeystore, Error, ExportOptions, HubAuthToken,
+    JumpHop, LocalBackoff, LocalMachineIdentity, MachineStore, MasterKey, MasterWrap, Policy,
+    Profile, ProfileAuth, RecoveryKey, SecretKind, SmPaths, SyncConfig, SyncScope, Vault,
+    WorkspaceMode, WorkspaceStore,
 };
 use sm_rpc::{
-    HubOnlineResult, MachineDeleteParams, MachineInitParams, MachineInitResult, MachineListResult,
-    MachineSetParams, MachineSetResult, NameParams, OfflineUnlockParams, OkResult, Principal,
-    ProfileCloneParams, ProfileGetResult, ProfileListResult, ProfileSetParams, ProfileSetResult,
-    SecretDescribeResult, SecretEnvBinding, SecretListResult, SecretSetParams, SecretSetResult,
-    SessionStatusResult, SyncRunParams, SyncRunResult, SyncStatusResult, TransferDirection,
-    UseHttpParams, UseHttpResult, UseRunParams, UseRunResult, UseSshAuth, UseSshParams,
-    UseSshResult, UseTransferParams, UseTransferResult, WorkspaceAddParams, WorkspaceAddResult,
+    HubOnlineResult, MachineDeleteParams, MachineInitParams, MachineInitResult,
+    MachineInviteParams, MachineInviteResult, MachineListResult, MachineSetParams,
+    MachineSetResult, NameParams, OfflineUnlockParams, OkResult, Principal, ProfileCloneParams,
+    ProfileGetResult, ProfileListResult, ProfileSetParams, ProfileSetResult, SecretDescribeResult,
+    SecretEnvBinding, SecretListResult, SecretSetParams, SecretSetResult, SessionStatusResult,
+    SyncRunParams, SyncRunResult, SyncStatusResult, TransferDirection, UseHttpParams,
+    UseHttpResult, UseRunParams, UseRunResult, UseSshAuth, UseSshParams, UseSshResult,
+    UseTransferParams, UseTransferResult, WorkspaceAddParams, WorkspaceAddResult,
     WorkspaceListParams, WorkspaceListResult, WorkspaceRemoveParams,
 };
 use zeroize::Zeroizing;
@@ -684,21 +688,38 @@ enum MachineCmd {
         #[arg(long)]
         include_audit: bool,
     },
-    /// Join an existing cluster via a join package (single-file) or --cluster-key-file
+    /// Create a short-lived one-time pairing code (`sm1-XXXX-XXXX-XXXX`) for onboarding a new machine (TTY required)
+    Invite {
+        /// Pairing code lifetime (e.g. 5m, 10m, 1h; max 1h)
+        #[arg(long, default_value = "5m")]
+        ttl: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Join an existing cluster via --code (one-time pairing code), a join package (.smpkg), or --cluster-key-file
     Join {
         /// Human-friendly name for this machine
         name: String,
         /// Join package (.smpkg from `sm machine export`), or seed package when using --cluster-key-file
+        #[arg(conflicts_with = "code")]
         package: Option<PathBuf>,
+        /// One-time pairing code (`sm1-XXXX-XXXX-XXXX` from `sm machine invite`)
+        #[arg(long, conflicts_with_all = ["package", "cluster_key_file"])]
+        code: Option<String>,
         /// Read the migration key for <PACKAGE> from a private 0600 file
         #[arg(short = 'k', long = "key-file")]
         key_file: Option<PathBuf>,
         /// Private 0600 file containing the shared cluster key (manual split-key join)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "code")]
         cluster_key_file: Option<PathBuf>,
-        /// Enable zero-trust Hub connectivity on this machine
-        #[arg(long)]
-        hub: bool,
+        /// Enable zero-trust Hub connectivity (or supply HUB_URL when joining with --code across networks)
+        #[arg(
+            long = "hub",
+            num_args = 0..=1,
+            default_missing_value = "true",
+            value_name = "HUB_URL"
+        )]
+        hub: Option<String>,
         /// Optional non-secret description for this machine
         #[arg(short = 'd', long = "desc", alias = "description")]
         desc: Option<String>,
@@ -1151,6 +1172,7 @@ fn run() -> anyhow::Result<()> {
                 MachineCmd::Join {
                     name,
                     package,
+                    code,
                     key_file,
                     cluster_key_file,
                     hub,
@@ -1158,13 +1180,20 @@ fn run() -> anyhow::Result<()> {
                     json,
                 },
         } => {
+            let (hub_enabled, hub_url_opt) = match hub.as_deref() {
+                None => (false, None),
+                Some("true") => (true, None),
+                Some(url) => (true, Some(url.to_string())),
+            };
             return run_machine_join(
                 &paths,
                 name,
                 package.as_deref(),
+                code.as_deref(),
                 key_file.as_deref(),
                 cluster_key_file.as_deref(),
-                hub,
+                hub_enabled,
+                hub_url_opt.as_deref(),
                 desc,
                 json,
             );
@@ -2128,12 +2157,23 @@ fn run_machine_join(
     paths: &SmPaths,
     name: String,
     package: Option<&Path>,
+    code: Option<&str>,
     key_file: Option<&Path>,
     cluster_key_file: Option<&Path>,
     hub_enabled: bool,
+    hub_url_arg: Option<&str>,
     desc: Option<String>,
     json: bool,
 ) -> anyhow::Result<()> {
+    if let Some(raw_code) = code {
+        if package.is_some() || cluster_key_file.is_some() {
+            anyhow::bail!(Error::InvalidInput(
+                "--code cannot be combined with <PACKAGE> or --cluster-key-file".into()
+            ));
+        }
+        return run_machine_join_with_code(paths, name, raw_code, hub_url_arg, desc, json);
+    }
+
     if let Some(ck_file) = cluster_key_file {
         let cluster_key = load_cluster_key_for_join(Some(ck_file))?;
         if let Some(pkg_path) = package {
@@ -2176,7 +2216,7 @@ fn run_machine_join(
 
     let Some(pkg_path) = package else {
         anyhow::bail!(Error::InvalidInput(
-            "machine join requires <PACKAGE> (from `sm machine export`) or --cluster-key-file <0600-file>"
+            "machine join requires --code <CODE>, <PACKAGE> (from `sm machine export`), or --cluster-key-file <0600-file>"
                 .into()
         ));
     };
@@ -2237,6 +2277,163 @@ fn run_machine_join(
         println!("Fresh device keystore binding created.");
     }
     Ok(())
+}
+
+fn run_machine_join_with_code(
+    paths: &SmPaths,
+    name: String,
+    raw_code: &str,
+    hub_url_arg: Option<&str>,
+    desc: Option<String>,
+    json: bool,
+) -> anyhow::Result<()> {
+    validate_machine_name(&name)?;
+    let (invite_id, secret_code) = parse_invite_code(raw_code)?;
+    // Pre-validate empty target BEFORE consuming the single-use invite code.
+    validate_cluster_import_target(paths)?;
+
+    let rt = tokio::runtime::Runtime::new()?;
+    let payload = rt.block_on(async {
+        let lan_hit = lan::discover_invite_on_lan(&invite_id, lan::LAN_INVITE_DISCOVER_TIMEOUT)
+            .await;
+        if let Some(peer_addr) = lan_hit {
+            match lan::join_via_lan_tcp(peer_addr, &invite_id, secret_code.as_str()).await {
+                Ok(p) => return Ok(p),
+                Err(lan_err) => {
+                    if let Some(hub_url) = hub_url_arg {
+                        tracing::debug!(
+                            error = %lan_err,
+                            "LAN invite join failed; falling back to Hub relay"
+                        );
+                        return hub::invite_exchange_via_hub(hub_url, &invite_id, secret_code.as_str())
+                            .await;
+                    }
+                    return Err(lan_err);
+                }
+            }
+        }
+        if let Some(hub_url) = hub_url_arg {
+            return hub::invite_exchange_via_hub(hub_url, &invite_id, secret_code.as_str()).await;
+        }
+        anyhow::bail!(
+            "pairing code '{invite_id}' was not found on the local LAN; pass --hub <HUB_URL> to join across networks"
+        )
+    })?;
+    drop(secret_code);
+
+    let s_hub_raw =
+        Zeroizing::new(decode_base64(&payload.s_hub_b64).map_err(|e| anyhow::anyhow!(e))?);
+    let s_dv_raw =
+        Zeroizing::new(decode_base64(&payload.s_device_vault_b64).map_err(|e| anyhow::anyhow!(e))?);
+    let em_pw_raw =
+        Zeroizing::new(decode_base64(&payload.argon_em_out_b64).map_err(|e| anyhow::anyhow!(e))?);
+    if s_hub_raw.len() != 32 || s_dv_raw.len() != 32 || em_pw_raw.len() != 32 {
+        anyhow::bail!("invalid key material length in invite payload");
+    }
+    let mut s_hub = Zeroizing::new([0u8; 32]);
+    let mut s_device_vault = Zeroizing::new([0u8; 32]);
+    let mut em_pw_key = Zeroizing::new([0u8; 32]);
+    s_hub.copy_from_slice(&s_hub_raw);
+    s_device_vault.copy_from_slice(&s_dv_raw);
+    em_pw_key.copy_from_slice(&em_pw_raw);
+    let master = sm_core::combine_master_shares(&s_hub, &s_device_vault);
+    let tar_gz = decode_base64(&payload.vault_files_tar_gz_b64).map_err(|e| anyhow::anyhow!(e))?;
+
+    let identity = LocalMachineIdentity::for_cluster(&name, &payload.cluster_key)?;
+    let effective_hub_url = hub_url_arg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| payload.hub_url.clone());
+    let has_hub = effective_hub_url.is_some() && payload.hub_token.is_some();
+    let sync_cfg = SyncConfig {
+        format_version: sm_core::SYNC_CONFIG_FORMAT_VERSION,
+        auto_sync_on_change: true,
+        lan_enabled: payload.lan_enabled,
+        hub: sm_core::HubSyncConfig {
+            enabled: has_hub,
+            url: effective_hub_url.clone(),
+            auth_token_secret: None,
+        },
+    };
+    let record = identity.to_machine_record(desc, has_hub)?;
+
+    let k_keychain = DeviceKeystore::generate_and_store(&identity.machine_id)?;
+    let capsule_res = DeviceCapsule::create_with_precomputed_em_kdf(CapsulePrecomputedEmParams {
+        machine_id: &identity.machine_id,
+        master: &master,
+        s_hub: &s_hub,
+        s_device_vault: &s_device_vault,
+        cluster_key: &identity.cluster_key,
+        em_kdf: payload.argon_em_kdf.clone(),
+        em_pw_key: &em_pw_key,
+        k_keychain: &k_keychain,
+        hub_token: payload.hub_token.as_deref(),
+        hub_url: effective_hub_url.as_deref(),
+    });
+    let capsule = match capsule_res {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = DeviceKeystore::delete(&identity.machine_id);
+            return Err(e.into());
+        }
+    };
+    if let Err(e) = install_cluster_vault_from_tar_gz(
+        &tar_gz,
+        paths,
+        &identity,
+        &sync_cfg,
+        record.clone(),
+        &capsule,
+    ) {
+        let _ = DeviceKeystore::delete(&identity.machine_id);
+        return Err(e.into());
+    }
+    drop(payload);
+    auth_tokens::ensure_tokens(paths)?;
+
+    // Start/refresh local daemon and immediately sync roster so both sides see each other online.
+    if std::env::var_os("SM_NO_DAEMON").is_none() {
+        let _ = daemon::ensure_daemon_running(paths);
+        if let Ok(token) = auth_tokens::read_human_token(paths) {
+            let sock = paths.socket_path();
+            let _ = rt.block_on(async {
+                let mut client =
+                    rpc_client::RpcClient::connect(&sock, Principal::Human, token.as_str()).await?;
+                let _: SyncRunResult = client.call("sync.run", serde_json::json!({})).await?;
+                Ok::<(), anyhow::Error>(())
+            });
+        }
+    }
+
+    if json {
+        let res = MachineInitResult {
+            machine_id: record.machine_id.clone(),
+            name: record.name.clone(),
+            platform: record.platform.clone(),
+            joined: true,
+        };
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        println!(
+            "machine '{}' joined cluster via pairing code (id={} platform={} hub_enabled={})",
+            record.name, record.machine_id, record.platform, record.hub_enabled
+        );
+        println!("Fresh device keystore binding created.");
+    }
+    Ok(())
+}
+
+fn format_machine_status(m: &sm_rpc::MachineListItem) -> String {
+    if m.is_local || m.status == "local" {
+        "local".to_string()
+    } else if m.status == "online" && !m.transports.is_empty() {
+        format!("online ({})", m.transports.join("+"))
+    } else if m.status.is_empty() {
+        "offline".to_string()
+    } else {
+        m.status.clone()
+    }
 }
 
 fn run_machine_keygen_cluster(key_file: &Path) -> anyhow::Result<()> {
@@ -3380,6 +3577,50 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         );
                     }
                 }
+                MachineCmd::Invite { ttl, json } => {
+                    let ttl_ms = parse_duration_ms(&ttl)
+                        .map_err(|e| Error::InvalidInput(format!("invalid --ttl: {e}")))?;
+                    if ttl_ms == 0 || ttl_ms > sm_core::MAX_INVITE_TTL_MS {
+                        anyhow::bail!(Error::InvalidInput(
+                            "invite --ttl must be between 1s and 1h".into()
+                        ));
+                    }
+                    // Strict physical-terminal prompt: no --password-stdin or env var bypass.
+                    let root_password = tty_prompt::prompt_root_password_tty("Root password: ")?;
+                    let res: MachineInviteResult = client
+                        .call(
+                            "machine.invite",
+                            serde_json::to_value(MachineInviteParams {
+                                root_password: root_password.as_str().to_string(),
+                                ttl_ms,
+                            })?,
+                        )
+                        .await?;
+                    drop(root_password);
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        let ttl_secs = ttl_ms.div_ceil(1000);
+                        println!("Pairing code: {}", res.code);
+                        println!(
+                            "Valid for {}s, max {} failed attempts, single-use (lan={} hub_registered={}).",
+                            ttl_secs, res.max_attempts, res.lan_enabled, res.hub_registered
+                        );
+                        if res.hub_registered {
+                            if let Some(ref hub_url) = res.hub_url {
+                                println!(
+                                    "On the new machine run:\n  sm machine join <name> --code {} --hub {hub_url}",
+                                    res.code
+                                );
+                            }
+                        } else {
+                            println!(
+                                "On the new machine (same LAN) run:\n  sm machine join <name> --code {}",
+                                res.code
+                            );
+                        }
+                    }
+                }
                 MachineCmd::Show { selector, json } => {
                     let res: MachineListResult =
                         client.call("machine.list", serde_json::json!({})).await?;
@@ -3394,6 +3635,13 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         println!("name:        {}", m.name);
                         println!("machine_id:  {}", m.machine_id);
                         println!("platform:    {}", m.platform);
+                        println!("status:      {}", format_machine_status(&m));
+                        if !m.transports.is_empty() {
+                            println!("transports:  {}", m.transports.join(", "));
+                        }
+                        if let Some(ref addr) = m.lan_addr {
+                            println!("lan_addr:    {addr}");
+                        }
                         println!("is_local:    {}", m.is_local);
                         println!("hub_enabled: {}", m.hub_enabled);
                         if let Some(desc) = &m.description {
@@ -3410,16 +3658,15 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         println!("(no managed machines)");
                     } else {
                         println!(
-                            "{:<20} {:<10} {:<6} {:<6} DESCRIPTION",
-                            "NAME", "PLATFORM", "LOCAL", "HUB"
+                            "{:<20} {:<10} {:<18} DESCRIPTION",
+                            "NAME", "PLATFORM", "STATUS"
                         );
                         for m in res.machines {
                             println!(
-                                "{:<20} {:<10} {:<6} {:<6} {}",
+                                "{:<20} {:<10} {:<18} {}",
                                 m.name,
                                 m.platform,
-                                if m.is_local { "yes" } else { "no" },
-                                if m.hub_enabled { "yes" } else { "no" },
+                                format_machine_status(&m),
                                 m.description.as_deref().unwrap_or("-")
                             );
                         }
@@ -3807,6 +4054,9 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     MachineStore::new(paths).remove(&selector)?;
                     println!("removed machine {selector}");
                 }
+            }
+            MachineCmd::Invite { .. } => {
+                anyhow::bail!("sm machine invite requires the daemon; unset SM_NO_DAEMON");
             }
             MachineCmd::Set { .. } => {
                 anyhow::bail!("sm machine set requires the daemon; unset SM_NO_DAEMON");

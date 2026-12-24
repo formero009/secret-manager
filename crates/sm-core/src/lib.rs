@@ -6,6 +6,7 @@ pub mod crypto;
 pub mod error;
 pub mod hub_e2ee;
 pub mod keystore;
+pub mod lan_crypto;
 pub mod machine;
 pub mod migrate;
 pub mod paths;
@@ -21,8 +22,9 @@ pub mod workspace;
 
 pub use audit::{append as audit_append, tail as audit_tail, AuditEvent};
 pub use capsule::{
-    CapsuleCreateParams, DeviceCapsule, EmergencySlot, EmergencySlotPayload, LocalBackoff,
-    OnlineSlot, OnlineSlotPayload, DEVICE_CAPSULE_FORMAT_VERSION,
+    CapsuleCreateParams, CapsulePrecomputedEmParams, DeviceCapsule, EmergencySlot,
+    EmergencySlotPayload, LocalBackoff, OnlineSlot, OnlineSlotPayload,
+    DEVICE_CAPSULE_FORMAT_VERSION,
 };
 pub use crypto::{
     combine_master_shares, split_master_key, DisasterSlot, DisasterSlotPayload, MasterKey,
@@ -39,16 +41,29 @@ pub use hub_e2ee::{
     HUB_REPLAY_CACHE_CAPACITY, MAX_HUB_E2EE_FRAME_BYTES,
 };
 pub use keystore::{DeviceKeystore, DEVICE_KEYSTORE_ENV, DEVICE_KEY_LEN, MACOS_KEYCHAIN_SERVICE};
+pub use lan_crypto::{
+    build_invite_prove_sync, compute_invite_client_proof, compute_invite_server_proof,
+    compute_lan_tcp_client_mac, compute_lan_tcp_server_mac, derive_cluster_id_bytes,
+    derive_invite_keys, derive_lan_tcp_session_keys, generate_invite_code,
+    open_invite_accepted_response, open_invite_payload, open_lan_beacon, open_lan_stream_frame,
+    parse_invite_code, seal_invite_payload, seal_lan_beacon, seal_lan_stream_frame,
+    validate_invite_id, InvitePayload, InviteSessionKeys, InviteWireRequest, InviteWireResponse,
+    LanSessionKeys, INVITE_ID_LEN, INVITE_MAX_ATTEMPTS, INVITE_SECRET_LEN, LAN_BEACON_MAGIC,
+    LAN_CLUSTER_ID_LEN, LAN_INVITE_MAGIC, LAN_NONCE_LEN, LAN_TCP_CLUSTER_MAGIC, LAN_TCP_JOIN_MAGIC,
+    MAX_INVITE_TTL_MS, MAX_JOIN_RESPONSE_BYTES, PAIRING_ALPHABET,
+};
 pub use machine::{
     current_platform, decode_cluster_key, encode_cluster_key, generate_cluster_key,
     validate_machine_id, validate_machine_name, validate_machine_selector, LocalMachineIdentity,
     MachineRecord, MachineStore, CLUSTER_KEY_LEN,
 };
 pub use migrate::{
-    convert_legacy_v1, export_join_package, export_join_package_with_hub_token, export_package,
-    import_join_package, import_join_package_with_hub_token, import_package, ClusterJoinBootstrap,
-    ExportOptions, ExportSummary, ImportSummary, MigrationKey, MigrationWarning,
-    CLUSTER_JOIN_FORMAT_VERSION,
+    convert_legacy_v1, export_cluster_vault_tar_gz, export_join_package,
+    export_join_package_with_hub_token, export_package, import_join_package,
+    import_join_package_with_hub_token, import_package, install_cluster_vault_from_tar_gz,
+    validate_cluster_import_target, ClusterJoinBootstrap, ExportOptions, ExportSummary,
+    ImportSummary, MigrationKey, MigrationWarning, CLUSTER_JOIN_FORMAT_VERSION,
+    MAX_CLUSTER_SNAPSHOT_GZ_BYTES,
 };
 pub use paths::SmPaths;
 pub use platform::{

@@ -5,11 +5,16 @@
 //! options; this module owns all validation and publication ordering.
 
 mod archive;
+mod cluster_snapshot;
 mod envelope;
 mod install;
 pub mod key;
 mod legacy;
 
+pub use cluster_snapshot::{
+    export_cluster_vault_tar_gz, install_cluster_vault_from_tar_gz, validate_cluster_import_target,
+    MAX_CLUSTER_SNAPSHOT_GZ_BYTES,
+};
 pub use key::MigrationKey;
 
 use std::path::{Path, PathBuf};
