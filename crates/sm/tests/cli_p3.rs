@@ -79,7 +79,7 @@ fn setup_unlocked(home: &Path) {
     sm_cmd()
         .env("SM_HOME", home)
         .env("SM_NO_DAEMON", "1")
-        .args(["set", "ssh/key", "--kind", "private_key"])
+        .args(["set", "ssh/key", "--kind", "private-key"])
         .write_stdin(
             "-----BEGIN OPENSSH PRIVATE KEY-----\nFAKE_P3_KEY\n-----END OPENSSH PRIVATE KEY-----\n",
         )
@@ -469,8 +469,8 @@ fn cli_ssh_accepts_serialized_null_script() {
             "password",
             "--secret",
             "ssh/prod",
-            "--timeout-ms",
-            "1000",
+            "--timeout",
+            "1s",
             "--json",
             "--",
             "true",

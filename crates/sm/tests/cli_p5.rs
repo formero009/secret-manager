@@ -260,11 +260,10 @@ fn cli_http_json_roundtrip() {
         .env("SM_HOME", home)
         .args([
             "http",
-            "--method",
-            "GET",
-            "--url",
             &url,
-            "--header",
+            "-X",
+            "GET",
+            "-H",
             "Authorization: Bearer {{secret:api/github}}",
             "--json",
         ])

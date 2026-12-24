@@ -101,8 +101,8 @@ Windows 的 RPC 方法名、JSON schema、principal 权限矩阵与 Unix 完全�
 ### 5.2 CLI 输入
 
 - 交互式 export 默认生成一次性迁移密钥；只有 package 原子安装成功后才在 TTY 完整显示一次。
-- export 可使用 `--migration-key-file <path>` 读取预先安全保存的迁移密钥。
-- import 通过隐藏输入读取迁移密钥，或使用同一 `--migration-key-file`。
+- export 可使用 `-k/--key-file <path>` 读取预先安全保存的迁移密钥。
+- import 通过隐藏输入读取迁移密钥，或使用同一 `-k/--key-file`。
 - `sm migrate keygen <path>` 可原子创建权限合格的 key file，目标已存在时拒绝覆盖。
 - 非 TTY export/import 不得打印或读取普通 stdin 中的 key，必须使用 private key file。
 - 自动化仅允许权限合格的 key file；禁止 `--key <明文>`、环境变量明文和普通 argv 明文。

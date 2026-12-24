@@ -217,28 +217,55 @@ ad-hoc host/user/auth/jumps 与 `use.ssh` 对齐（仍不返回密钥）。
 ## CLI 映射（人用）
 
 ```text
-sm init
-sm unlock | lock | status
-sm set <name> [--kind password|private_key|token]
-sm get <name>
-sm list
-sm rm <name>
+sm init [--password-stdin]
+sm unlock [--password-stdin] | lock | status [--json]
+sm passwd [--password-stdin]
 
-sm profile list|show|set|rm   # SSH / config profiles
-# config 例：
-# sm profile set llm/openai --action config --data '{"base_url":"…","model":"…","api_key":{"$secret":"llm/openai"}}'
-sm run  --with <name>[=ENV] -- <cmd>...
-sm ssh  <profile|--host ...> -- <remote command...>
-sm transfer put|get --profile <name> --local <path> --remote <path> [--recursive]
-sm http --url ... --header "Authorization: Bearer {{secret:api/x}}"
+sm secret set <name> -k password|private-key|token|blob [-d <text>]   # 顶层快捷: sm set
+sm secret get <name>                                                   # 顶层快捷: sm get
+sm secret list|ls [--json]                                             # 顶层快捷: sm list / sm ls
+sm secret describe|info <name> [--json]                                # 顶层快捷: sm describe
+sm secret rm|remove|delete [-y|--yes] <name>                           # 顶层快捷: sm rm
 
-sm daemon start|stop|status
+sm profile list|ls|show|set|clone|rm   # SSH / config profiles（-a/-f/-d/--via）
+sm run -w <name>[=ENV] [-t <duration>] [-C <cwd>] -- <cmd>...
+sm ssh <profile|--host ...> [-t <duration>] [--via <machine>] -- <remote command...>
+sm transfer put [-r] [-p <profile>] [-t <duration>] [--via <machine>] <local> <remote>
+sm transfer get [-r] [-p <profile>] [-t <duration>] [--via <machine>] <remote> <local>
+sm http <url> [-X <method>] [-H "Name: Value"] [-d <body>|--data-stdin] [-t <duration>] [-p <profile>] [--via <machine>]
+
+sm workspace add <path> [-n <alias>] [-m readonly|workspace-dev|full] [-d <text>] [-f]
+sm workspace list|ls|show|rm
+
+sm machine init <name> [--hub] [-d <text>] [--cluster-key-out <file>]
+sm machine export <package.smpkg> [-k <mig-key-file>] [--include-audit]
+sm machine join <name> [package.smpkg] [-k <mig-key-file>] [--cluster-key-file <file>] [--hub]
+sm machine set <name> [--hub|--no-hub] [--host ...] [-d <text>]
+sm machine list|ls|show|rm|keygen|export-key
+
+sm sync [-p <peer>] [--json]
+sm sync status [--json]
+sm sync config [show] [--json]
+sm sync config auto <on|off>
+sm sync config direct [--enable|--disable] [--peers <csv>|--all-peers]
+sm sync config git [--enable|--disable] [--repo <path>] [--remote <url>] [--branch <branch>]
+sm sync config s3 [--enable|--disable] [--endpoint <url>] [--region <r>] [--bucket <b>] [--prefix <p>] [--access-key-secret <ref>] [--secret-key-secret <ref>] [--path-style|--virtual-hosted-style]
+sm sync config hub [--enable|--disable] [--url <url>] [--token-secret <ref>]
+
+sm hub keygen <token-file>
+sm hub run -l <addr> --data-dir <dir> -k <token-file>
+sm hub online [--json]
+
+sm daemon run|start|stop|status
 sm migrate keygen <private-key-file>
-sm migrate export <package.smpkg> [--migration-key-file <path>] [--include-audit]
-sm migrate import <package.smpkg> [--migration-key-file <path>]
-sm migrate convert-v1 <old.tgz> <new.smpkg> [--migration-key-file <path>]
-sm audit
+sm migrate export <package.smpkg> [-k <path>] [--include-audit]
+sm migrate import <package.smpkg> [-k <path>]
+sm migrate convert-v1 <old.tgz> <new.smpkg> [-k <path>] [--include-audit]
+sm audit [-n <limit>] [--json]
+sm completions <bash|zsh|fish|powershell>
 ```
+
+> 说明：CLI 层统一 `kebab-case`（如 `private-key`）与人性化时长（`-t 30s`/`2m`）；底层 Vault 磁盘存储与 JSON-RPC / MCP 协议字段仍保持 `snake_case`（如 `"private_key"`、`"timeout_ms"`）不变。
 
 Agent **不提供** `sm get` 的 RPC 等价物；CLI 若检测为 agent 环境亦应拒绝。
 

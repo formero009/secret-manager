@@ -261,7 +261,7 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
         .success();
     sm_cmd()
         .env("SM_HOME", &home_a)
-        .args(["machine", "init", "--name", "node-a", "--hub-enabled"])
+        .args(["machine", "init", "node-a", "--hub"])
         .assert()
         .success();
     sm_cmd()
@@ -276,11 +276,11 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
         .args([
             "sync",
             "config",
-            "--hub-enabled",
-            "true",
-            "--hub-url",
+            "hub",
+            "--enable",
+            "--url",
             &hub_url,
-            "--hub-auth-token-secret",
+            "--token-secret",
             "hub/token",
         ])
         .output()
@@ -311,22 +311,22 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
         .assert()
         .success();
 
-    // Non-TTY export-join without --migration-key-file must be rejected.
+    // Non-TTY export without --key-file must be rejected.
     sm_cmd()
         .env("SM_HOME", &home_a)
-        .args(["machine", "export-join", join_pkg.to_str().unwrap()])
+        .args(["machine", "export", join_pkg.to_str().unwrap()])
         .assert()
         .failure();
     assert!(!join_pkg.exists());
 
-    // Export single-file join package with --migration-key-file.
+    // Export single-file join package with --key-file.
     sm_cmd()
         .env("SM_HOME", &home_a)
         .args([
             "machine",
-            "export-join",
+            "export",
             join_pkg.to_str().unwrap(),
-            "--migration-key-file",
+            "-k",
             mig_key.to_str().unwrap(),
         ])
         .assert()
@@ -339,13 +339,12 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
         .args([
             "machine",
             "join",
-            join_pkg.to_str().unwrap(),
-            "--name",
             "node-b",
-            "--hub-enabled",
-            "--desc",
+            join_pkg.to_str().unwrap(),
+            "--hub",
+            "-d",
             "Joined via single package",
-            "--migration-key-file",
+            "-k",
             mig_key.to_str().unwrap(),
         ])
         .output()
@@ -499,7 +498,7 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
 
     sm_cmd()
         .env("SM_HOME", &home_a)
-        .args(["sync", "config", "--auto-sync", "false"])
+        .args(["sync", "config", "auto", "off"])
         .assert()
         .success();
     let status_off = sm_cmd()
@@ -579,7 +578,6 @@ fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
         .args([
             "machine",
             "init",
-            "--name",
             "node-a",
             "--cluster-key-out",
             cluster_key_file.to_str().unwrap(),
@@ -594,18 +592,21 @@ fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
         .success();
     sm_cmd()
         .env("SM_HOME", &home_a)
+        .args(["sync", "config", "auto", "off"])
+        .assert()
+        .success();
+    sm_cmd()
+        .env("SM_HOME", &home_a)
         .args([
             "sync",
             "config",
-            "--auto-sync",
-            "false",
-            "--git-enabled",
-            "true",
-            "--git-repo-path",
+            "git",
+            "--enable",
+            "--repo",
             dir.path().join("git-a").to_str().unwrap(),
-            "--git-remote",
+            "--remote",
             bare_repo.to_str().unwrap(),
-            "--git-branch",
+            "--branch",
             "main",
         ])
         .assert()
@@ -634,8 +635,7 @@ fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
         .env("SM_HOME", &home_c)
         .args([
             "machine",
-            "join-init",
-            "--name",
+            "join",
             "node-c",
             "--cluster-key-file",
             cluster_key_file.to_str().unwrap(),
@@ -644,18 +644,21 @@ fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
         .success();
     sm_cmd()
         .env("SM_HOME", &home_c)
+        .args(["sync", "config", "auto", "off"])
+        .assert()
+        .success();
+    sm_cmd()
+        .env("SM_HOME", &home_c)
         .args([
             "sync",
             "config",
-            "--auto-sync",
-            "false",
-            "--git-enabled",
-            "true",
-            "--git-repo-path",
+            "git",
+            "--enable",
+            "--repo",
             dir.path().join("git-c").to_str().unwrap(),
-            "--git-remote",
+            "--remote",
             bare_repo.to_str().unwrap(),
-            "--git-branch",
+            "--branch",
             "main",
         ])
         .assert()

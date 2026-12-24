@@ -79,7 +79,7 @@ fn setup_unlocked(home: &Path) {
     sm_cmd()
         .env("SM_HOME", home)
         .env("SM_NO_DAEMON", "1")
-        .args(["set", "ssh/target", "--kind", "private_key"])
+        .args(["set", "ssh/target", "--kind", "private-key"])
         .write_stdin(
             "-----BEGIN OPENSSH PRIVATE KEY-----\nFAKE_P4_TARGET_KEY\n-----END OPENSSH PRIVATE KEY-----\n",
         )
@@ -88,7 +88,7 @@ fn setup_unlocked(home: &Path) {
     sm_cmd()
         .env("SM_HOME", home)
         .env("SM_NO_DAEMON", "1")
-        .args(["set", "ssh/jump-key", "--kind", "private_key"])
+        .args(["set", "ssh/jump-key", "--kind", "private-key"])
         .write_stdin(
             "-----BEGIN OPENSSH PRIVATE KEY-----\nFAKE_P4_JUMP_KEY\n-----END OPENSSH PRIVATE KEY-----\n",
         )

@@ -146,7 +146,7 @@ PM2-WINDOWS-FIXTURE-KEY
 "@
     $null = Invoke-Sm -Arguments @("set", "ssh/windows-password", "--kind", "password") `
         -InputText ($sshPassword + [Environment]::NewLine)
-    $null = Invoke-Sm -Arguments @("set", "ssh/windows-key", "--kind", "private_key") `
+    $null = Invoke-Sm -Arguments @("set", "ssh/windows-key", "--kind", "private-key") `
         -InputText ($sshPrivateKey + [Environment]::NewLine)
 
     Remove-Item Env:SM_NO_DAEMON -ErrorAction SilentlyContinue
@@ -183,8 +183,8 @@ PM2-WINDOWS-FIXTURE-KEY
     }
 
     $httpOutput = Invoke-Sm -Arguments @(
-        "http", "--url", $httpUrl,
-        "--header", "Authorization: Bearer {{secret:api/windows}}",
+        "http", $httpUrl,
+        "-H", "Authorization: Bearer {{secret:api/windows}}",
         "--json"
     )
     if ($httpOutput -notmatch '"status"\s*:\s*200' -or $httpOutput -notmatch "windows-http-auth-ok") {
@@ -196,11 +196,11 @@ PM2-WINDOWS-FIXTURE-KEY
 
     $null = Invoke-Sm -Arguments @(
         "profile", "set", "win-direct", "--host", "target.fixture", "--port", "22",
-        "--user", "target", "--auth-type", "private_key", "--secret", "ssh/windows-key"
+        "--user", "target", "--auth-type", "private-key", "--secret", "ssh/windows-key"
     )
     $null = Invoke-Sm -Arguments @(
         "profile", "set", "win-jump", "--host", "target.fixture", "--port", "22",
-        "--user", "target", "--auth-type", "private_key", "--secret", "ssh/windows-key",
+        "--user", "target", "--auth-type", "private-key", "--secret", "ssh/windows-key",
         "--jump", "host=jump.fixture,port=22,user=jump,auth-type=password,secret=ssh/windows-password"
     )
 
@@ -221,12 +221,12 @@ PM2-WINDOWS-FIXTURE-KEY
     [IO.File]::WriteAllBytes($putJump, [byte[]](1..128))
 
     $transferDirectOutput = Invoke-Sm -Arguments @(
-        "transfer", "put", "--profile", "win-direct", "--local", $putDirect,
-        "--remote", "fixtures/direct.bin", "--json"
+        "transfer", "put", "-p", "win-direct", $putDirect,
+        "fixtures/direct.bin", "--json"
     )
     $transferJumpOutput = Invoke-Sm -Arguments @(
-        "transfer", "put", "--profile", "win-jump", "--local", $putJump,
-        "--remote", "fixtures/jump.bin", "--json"
+        "transfer", "put", "-p", "win-jump", $putJump,
+        "fixtures/jump.bin", "--json"
     )
     foreach ($transferOutput in @($transferDirectOutput, $transferJumpOutput)) {
         if ($transferOutput -match "pm2-ssh-password-fixture|BEGIN OPENSSH PRIVATE KEY") {
@@ -258,8 +258,8 @@ PM2-WINDOWS-FIXTURE-KEY
     $getDirect = Join-Path $workDir "get-direct.bin"
     [IO.File]::WriteAllText($remoteGet, "WINDOWS_TRANSFER_BODY_SENTINEL")
     $getOutput = Invoke-Sm -Arguments @(
-        "transfer", "get", "--profile", "win-direct", "--local", $getDirect,
-        "--remote", "fixtures/get.bin", "--json"
+        "transfer", "get", "-p", "win-direct", "fixtures/get.bin",
+        $getDirect, "--json"
     )
     if ($getOutput -match "WINDOWS_TRANSFER_BODY_SENTINEL|pm2-ssh-password-fixture|BEGIN OPENSSH PRIVATE KEY") {
         throw "transfer get response contained file or authentication material"

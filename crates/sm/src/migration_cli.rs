@@ -54,9 +54,14 @@ pub fn key_for_import(path: Option<&Path>) -> Result<MigrationKey> {
 }
 
 pub fn vault_credential() -> anyhow::Result<Zeroizing<String>> {
+    if let Ok(env_pw) = std::env::var("SM_PASSWORD") {
+        if !env_pw.is_empty() {
+            return Ok(Zeroizing::new(env_pw));
+        }
+    }
     if !interactive_terminal() {
         anyhow::bail!(Error::InvalidInput(
-            "convert-v1 requires a TTY for the original vault password or recovery key".into()
+            "convert-v1 requires SM_PASSWORD or a TTY for the original vault password or recovery key".into()
         ));
     }
     Ok(Zeroizing::new(rpassword::prompt_password(

@@ -314,7 +314,7 @@ fn bootstrap_two_cli_nodes(
             "migrate",
             "export",
             seed_pkg.to_str().unwrap(),
-            "--migration-key-file",
+            "--key-file",
             mig_key.to_str().unwrap(),
         ])
         .assert()
@@ -330,13 +330,12 @@ fn bootstrap_two_cli_nodes(
     let mut init_args = vec![
         "machine",
         "init",
-        "--name",
         "node-a",
         "--cluster-key-out",
         cluster_key.to_str().unwrap(),
     ];
     if hub_enabled {
-        init_args.push("--hub-enabled");
+        init_args.push("--hub");
     }
     sm_cmd()
         .env("SM_HOME", &home_a)
@@ -346,18 +345,16 @@ fn bootstrap_two_cli_nodes(
 
     let mut join_args = vec![
         "machine",
-        "join-init",
-        "--name",
+        "join",
         "node-b",
+        seed_pkg.to_str().unwrap(),
         "--cluster-key-file",
         cluster_key.to_str().unwrap(),
-        "--migrate-package",
-        seed_pkg.to_str().unwrap(),
-        "--migration-key-file",
+        "--key-file",
         mig_key.to_str().unwrap(),
     ];
     if hub_enabled {
-        join_args.push("--hub-enabled");
+        join_args.push("--hub");
     }
     sm_cmd()
         .env("SM_HOME", &home_b)
@@ -800,18 +797,21 @@ fn cli_sync_git_and_mock_s3_end_to_end() {
     for (home, repo) in [(&home_a, &repo_a), (&home_b, &repo_b)] {
         sm_cmd()
             .env("SM_HOME", home)
+            .args(["sync", "config", "auto", "off"])
+            .assert()
+            .success();
+        sm_cmd()
+            .env("SM_HOME", home)
             .args([
                 "sync",
                 "config",
-                "--auto-sync",
-                "false",
-                "--git-enabled",
-                "true",
-                "--git-repo-path",
+                "git",
+                "--enable",
+                "--repo",
                 repo.to_str().unwrap(),
-                "--git-remote",
+                "--remote",
                 bare_repo.to_str().unwrap(),
-                "--git-branch",
+                "--branch",
                 "main",
             ])
             .assert()
@@ -948,27 +948,29 @@ fn cli_sync_git_and_mock_s3_end_to_end() {
             .success();
         sm_cmd()
             .env("SM_HOME", home)
+            .args(["sync", "config", "git", "--disable"])
+            .assert()
+            .success();
+        sm_cmd()
+            .env("SM_HOME", home)
             .args([
                 "sync",
                 "config",
-                "--git-enabled",
-                "false",
-                "--s3-enabled",
-                "true",
-                "--s3-endpoint",
+                "s3",
+                "--enable",
+                "--endpoint",
                 &mock_s3.endpoint,
-                "--s3-region",
+                "--region",
                 "us-east-1",
-                "--s3-bucket",
+                "--bucket",
                 "sm-sync-bucket",
-                "--s3-prefix",
+                "--prefix",
                 "team-prod",
-                "--s3-access-key-secret",
+                "--access-key-secret",
                 "s3/ak",
-                "--s3-secret-key-secret",
+                "--secret-key-secret",
                 "s3/sk",
-                "--s3-path-style",
-                "true",
+                "--path-style",
             ])
             .assert()
             .success();
@@ -1124,7 +1126,7 @@ fn cli_sync_git_and_mock_s3_end_to_end() {
     // === Part 3: Combined Git + S3 sync reports both backends cleanly ===
     sm_cmd()
         .env("SM_HOME", &home_a)
-        .args(["sync", "config", "--git-enabled", "true"])
+        .args(["sync", "config", "git", "--enable"])
         .assert()
         .success();
     let multi_out = sm_cmd()
@@ -1257,11 +1259,11 @@ esac
             .args([
                 "sync",
                 "config",
-                "--hub-enabled",
-                "true",
-                "--hub-url",
+                "hub",
+                "--enable",
+                "--url",
                 &hub_url,
-                "--hub-auth-token-secret",
+                "--token-secret",
                 "hub/token",
             ])
             .assert()
@@ -1513,11 +1515,11 @@ esac
             "workspace",
             "add",
             ws_b.to_str().unwrap(),
-            "--name",
+            "-n",
             "repo-b",
-            "--mode",
+            "-m",
             "workspace-dev",
-            "--desc",
+            "-d",
             "Private NAT workspace on node-b",
         ])
         .assert()
@@ -1679,9 +1681,7 @@ esac
             "put",
             "-p",
             "ext-hub-target",
-            "--local",
             upload_file.to_str().unwrap(),
-            "--remote",
             "srv/uploaded-via-hub.bin",
             "--json",
         ])
@@ -1713,10 +1713,8 @@ esac
             "get",
             "-p",
             "ext-hub-target",
-            "--local",
-            download_file.to_str().unwrap(),
-            "--remote",
             "srv/remote-from-ext.txt",
+            download_file.to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -1750,13 +1748,11 @@ esac
         .args([
             "transfer",
             "put",
+            "-r",
             "-p",
             "ext-hub-target",
-            "--local",
             rec_dir.to_str().unwrap(),
-            "--remote",
             "srv/rec",
-            "--recursive",
         ])
         .output()
         .unwrap();

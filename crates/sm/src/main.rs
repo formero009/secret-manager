@@ -1,6 +1,7 @@
 //! `sm` CLI — vault + daemon/RPC client + use.run.
 
 mod auth_tokens;
+mod completions;
 mod daemon;
 #[allow(dead_code)]
 mod hub;
@@ -10,11 +11,11 @@ mod peer;
 mod platform;
 mod rpc_client;
 
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use sm_core::platform::private_fs;
 use sm_core::{
     audit_tail, convert_legacy_v1, decode_cluster_key, export_join_package, export_package,
@@ -50,13 +51,15 @@ struct Cli {
 enum Commands {
     /// Initialize a new vault under $SM_HOME or ~/.sm
     Init {
-        #[arg(long, env = "SM_PASSWORD")]
-        password: Option<String>,
+        /// Read vault password from stdin (first line)
+        #[arg(long)]
+        password_stdin: bool,
     },
     /// Unlock vault with password or recovery key
     Unlock {
-        #[arg(long, env = "SM_PASSWORD")]
-        password: Option<String>,
+        /// Read vault password or recovery key from stdin (first line)
+        #[arg(long)]
+        password_stdin: bool,
     },
     /// Lock vault (clear session)
     Lock,
@@ -65,34 +68,39 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Manage secrets (symmetric group matching top-level set/get/list/describe/rm)
+    Secret {
+        #[command(subcommand)]
+        cmd: SecretCmd,
+    },
     /// Store or update a secret (value from stdin or prompt; never argv)
-    Set {
-        name: String,
-        #[arg(long, value_enum)]
-        kind: KindArg,
-        /// Optional non-secret description (never store plaintext credentials here)
-        #[arg(long = "desc", alias = "description")]
-        desc: Option<String>,
-    },
+    Set(SecretSetArgs),
     /// Get secret plaintext (human only)
-    Get { name: String },
+    Get(SecretGetArgs),
     /// List secret metadata (no values)
-    List {
-        #[arg(long)]
-        json: bool,
-    },
+    #[command(visible_alias = "ls")]
+    List(SecretListArgs),
+    /// Describe one secret's metadata and description (no value)
+    #[command(visible_alias = "info")]
+    Describe(SecretDescribeArgs),
     /// Remove a secret
-    Rm { name: String },
+    #[command(visible_aliases = ["remove", "delete"])]
+    Rm(RemoveNameArgs),
     /// Run a command with secrets injected as environment variables
     Run {
         /// Secret bindings: NAME or NAME=ENV_VAR (ENV defaults from last path segment uppercased)
-        #[arg(long = "with", value_name = "NAME[=ENV]")]
+        #[arg(short = 'w', long = "with", value_name = "NAME[=ENV]")]
         with_secrets: Vec<String>,
-        /// Timeout milliseconds (default 60000)
-        #[arg(long)]
+        /// Timeout duration (e.g. 500ms, 30s, 2m, 1h; default 60s)
+        #[arg(
+            short = 't',
+            long = "timeout",
+            value_name = "DURATION",
+            value_parser = parse_duration_ms
+        )]
         timeout_ms: Option<u64>,
         /// Working directory
-        #[arg(long)]
+        #[arg(short = 'C', long)]
         cwd: Option<String>,
         /// Emit JSON result
         #[arg(long)]
@@ -101,14 +109,14 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         cmd: Vec<String>,
     },
-    /// Manage SSH/HTTP profiles (no plaintext secrets)
+    /// Manage SSH/HTTP/config profiles (no plaintext secrets)
     Profile {
         #[command(subcommand)]
         cmd: ProfileCmd,
     },
     /// Run a remote command over SSH (profile or ad-hoc)
     Ssh {
-        /// Saved profile name (positional or --profile)
+        /// Saved profile name (positional or -p/--profile)
         #[arg(value_name = "PROFILE")]
         profile_pos: Option<String>,
         /// Saved profile name (flag form)
@@ -123,14 +131,19 @@ enum Commands {
         /// Ad-hoc user
         #[arg(long)]
         user: Option<String>,
-        /// Auth type for ad-hoc: password | private_key
+        /// Auth type for ad-hoc: password | private-key
         #[arg(long, value_enum)]
         auth_type: Option<AuthTypeArg>,
         /// Secret name for ad-hoc auth
         #[arg(long)]
         secret: Option<String>,
-        /// Timeout milliseconds (default 120000)
-        #[arg(long)]
+        /// Timeout duration (e.g. 500ms, 30s, 2m, 1h; default 2m)
+        #[arg(
+            short = 't',
+            long = "timeout",
+            value_name = "DURATION",
+            value_parser = parse_duration_ms
+        )]
         timeout_ms: Option<u64>,
         /// Optional managed machine name or ID to relay this SSH command through
         #[arg(long)]
@@ -142,22 +155,29 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
-    /// HTTP request with server-side secret template expansion
+    /// HTTP request with server-side secret template expansion (curl-style)
     Http {
-        /// HTTP method (default GET)
-        #[arg(long, default_value = "GET")]
-        method: String,
-        /// Request URL (may contain {{secret:name}} placeholders)
-        #[arg(long)]
+        /// Request URL (may contain {{secret:name}} placeholders in path/query)
         url: String,
+        /// HTTP method (default POST if -d/--data-stdin is given, otherwise GET)
+        #[arg(short = 'X', long = "method")]
+        method: Option<String>,
         /// Header `Name: Value` (repeatable); value may contain {{secret:name}}
-        #[arg(long = "header", value_name = "Name: Value")]
+        #[arg(short = 'H', long = "header", value_name = "Name: Value")]
         headers: Vec<String>,
         /// Request body string
-        #[arg(long)]
-        body: Option<String>,
-        /// Timeout milliseconds (default from policy, usually 30000)
-        #[arg(long)]
+        #[arg(short = 'd', long = "data", conflicts_with = "data_stdin")]
+        data: Option<String>,
+        /// Read request body from stdin
+        #[arg(long = "data-stdin", conflicts_with = "data")]
+        data_stdin: bool,
+        /// Timeout duration (e.g. 500ms, 30s, 2m, 1h; default from policy, usually 30s)
+        #[arg(
+            short = 't',
+            long = "timeout",
+            value_name = "DURATION",
+            value_parser = parse_duration_ms
+        )]
         timeout_ms: Option<u64>,
         /// Optional profile name (host allowlist)
         #[arg(long, short = 'p')]
@@ -169,47 +189,10 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Transfer files over SSH using a saved profile or ad-hoc authentication
+    /// Transfer files over SSH (scp-style: source then destination)
     Transfer {
-        /// Direction: put (local to remote) or get (remote to local)
-        #[arg(value_enum)]
-        direction: TransferDirectionArg,
-        /// Saved SSH profile name
-        #[arg(long, short = 'p')]
-        profile: Option<String>,
-        /// Ad-hoc host when no profile is supplied
-        #[arg(long)]
-        host: Option<String>,
-        /// Ad-hoc SSH port (default 22)
-        #[arg(long)]
-        port: Option<u16>,
-        /// Ad-hoc SSH user
-        #[arg(long)]
-        user: Option<String>,
-        /// Ad-hoc auth type: password | private_key
-        #[arg(long, value_enum)]
-        auth_type: Option<AuthTypeArg>,
-        /// Secret name for ad-hoc authentication
-        #[arg(long)]
-        secret: Option<String>,
-        /// Daemon-visible local source (put) or destination (get) path
-        #[arg(long)]
-        local: String,
-        /// Remote source (get) or destination (put) path
-        #[arg(long)]
-        remote: String,
-        /// Copy directories recursively
-        #[arg(long)]
-        recursive: bool,
-        /// Timeout milliseconds (default 120000)
-        #[arg(long)]
-        timeout_ms: Option<u64>,
-        /// Optional managed machine name or ID to relay this file transfer through
-        #[arg(long)]
-        via: Option<String>,
-        /// Emit JSON result
-        #[arg(long)]
-        json: bool,
+        #[command(subcommand)]
+        cmd: TransferCmd,
     },
     /// Manage local authorized code workspaces (human only for mutations)
     Workspace {
@@ -224,7 +207,7 @@ enum Commands {
     /// Synchronize encrypted vault state across managed machines
     Sync {
         /// Optional peer machine name or ID for direct sync
-        #[arg(long)]
+        #[arg(short = 'p', long)]
         peer: Option<String>,
         /// Emit JSON result
         #[arg(long)]
@@ -252,12 +235,9 @@ enum Commands {
     },
     /// Change vault password (keeps recovery-key slot)
     Passwd {
-        /// Current password (or SM_PASSWORD / prompt)
-        #[arg(long, env = "SM_PASSWORD")]
-        password: Option<String>,
-        /// New password (or prompt)
+        /// Read current password (line 1) and new password (line 2) from stdin
         #[arg(long)]
-        new_password: Option<String>,
+        password_stdin: bool,
     },
     /// Show recent audit log lines (metadata only; no secret plaintext)
     Audit {
@@ -268,8 +248,142 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Generate shell completion scripts
+    Completions {
+        /// Target shell
+        #[arg(value_enum)]
+        shell: completions::ShellArg,
+    },
     /// MCP stdio server (agent principal adapter; no secret_get)
     Mcp,
+}
+
+#[derive(Args, Debug)]
+struct SecretSetArgs {
+    /// Secret name (e.g. ssh/prod, api/github)
+    name: String,
+    /// Secret kind: password | private-key | token | blob
+    #[arg(short = 'k', long, value_enum)]
+    kind: KindArg,
+    /// Optional non-secret description (never store plaintext credentials here)
+    #[arg(short = 'd', long = "desc", alias = "description")]
+    desc: Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct SecretGetArgs {
+    /// Secret name
+    name: String,
+}
+
+#[derive(Args, Debug)]
+struct SecretListArgs {
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct SecretDescribeArgs {
+    /// Secret name
+    name: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct RemoveNameArgs {
+    /// Item name to remove
+    name: String,
+    /// Skip interactive confirmation prompt
+    #[arg(short = 'y', long)]
+    yes: bool,
+}
+
+#[derive(Args, Debug)]
+struct RemoveSelectorArgs {
+    /// Machine name or ID to remove
+    selector: String,
+    /// Skip interactive confirmation prompt
+    #[arg(short = 'y', long)]
+    yes: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum SecretCmd {
+    /// Store or update a secret (value from stdin or prompt; never argv)
+    Set(SecretSetArgs),
+    /// Get secret plaintext (human only)
+    Get(SecretGetArgs),
+    /// List secret metadata (no values)
+    #[command(visible_alias = "ls")]
+    List(SecretListArgs),
+    /// Describe one secret's metadata and description (no value)
+    #[command(visible_alias = "info")]
+    Describe(SecretDescribeArgs),
+    /// Remove a secret
+    #[command(visible_aliases = ["remove", "delete"])]
+    Rm(RemoveNameArgs),
+}
+
+#[derive(Args, Debug)]
+struct TransferCommonArgs {
+    /// Copy directories recursively
+    #[arg(short = 'r', long)]
+    recursive: bool,
+    /// Saved SSH profile name
+    #[arg(long, short = 'p')]
+    profile: Option<String>,
+    /// Ad-hoc host when no profile is supplied
+    #[arg(long)]
+    host: Option<String>,
+    /// Ad-hoc SSH port (default 22)
+    #[arg(long)]
+    port: Option<u16>,
+    /// Ad-hoc SSH user
+    #[arg(long)]
+    user: Option<String>,
+    /// Ad-hoc auth type: password | private-key
+    #[arg(long, value_enum)]
+    auth_type: Option<AuthTypeArg>,
+    /// Secret name for ad-hoc authentication
+    #[arg(long)]
+    secret: Option<String>,
+    /// Timeout duration (e.g. 500ms, 30s, 2m, 1h; default 2m)
+    #[arg(
+        short = 't',
+        long = "timeout",
+        value_name = "DURATION",
+        value_parser = parse_duration_ms
+    )]
+    timeout_ms: Option<u64>,
+    /// Optional managed machine name or ID to relay this file transfer through
+    #[arg(long)]
+    via: Option<String>,
+    /// Emit JSON result
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum TransferCmd {
+    /// Upload local path to remote path (`put [OPTIONS] <LOCAL> <REMOTE>`)
+    Put {
+        #[command(flatten)]
+        common: TransferCommonArgs,
+        /// Daemon-visible local source path
+        local: String,
+        /// Remote destination path
+        remote: String,
+    },
+    /// Download remote path to local path (`get [OPTIONS] <REMOTE> <LOCAL>`)
+    Get {
+        #[command(flatten)]
+        common: TransferCommonArgs,
+        /// Remote source path
+        remote: String,
+        /// Daemon-visible local destination path
+        local: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -277,15 +391,15 @@ enum MigrateCmd {
     /// Create a package-v2 migration key file
     Keygen {
         /// Destination key file (created once, never overwritten)
-        path: std::path::PathBuf,
+        path: PathBuf,
     },
     /// Pack vault + config into an authenticated .smpkg (excludes runtime/)
     Export {
         /// Destination package path (e.g. backup.smpkg)
-        path: std::path::PathBuf,
-        /// Read the migration key from a private file
-        #[arg(long)]
-        migration_key_file: Option<std::path::PathBuf>,
+        path: PathBuf,
+        /// Read the migration key from a private 0600 file
+        #[arg(short = 'k', long = "key-file")]
+        key_file: Option<PathBuf>,
         /// Include audit metadata in the encrypted payload
         #[arg(long)]
         include_audit: bool,
@@ -293,20 +407,20 @@ enum MigrateCmd {
     /// Import a package-v2 into empty $SM_HOME (then unlock)
     Import {
         /// Source package path
-        path: std::path::PathBuf,
-        /// Read the migration key from a private file
-        #[arg(long)]
-        migration_key_file: Option<std::path::PathBuf>,
+        path: PathBuf,
+        /// Read the migration key from a private 0600 file
+        #[arg(short = 'k', long = "key-file")]
+        key_file: Option<PathBuf>,
     },
     /// Convert a trusted legacy v1 tar.gz into a new package-v2
     ConvertV1 {
         /// Source legacy v1 tar.gz
-        source: std::path::PathBuf,
+        source: PathBuf,
         /// Destination package-v2 path
-        destination: std::path::PathBuf,
-        /// Read the new migration key from a private file
-        #[arg(long)]
-        migration_key_file: Option<std::path::PathBuf>,
+        destination: PathBuf,
+        /// Read the new migration key from a private 0600 file
+        #[arg(short = 'k', long = "key-file")]
+        key_file: Option<PathBuf>,
         /// Include legacy audit metadata in the encrypted payload
         #[arg(long)]
         include_audit: bool,
@@ -316,8 +430,9 @@ enum MigrateCmd {
 #[derive(Subcommand, Debug)]
 enum ProfileCmd {
     /// List profiles
+    #[command(visible_alias = "ls")]
     List {
-        #[arg(long)]
+        #[arg(short = 'a', long)]
         action: Option<String>,
         #[arg(long)]
         json: bool,
@@ -328,12 +443,12 @@ enum ProfileCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Create or update a profile from flags or --file JSON
+    /// Create or update a profile from flags or -f/--file JSON
     Set {
-        /// Profile name (required unless present in --file)
+        /// Profile name (required unless present in -f/--file)
         name: Option<String>,
         /// Profile action: ssh (default) | config
-        #[arg(long)]
+        #[arg(short = 'a', long)]
         action: Option<String>,
         #[arg(long)]
         host: Option<String>,
@@ -341,26 +456,26 @@ enum ProfileCmd {
         port: u16,
         #[arg(long)]
         user: Option<String>,
-        /// password | private_key
+        /// password | private-key
         #[arg(long, value_enum)]
         auth_type: Option<AuthTypeArg>,
         /// Secret ref name
         #[arg(long)]
         secret: Option<String>,
         /// JSON file with full profile input (SSH or config)
-        #[arg(long)]
+        #[arg(short = 'f', long)]
         file: Option<String>,
-        /// Inline JSON for config profile `data` (requires --action config)
+        /// Inline JSON for config profile `data` (requires -a config)
         #[arg(long)]
         data: Option<String>,
-        /// Jump host: "host=H,port=P,user=U,auth-type=T,secret=S" (repeatable)
+        /// Jump host: "host=H,port=P,user=U,auth-type=password|private-key,secret=S" (repeatable)
         #[arg(long = "jump")]
         jumps: Vec<String>,
         /// Comma-separated labels for config profiles
         #[arg(long)]
         labels: Option<String>,
         /// Optional non-secret description (never store plaintext credentials here)
-        #[arg(long = "desc", alias = "description")]
+        #[arg(short = 'd', long = "desc", alias = "description")]
         desc: Option<String>,
         /// Optional default managed machine to relay requests through
         #[arg(long = "via", alias = "via-machine")]
@@ -387,7 +502,8 @@ enum ProfileCmd {
         json: bool,
     },
     /// Delete a profile
-    Rm { name: String },
+    #[command(visible_aliases = ["remove", "delete"])]
+    Rm(RemoveNameArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -427,30 +543,42 @@ enum WorkspaceCmd {
         /// Local directory path to authorize
         path: PathBuf,
         /// Workspace alias (defaults to directory basename)
-        #[arg(long)]
+        #[arg(short = 'n', long)]
         name: Option<String>,
         /// Sandbox tier: readonly | workspace-dev | full
-        #[arg(long, value_enum, default_value_t = WorkspaceModeArg::WorkspaceDev)]
+        #[arg(short = 'm', long, value_enum, default_value_t = WorkspaceModeArg::WorkspaceDev)]
         mode: WorkspaceModeArg,
         /// Optional non-secret description
-        #[arg(long = "desc", alias = "description")]
+        #[arg(short = 'd', long = "desc", alias = "description")]
         desc: Option<String>,
-        /// Update existing workspace if name already exists
+        /// Overwrite existing workspace if name already exists
+        #[arg(short = 'f', long)]
+        force: bool,
         #[arg(long)]
-        overwrite: bool,
+        json: bool,
+    },
+    /// Show details of a single authorized workspace
+    Show {
+        /// Workspace name
+        name: String,
+        /// Optional managed machine name or ID
+        #[arg(short = 'M', long)]
+        machine: Option<String>,
         #[arg(long)]
         json: bool,
     },
     /// List authorized workspaces (local or on a remote managed machine)
+    #[command(visible_alias = "ls")]
     List {
         /// Optional managed machine name or ID
-        #[arg(long)]
+        #[arg(short = 'M', long)]
         machine: Option<String>,
         #[arg(long)]
         json: bool,
     },
     /// Remove an authorized local workspace
-    Rm { name: String },
+    #[command(visible_aliases = ["remove", "delete"])]
+    Rm(RemoveNameArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -458,7 +586,6 @@ enum MachineCmd {
     /// Initialize this host as a new managed machine cluster
     Init {
         /// Human-friendly name for this machine
-        #[arg(long)]
         name: String,
         /// Optional reachable SSH host for peers to contact this machine
         #[arg(long)]
@@ -467,6 +594,7 @@ enum MachineCmd {
         port: u16,
         #[arg(long)]
         user: Option<String>,
+        /// password | private-key
         #[arg(long, value_enum)]
         auth_type: Option<AuthTypeArg>,
         #[arg(long)]
@@ -475,9 +603,11 @@ enum MachineCmd {
         jumps: Vec<String>,
         #[arg(long)]
         remote_sm_bin: Option<String>,
+        /// Enable zero-trust Hub connectivity on this machine
         #[arg(long)]
-        hub_enabled: bool,
-        #[arg(long = "desc", alias = "description")]
+        hub: bool,
+        /// Optional non-secret description
+        #[arg(short = 'd', long = "desc", alias = "description")]
         desc: Option<String>,
         /// Optionally write the newly generated cluster key to a 0600 file
         #[arg(long)]
@@ -486,65 +616,35 @@ enum MachineCmd {
         json: bool,
     },
     /// Export a single-file encrypted cluster join package (.smpkg) for onboarding a new machine
-    ExportJoin {
+    Export {
         /// Destination join package path (e.g. join.smpkg)
-        dest: PathBuf,
+        package: PathBuf,
         /// Read the migration key from a private 0600 file
-        #[arg(long)]
-        migration_key_file: Option<PathBuf>,
+        #[arg(short = 'k', long = "key-file")]
+        key_file: Option<PathBuf>,
         /// Include audit metadata in the encrypted payload
         #[arg(long)]
         include_audit: bool,
     },
-    /// Join an existing cluster from a single-file package created by `sm machine export-join`
+    /// Join an existing cluster via a join package (single-file) or --cluster-key-file
     Join {
-        /// Source join package path (.smpkg)
-        package: PathBuf,
         /// Human-friendly name for this machine
-        #[arg(long)]
         name: String,
-        /// Enable zero-trust Hub connectivity on this machine
-        #[arg(long)]
-        hub_enabled: bool,
-        /// Optional non-secret description for this machine
-        #[arg(long = "desc", alias = "description")]
-        desc: Option<String>,
-        /// Read the migration key from a private 0600 file
-        #[arg(long)]
-        migration_key_file: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Generate a standalone 256-bit cluster key file (0600, never overwrites)
-    KeygenCluster {
-        /// Destination key file path
-        key_file: PathBuf,
-    },
-    /// Export this machine's existing cluster key to a private 0600 file
-    ExportClusterKey {
-        /// Destination key file path
-        key_file: PathBuf,
-    },
-    /// Join an existing cluster using a private cluster key file (never argv plaintext)
-    JoinInit {
-        /// Human-friendly name for this machine
-        #[arg(long)]
-        name: String,
-        /// Private 0600 file containing the shared cluster key (or interactive hidden prompt)
+        /// Join package (.smpkg from `sm machine export`), or seed package when using --cluster-key-file
+        package: Option<PathBuf>,
+        /// Read the migration key for <PACKAGE> from a private 0600 file
+        #[arg(short = 'k', long = "key-file")]
+        key_file: Option<PathBuf>,
+        /// Private 0600 file containing the shared cluster key (manual split-key join)
         #[arg(long)]
         cluster_key_file: Option<PathBuf>,
-        /// Optional package-v2 migration archive to bootstrap the vault before joining
-        #[arg(long)]
-        migrate_package: Option<PathBuf>,
-        /// Optional migration key file for --migrate-package
-        #[arg(long)]
-        migration_key_file: Option<PathBuf>,
         #[arg(long)]
         host: Option<String>,
         #[arg(long, default_value_t = 22)]
         port: u16,
         #[arg(long)]
         user: Option<String>,
+        /// password | private-key
         #[arg(long, value_enum)]
         auth_type: Option<AuthTypeArg>,
         #[arg(long)]
@@ -553,9 +653,11 @@ enum MachineCmd {
         jumps: Vec<String>,
         #[arg(long)]
         remote_sm_bin: Option<String>,
+        /// Enable zero-trust Hub connectivity on this machine
         #[arg(long)]
-        hub_enabled: bool,
-        #[arg(long = "desc", alias = "description")]
+        hub: bool,
+        /// Optional non-secret description for this machine
+        #[arg(short = 'd', long = "desc", alias = "description")]
         desc: Option<String>,
         #[arg(long)]
         json: bool,
@@ -574,6 +676,7 @@ enum MachineCmd {
         port: u16,
         #[arg(long)]
         user: Option<String>,
+        /// password | private-key
         #[arg(long, value_enum)]
         auth_type: Option<AuthTypeArg>,
         #[arg(long)]
@@ -585,64 +688,156 @@ enum MachineCmd {
         /// Remove the SSH endpoint from the machine record
         #[arg(long)]
         clear_ssh: bool,
-        #[arg(long)]
-        hub_enabled: Option<bool>,
-        #[arg(long = "desc", alias = "description")]
+        /// Enable Hub connectivity for this machine
+        #[arg(long, conflicts_with = "no_hub")]
+        hub: bool,
+        /// Disable Hub connectivity for this machine
+        #[arg(long = "no-hub", conflicts_with = "hub")]
+        no_hub: bool,
+        /// Optional non-secret description
+        #[arg(short = 'd', long = "desc", alias = "description")]
         desc: Option<String>,
         #[arg(long)]
         json: bool,
     },
+    /// Show details for a single registered managed machine
+    Show {
+        /// Machine name or ID
+        selector: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// List registered managed machines in the cluster
+    #[command(visible_alias = "ls")]
     List {
         #[arg(long)]
         json: bool,
     },
     /// Remove a managed machine from the cluster roster (writes tombstone)
-    Rm { selector: String },
+    #[command(visible_aliases = ["remove", "delete"])]
+    Rm(RemoveSelectorArgs),
+    /// Generate a standalone 256-bit cluster key file (0600, never overwrites)
+    Keygen {
+        /// Destination key file path
+        key_file: PathBuf,
+    },
+    /// Export this machine's existing cluster key to a private 0600 file
+    ExportKey {
+        /// Destination key file path
+        key_file: PathBuf,
+    },
 }
 
-#[derive(clap::Args, Debug)]
-struct SyncConfigArgs {
-    /// Automatically trigger background encrypted sync after local secret/profile/machine changes
-    #[arg(long)]
-    auto_sync: Option<bool>,
-    #[arg(long)]
-    direct_enabled: Option<bool>,
-    /// Comma-separated peer names/IDs for direct sync (empty string clears filter)
-    #[arg(long)]
-    direct_peers: Option<String>,
-    #[arg(long)]
-    git_enabled: Option<bool>,
-    #[arg(long)]
-    git_repo_path: Option<String>,
-    #[arg(long)]
-    git_remote: Option<String>,
-    #[arg(long)]
-    git_branch: Option<String>,
-    #[arg(long)]
-    s3_enabled: Option<bool>,
-    #[arg(long)]
-    s3_endpoint: Option<String>,
-    #[arg(long)]
-    s3_region: Option<String>,
-    #[arg(long)]
-    s3_bucket: Option<String>,
-    #[arg(long)]
-    s3_prefix: Option<String>,
-    #[arg(long)]
-    s3_access_key_secret: Option<String>,
-    #[arg(long)]
-    s3_secret_key_secret: Option<String>,
-    #[arg(long)]
-    s3_path_style: Option<bool>,
-    #[arg(long)]
-    hub_enabled: Option<bool>,
-    #[arg(long)]
-    hub_url: Option<String>,
-    #[arg(long)]
-    hub_auth_token_secret: Option<String>,
-    #[arg(long)]
-    json: bool,
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum AutoSyncState {
+    On,
+    Off,
+}
+
+#[derive(Subcommand, Debug)]
+enum SyncConfigCmd {
+    /// Display current local sync configuration
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable or disable background auto-sync on local changes
+    Auto {
+        /// Target state: on | off
+        #[arg(value_enum)]
+        state: AutoSyncState,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Configure direct SSH peer-to-peer sync
+    Direct {
+        /// Enable direct sync backend
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Disable direct sync backend
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+        /// Comma-separated peer names/IDs to restrict direct sync
+        #[arg(long, conflicts_with = "all_peers")]
+        peers: Option<String>,
+        /// Clear peer filter (sync with all registered peers)
+        #[arg(long = "all-peers", conflicts_with = "peers")]
+        all_peers: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Configure encrypted Git repository sync backend
+    Git {
+        /// Enable Git sync backend
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Disable Git sync backend
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+        /// Local Git repository path
+        #[arg(long)]
+        repo: Option<String>,
+        /// Git remote URL or name
+        #[arg(long)]
+        remote: Option<String>,
+        /// Git branch name
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Configure S3-compatible object storage sync backend
+    S3 {
+        /// Enable S3 sync backend
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Disable S3 sync backend
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+        /// S3 endpoint URL
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// S3 region
+        #[arg(long)]
+        region: Option<String>,
+        /// S3 bucket name
+        #[arg(long)]
+        bucket: Option<String>,
+        /// Object key prefix
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Vault secret reference name for access key ID
+        #[arg(long)]
+        access_key_secret: Option<String>,
+        /// Vault secret reference name for secret access key
+        #[arg(long)]
+        secret_key_secret: Option<String>,
+        /// Use path-style S3 URLs
+        #[arg(long = "path-style", conflicts_with = "virtual_hosted_style")]
+        path_style: bool,
+        /// Use virtual-hosted-style S3 URLs
+        #[arg(long = "virtual-hosted-style", conflicts_with = "path_style")]
+        virtual_hosted_style: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Configure zero-trust central Hub sync and reverse tunnel backend
+    Hub {
+        /// Enable Hub backend
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Disable Hub backend
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+        /// Hub URL (e.g. smhub://hub.example.com:8443)
+        #[arg(long)]
+        url: Option<String>,
+        /// Vault secret reference name for Hub auth token
+        #[arg(long)]
+        token_secret: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -653,7 +848,12 @@ enum SyncCmd {
         json: bool,
     },
     /// View or update local $SM_HOME/sync.json backend configuration
-    Config(Box<SyncConfigArgs>),
+    Config {
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        cmd: Option<SyncConfigCmd>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -666,13 +866,13 @@ enum HubCmd {
     /// Run the zero-trust central Hub server in foreground
     Run {
         /// TCP listen address (e.g. 0.0.0.0:8443 or 127.0.0.1:8443)
-        #[arg(long)]
+        #[arg(short = 'l', long)]
         listen: String,
         /// Directory for opaque encrypted sync bundles
         #[arg(long)]
         data_dir: PathBuf,
         /// Path to private 0600 Hub auth token file (auto-generated if absent)
-        #[arg(long)]
+        #[arg(short = 'k', long = "token-file")]
         token_file: PathBuf,
     },
     /// List managed machines currently connected to the configured Hub
@@ -685,25 +885,9 @@ enum HubCmd {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum KindArg {
     Password,
-    #[value(name = "private_key")]
     PrivateKey,
     Token,
     Blob,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum TransferDirectionArg {
-    Put,
-    Get,
-}
-
-impl From<TransferDirectionArg> for TransferDirection {
-    fn from(value: TransferDirectionArg) -> Self {
-        match value {
-            TransferDirectionArg::Put => Self::Put,
-            TransferDirectionArg::Get => Self::Get,
-        }
-    }
 }
 
 impl From<KindArg> for SecretKind {
@@ -720,7 +904,6 @@ impl From<KindArg> for SecretKind {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum AuthTypeArg {
     Password,
-    #[value(name = "private_key")]
     PrivateKey,
 }
 
@@ -740,7 +923,72 @@ impl AuthTypeArg {
     }
 }
 
-/// Parse a --jump value: "host=H,port=P,user=U,auth-type=T,secret=S"
+/// Parse a human-friendly duration string into milliseconds.
+///
+/// Accepts one or more `<positive-integer><unit>` segments with units `ms`, `s`, `m`, `h`
+/// (e.g. `500ms`, `30s`, `2m`, `1h`, `1m30s`). Rejects bare numbers, zero duration, and overflow.
+fn parse_duration_ms(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("duration must not be empty (expected e.g. 500ms, 30s, 2m, 1h)".into());
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut total: u64 = 0;
+    let mut parsed_any = false;
+
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return Err(format!(
+                "invalid duration '{s}': expected integer followed by unit (ms, s, m, h)"
+            ));
+        }
+        let value: u64 = s[num_start..i]
+            .parse()
+            .map_err(|_| format!("duration value overflows u64 in '{s}'"))?;
+
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = &s[unit_start..i];
+        let mult: u64 = match unit {
+            "ms" => 1,
+            "s" => 1_000,
+            "m" => 60_000,
+            "h" => 3_600_000,
+            "" => {
+                return Err(format!(
+                    "duration '{s}' is missing a unit (use ms, s, m, or h; e.g. 30s, 2m)"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "unknown duration unit '{other}' in '{s}' (supported: ms, s, m, h)"
+                ));
+            }
+        };
+
+        let part = value
+            .checked_mul(mult)
+            .ok_or_else(|| format!("duration overflows u64 in '{s}'"))?;
+        total = total
+            .checked_add(part)
+            .ok_or_else(|| format!("duration overflows u64 in '{s}'"))?;
+        parsed_any = true;
+    }
+
+    if !parsed_any || total == 0 {
+        return Err(format!("duration '{s}' must be greater than zero"));
+    }
+    Ok(total)
+}
+
+/// Parse a --jump value: "host=H,port=P,user=U,auth-type=password|private-key,secret=S"
 fn parse_jump(raw: &str) -> Result<JumpHop, anyhow::Error> {
     let mut host = None;
     let mut port = 22u16;
@@ -769,10 +1017,10 @@ fn parse_jump(raw: &str) -> Result<JumpHop, anyhow::Error> {
 
     let auth = match auth_type.as_str() {
         "password" => ProfileAuth::Password { secret },
-        "private_key" => ProfileAuth::PrivateKey { secret },
+        "private-key" => ProfileAuth::PrivateKey { secret },
         other => {
             return Err(anyhow::anyhow!(
-                "--jump invalid auth-type '{other}', expected password or private_key"
+                "--jump invalid auth-type '{other}', expected password or private-key"
             ));
         }
     };
@@ -783,6 +1031,23 @@ fn parse_jump(raw: &str) -> Result<JumpHop, anyhow::Error> {
         user,
         auth,
     })
+}
+
+fn confirm_remove(kind_label: &str, target: &str, yes: bool) -> anyhow::Result<bool> {
+    if yes || !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Ok(true);
+    }
+    eprint!("Remove {kind_label} '{target}'? [y/N]: ");
+    io::stderr().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let answer = line.trim();
+    if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
+        Ok(true)
+    } else {
+        println!("Aborted.");
+        Ok(false)
+    }
 }
 
 fn main() -> ExitCode {
@@ -803,14 +1068,22 @@ fn main() -> ExitCode {
 
 fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if let Commands::Completions { shell } = cli.command {
+        let cmd = Cli::command();
+        let mut stdout = io::stdout().lock();
+        completions::write_completions(&cmd, shell, &mut stdout)?;
+        return Ok(());
+    }
+
     let paths = SmPaths::resolve()?;
 
     match cli.command {
+        Commands::Completions { .. } => unreachable!(),
         Commands::Daemon { cmd } => return run_daemon_cmd(paths, cmd),
         Commands::Mcp => return run_mcp(paths),
         Commands::PeerRpc => return run_peer_rpc(paths),
-        Commands::Init { password } => {
-            let password = resolve_password(password, "New vault password: ", true)?;
+        Commands::Init { password_stdin } => {
+            let password = resolve_vault_password(password_stdin, "New vault password: ", true)?;
             let vault = Vault::new(paths.clone());
             let recovery = vault.init(&password)?;
             auth_tokens::ensure_tokens(&paths)?;
@@ -824,60 +1097,25 @@ fn run() -> anyhow::Result<()> {
             return Ok(());
         }
         Commands::Migrate { cmd } => return run_migrate(paths, cmd),
-        Commands::Passwd {
-            password,
-            new_password,
-        } => return run_passwd(paths, password, new_password),
+        Commands::Passwd { password_stdin } => return run_passwd(paths, password_stdin),
         Commands::Audit { limit, json } => return run_audit(paths, limit, json),
         Commands::Machine {
             cmd:
-                MachineCmd::ExportJoin {
-                    dest,
-                    migration_key_file,
+                MachineCmd::Export {
+                    package,
+                    key_file,
                     include_audit,
                 },
         } => {
-            return run_machine_export_join(
-                &paths,
-                &dest,
-                migration_key_file.as_deref(),
-                include_audit,
-            );
+            return run_machine_export_join(&paths, &package, key_file.as_deref(), include_audit);
         }
         Commands::Machine {
             cmd:
                 MachineCmd::Join {
+                    name,
                     package,
-                    name,
-                    hub_enabled,
-                    desc,
-                    migration_key_file,
-                    json,
-                },
-        } => {
-            return run_machine_join(
-                &paths,
-                &package,
-                name,
-                hub_enabled,
-                desc,
-                migration_key_file.as_deref(),
-                json,
-            );
-        }
-        Commands::Machine {
-            cmd: MachineCmd::KeygenCluster { key_file },
-        } => return run_machine_keygen_cluster(&key_file),
-        Commands::Machine {
-            cmd: MachineCmd::ExportClusterKey { key_file },
-        } => return run_machine_export_cluster_key(&paths, &key_file),
-        Commands::Machine {
-            cmd:
-                MachineCmd::JoinInit {
-                    name,
+                    key_file,
                     cluster_key_file,
-                    migrate_package,
-                    migration_key_file,
                     host,
                     port,
                     user,
@@ -885,7 +1123,7 @@ fn run() -> anyhow::Result<()> {
                     secret,
                     jumps,
                     remote_sm_bin,
-                    hub_enabled,
+                    hub,
                     desc,
                     json,
                 },
@@ -899,23 +1137,29 @@ fn run() -> anyhow::Result<()> {
                 &jumps,
                 remote_sm_bin,
             )?;
-            return run_machine_join_init(
+            return run_machine_join(
                 &paths,
                 name,
+                package.as_deref(),
+                key_file.as_deref(),
                 cluster_key_file.as_deref(),
-                migrate_package.as_deref(),
-                migration_key_file.as_deref(),
                 ssh,
-                hub_enabled,
+                hub,
                 desc,
                 json,
             );
         }
+        Commands::Machine {
+            cmd: MachineCmd::Keygen { key_file },
+        } => return run_machine_keygen_cluster(&key_file),
+        Commands::Machine {
+            cmd: MachineCmd::ExportKey { key_file },
+        } => return run_machine_export_cluster_key(&paths, &key_file),
         Commands::Sync {
-            cmd: Some(SyncCmd::Config(args)),
+            cmd: Some(SyncCmd::Config { json, cmd }),
             ..
         } => {
-            return run_sync_config(&paths, *args);
+            return run_sync_config(&paths, json, cmd);
         }
         Commands::Hub {
             cmd: HubCmd::Keygen { token_file },
@@ -950,10 +1194,10 @@ fn run_migrate(paths: SmPaths, cmd: MigrateCmd) -> anyhow::Result<()> {
         }
         MigrateCmd::Export {
             path,
-            migration_key_file,
+            key_file,
             include_audit,
         } => {
-            let (key, generated) = migration_cli::key_for_export(migration_key_file.as_deref())?;
+            let (key, generated) = migration_cli::key_for_export(key_file.as_deref())?;
             let summary = export_package(&paths, &path, &key, ExportOptions { include_audit })?;
             println!("exported package-v2 {}", path.display());
             println!(
@@ -965,11 +1209,8 @@ fn run_migrate(paths: SmPaths, cmd: MigrateCmd) -> anyhow::Result<()> {
                 migration_cli::display_generated_key(&key);
             }
         }
-        MigrateCmd::Import {
-            path,
-            migration_key_file,
-        } => {
-            let key = migration_cli::key_for_import(migration_key_file.as_deref())?;
+        MigrateCmd::Import { path, key_file } => {
+            let key = migration_cli::key_for_import(key_file.as_deref())?;
             let summary = import_package(&path, &paths, &key)?;
             auth_tokens::ensure_tokens(&paths)?;
             println!("imported package-v2 into {}", paths.root().display());
@@ -982,14 +1223,14 @@ fn run_migrate(paths: SmPaths, cmd: MigrateCmd) -> anyhow::Result<()> {
         MigrateCmd::ConvertV1 {
             source,
             destination,
-            migration_key_file,
+            key_file,
             include_audit,
         } => {
             eprintln!(
                 "warning: legacy v1 has no package-level authentication; convert only a package from a trusted source"
             );
             let credential = migration_cli::vault_credential()?;
-            let (key, generated) = migration_cli::key_for_export(migration_key_file.as_deref())?;
+            let (key, generated) = migration_cli::key_for_export(key_file.as_deref())?;
             let summary = convert_legacy_v1(
                 &source,
                 &destination,
@@ -1021,14 +1262,9 @@ fn print_migration_warnings(warnings: &[sm_core::MigrationWarning]) {
     }
 }
 
-fn run_passwd(
-    paths: SmPaths,
-    password: Option<String>,
-    new_password: Option<String>,
-) -> anyhow::Result<()> {
+fn run_passwd(paths: SmPaths, password_stdin: bool) -> anyhow::Result<()> {
     let vault = Vault::new(paths);
-    let current = resolve_password(password, "Current password: ", false)?;
-    let new_pw = resolve_password(new_password, "New password: ", true)?;
+    let (current, new_pw) = resolve_passwd_pair(password_stdin)?;
     vault.change_password(&current, &new_pw)?;
     println!("Password updated. Recovery key is unchanged.");
     Ok(())
@@ -1046,7 +1282,6 @@ fn run_audit(paths: SmPaths, limit: usize, json: bool) -> anyhow::Result<()> {
         if json {
             println!("{line}");
         } else {
-            // Pretty-print known fields when possible; never invent secret fields.
             match serde_json::from_str::<serde_json::Value>(&line) {
                 Ok(v) => {
                     let ts = v.get("ts").and_then(|x| x.as_str()).unwrap_or("-");
@@ -1263,7 +1498,7 @@ fn load_cluster_key_for_join(key_file: Option<&Path>) -> anyhow::Result<Zeroizin
     }
     if !io::stdin().is_terminal() {
         anyhow::bail!(Error::InvalidInput(
-            "join-init requires --cluster-key-file <0600-file> (or an interactive TTY prompt); never pass cluster keys in argv"
+            "manual join requires --cluster-key-file <0600-file> (or an interactive TTY prompt); never pass cluster keys in argv"
                 .into()
         ));
     }
@@ -1276,10 +1511,10 @@ fn load_cluster_key_for_join(key_file: Option<&Path>) -> anyhow::Result<Zeroizin
 fn run_machine_export_join(
     paths: &SmPaths,
     dest: &Path,
-    migration_key_file: Option<&Path>,
+    key_file: Option<&Path>,
     include_audit: bool,
 ) -> anyhow::Result<()> {
-    let (key, generated) = migration_cli::key_for_export(migration_key_file)?;
+    let (key, generated) = migration_cli::key_for_export(key_file)?;
     let summary = export_join_package(paths, dest, &key, ExportOptions { include_audit })?;
     println!("exported cluster join package {}", dest.display());
     println!(
@@ -1293,17 +1528,71 @@ fn run_machine_export_join(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_machine_join(
     paths: &SmPaths,
-    package: &Path,
     name: String,
+    package: Option<&Path>,
+    key_file: Option<&Path>,
+    cluster_key_file: Option<&Path>,
+    ssh: Option<MachineSshEndpoint>,
     hub_enabled: bool,
     desc: Option<String>,
-    migration_key_file: Option<&Path>,
     json: bool,
 ) -> anyhow::Result<()> {
-    let key = migration_cli::key_for_import(migration_key_file)?;
-    let (summary, record) = import_join_package(package, paths, &key, &name, hub_enabled, desc)?;
+    if let Some(ck_file) = cluster_key_file {
+        let cluster_key = load_cluster_key_for_join(Some(ck_file))?;
+        if let Some(pkg_path) = package {
+            if paths.is_initialized() {
+                anyhow::bail!(Error::AlreadyInitialized);
+            }
+            let mkey = migration_cli::key_for_import(key_file)?;
+            let summary = import_package(pkg_path, paths, &mkey)?;
+            auth_tokens::ensure_tokens(paths)?;
+            if !json {
+                println!(
+                    "imported package-v2 (source platform: {}) into {}",
+                    summary.source_platform,
+                    paths.root().display()
+                );
+                print_migration_warnings(&summary.warnings);
+            }
+        }
+        private_fs().ensure_private_dir(paths.root())?;
+        let identity = LocalMachineIdentity::join_cluster(paths, &name, &cluster_key)?;
+        let rec = identity.to_machine_record(desc, ssh, hub_enabled)?;
+        MachineStore::new(paths.clone()).upsert(rec)?;
+        notify_running_daemon_refresh(paths);
+        let res = MachineInitResult {
+            machine_id: identity.machine_id.clone(),
+            name: identity.name.clone(),
+            platform: identity.platform.clone(),
+            joined: true,
+        };
+        if json {
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        } else {
+            println!(
+                "machine '{}' joined cluster (id={} platform={})",
+                res.name, res.machine_id, res.platform
+            );
+        }
+        return Ok(());
+    }
+
+    let Some(pkg_path) = package else {
+        anyhow::bail!(Error::InvalidInput(
+            "machine join requires <PACKAGE> (from `sm machine export`) or --cluster-key-file <0600-file>"
+                .into()
+        ));
+    };
+    let key = migration_cli::key_for_import(key_file)?;
+    let (summary, mut record) =
+        import_join_package(pkg_path, paths, &key, &name, hub_enabled, desc)?;
+    if let Some(ssh_endpoint) = ssh {
+        record.ssh = Some(ssh_endpoint);
+        record = MachineStore::new(paths.clone()).upsert(record)?;
+    }
     auth_tokens::ensure_tokens(paths)?;
     notify_running_daemon_refresh(paths);
     if json {
@@ -1346,60 +1635,6 @@ fn run_machine_export_cluster_key(paths: &SmPaths, key_file: &Path) -> anyhow::R
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_machine_join_init(
-    paths: &SmPaths,
-    name: String,
-    cluster_key_file: Option<&Path>,
-    migrate_package: Option<&Path>,
-    migration_key_file: Option<&Path>,
-    ssh: Option<MachineSshEndpoint>,
-    hub_enabled: bool,
-    desc: Option<String>,
-    json: bool,
-) -> anyhow::Result<()> {
-    let cluster_key = load_cluster_key_for_join(cluster_key_file)?;
-
-    if let Some(pkg_path) = migrate_package {
-        if paths.is_initialized() {
-            anyhow::bail!(Error::AlreadyInitialized);
-        }
-        let mkey = migration_cli::key_for_import(migration_key_file)?;
-        let summary = import_package(pkg_path, paths, &mkey)?;
-        auth_tokens::ensure_tokens(paths)?;
-        if !json {
-            println!(
-                "imported package-v2 (source platform: {}) into {}",
-                summary.source_platform,
-                paths.root().display()
-            );
-            print_migration_warnings(&summary.warnings);
-        }
-    }
-
-    private_fs().ensure_private_dir(paths.root())?;
-    let identity = LocalMachineIdentity::join_cluster(paths, &name, &cluster_key)?;
-    let rec = identity.to_machine_record(desc, ssh, hub_enabled)?;
-    MachineStore::new(paths.clone()).upsert(rec)?;
-    notify_running_daemon_refresh(paths);
-
-    let res = MachineInitResult {
-        machine_id: identity.machine_id.clone(),
-        name: identity.name.clone(),
-        platform: identity.platform.clone(),
-        joined: true,
-    };
-    if json {
-        println!("{}", serde_json::to_string_pretty(&res)?);
-    } else {
-        println!(
-            "machine '{}' joined cluster (id={} platform={})",
-            res.name, res.machine_id, res.platform
-        );
-    }
-    Ok(())
-}
-
 fn opt_string_patch(raw: String) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1409,96 +1644,9 @@ fn opt_string_patch(raw: String) -> Option<String> {
     }
 }
 
-fn run_sync_config(paths: &SmPaths, u: SyncConfigArgs) -> anyhow::Result<()> {
-    let json = u.json;
-    let mut cfg = SyncConfig::load(paths)?;
-    let mut mutated = false;
-
-    if let Some(v) = u.auto_sync {
-        cfg.auto_sync_on_change = v;
-        mutated = true;
-    }
-    if let Some(v) = u.direct_enabled {
-        cfg.direct.enabled = v;
-        mutated = true;
-    }
-    if let Some(peers) = u.direct_peers {
-        cfg.direct.peers = peers
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        mutated = true;
-    }
-    if let Some(v) = u.git_enabled {
-        cfg.git.enabled = v;
-        mutated = true;
-    }
-    if let Some(v) = u.git_repo_path {
-        cfg.git.repo_path = opt_string_patch(v);
-        mutated = true;
-    }
-    if let Some(v) = u.git_remote {
-        cfg.git.remote = opt_string_patch(v);
-        mutated = true;
-    }
-    if let Some(v) = u.git_branch {
-        cfg.git.branch = opt_string_patch(v);
-        mutated = true;
-    }
-    if let Some(v) = u.s3_enabled {
-        cfg.s3.enabled = v;
-        mutated = true;
-    }
-    if let Some(v) = u.s3_endpoint {
-        cfg.s3.endpoint = opt_string_patch(v);
-        mutated = true;
-    }
-    if let Some(v) = u.s3_region {
-        cfg.s3.region = opt_string_patch(v);
-        mutated = true;
-    }
-    if let Some(v) = u.s3_bucket {
-        cfg.s3.bucket = opt_string_patch(v);
-        mutated = true;
-    }
-    if let Some(v) = u.s3_prefix {
-        cfg.s3.prefix = opt_string_patch(v);
-        mutated = true;
-    }
-    if let Some(v) = u.s3_access_key_secret {
-        cfg.s3.access_key_secret = opt_string_patch(v);
-        mutated = true;
-    }
-    if let Some(v) = u.s3_secret_key_secret {
-        cfg.s3.secret_key_secret = opt_string_patch(v);
-        mutated = true;
-    }
-    if let Some(v) = u.s3_path_style {
-        cfg.s3.path_style = v;
-        mutated = true;
-    }
-    if let Some(v) = u.hub_enabled {
-        cfg.hub.enabled = v;
-        mutated = true;
-    }
-    if let Some(v) = u.hub_url {
-        cfg.hub.url = opt_string_patch(v);
-        mutated = true;
-    }
-    if let Some(v) = u.hub_auth_token_secret {
-        cfg.hub.auth_token_secret = opt_string_patch(v);
-        mutated = true;
-    }
-
-    if mutated {
-        cfg.save(paths)?;
-        notify_running_daemon_refresh(paths);
-    }
-
+fn print_sync_config(cfg: &SyncConfig, json: bool) -> anyhow::Result<()> {
     if json {
-        println!("{}", serde_json::to_string_pretty(&cfg)?);
+        println!("{}", serde_json::to_string_pretty(cfg)?);
     } else {
         println!("auto_sync_on_change: {}", cfg.auto_sync_on_change);
         println!(
@@ -1511,23 +1659,193 @@ fn run_sync_config(paths: &SmPaths, u: SyncConfigArgs) -> anyhow::Result<()> {
             }
         );
         println!(
-            "git:    enabled={} repo={}",
+            "git:    enabled={} repo={} remote={} branch={}",
             cfg.git.enabled,
-            cfg.git.repo_path.as_deref().unwrap_or("-")
+            cfg.git.repo_path.as_deref().unwrap_or("-"),
+            cfg.git.remote.as_deref().unwrap_or("-"),
+            cfg.git.branch.as_deref().unwrap_or("-")
         );
         println!(
-            "s3:     enabled={} endpoint={} bucket={}",
+            "s3:     enabled={} endpoint={} region={} bucket={} prefix={} path_style={}",
             cfg.s3.enabled,
             cfg.s3.endpoint.as_deref().unwrap_or("-"),
-            cfg.s3.bucket.as_deref().unwrap_or("-")
+            cfg.s3.region.as_deref().unwrap_or("-"),
+            cfg.s3.bucket.as_deref().unwrap_or("-"),
+            cfg.s3.prefix.as_deref().unwrap_or("-"),
+            cfg.s3.path_style
         );
         println!(
-            "hub:    enabled={} url={}",
+            "hub:    enabled={} url={} token_secret={}",
             cfg.hub.enabled,
-            cfg.hub.url.as_deref().unwrap_or("-")
+            cfg.hub.url.as_deref().unwrap_or("-"),
+            cfg.hub.auth_token_secret.as_deref().unwrap_or("-")
         );
     }
     Ok(())
+}
+
+fn run_sync_config(
+    paths: &SmPaths,
+    top_json: bool,
+    cmd: Option<SyncConfigCmd>,
+) -> anyhow::Result<()> {
+    let mut cfg = SyncConfig::load(paths)?;
+    let mut mutated = false;
+    let mut sub_json = false;
+
+    if let Some(sub) = cmd {
+        match sub {
+            SyncConfigCmd::Show { json } => {
+                sub_json = json;
+            }
+            SyncConfigCmd::Auto { state, json } => {
+                sub_json = json;
+                cfg.auto_sync_on_change = matches!(state, AutoSyncState::On);
+                mutated = true;
+            }
+            SyncConfigCmd::Direct {
+                enable,
+                disable,
+                peers,
+                all_peers,
+                json,
+            } => {
+                sub_json = json;
+                if enable {
+                    cfg.direct.enabled = true;
+                    mutated = true;
+                } else if disable {
+                    cfg.direct.enabled = false;
+                    mutated = true;
+                }
+                if all_peers {
+                    cfg.direct.peers.clear();
+                    mutated = true;
+                } else if let Some(raw_peers) = peers {
+                    cfg.direct.peers = raw_peers
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    mutated = true;
+                }
+            }
+            SyncConfigCmd::Git {
+                enable,
+                disable,
+                repo,
+                remote,
+                branch,
+                json,
+            } => {
+                sub_json = json;
+                if enable {
+                    cfg.git.enabled = true;
+                    mutated = true;
+                } else if disable {
+                    cfg.git.enabled = false;
+                    mutated = true;
+                }
+                if let Some(v) = repo {
+                    cfg.git.repo_path = opt_string_patch(v);
+                    mutated = true;
+                }
+                if let Some(v) = remote {
+                    cfg.git.remote = opt_string_patch(v);
+                    mutated = true;
+                }
+                if let Some(v) = branch {
+                    cfg.git.branch = opt_string_patch(v);
+                    mutated = true;
+                }
+            }
+            SyncConfigCmd::S3 {
+                enable,
+                disable,
+                endpoint,
+                region,
+                bucket,
+                prefix,
+                access_key_secret,
+                secret_key_secret,
+                path_style,
+                virtual_hosted_style,
+                json,
+            } => {
+                sub_json = json;
+                if enable {
+                    cfg.s3.enabled = true;
+                    mutated = true;
+                } else if disable {
+                    cfg.s3.enabled = false;
+                    mutated = true;
+                }
+                if let Some(v) = endpoint {
+                    cfg.s3.endpoint = opt_string_patch(v);
+                    mutated = true;
+                }
+                if let Some(v) = region {
+                    cfg.s3.region = opt_string_patch(v);
+                    mutated = true;
+                }
+                if let Some(v) = bucket {
+                    cfg.s3.bucket = opt_string_patch(v);
+                    mutated = true;
+                }
+                if let Some(v) = prefix {
+                    cfg.s3.prefix = opt_string_patch(v);
+                    mutated = true;
+                }
+                if let Some(v) = access_key_secret {
+                    cfg.s3.access_key_secret = opt_string_patch(v);
+                    mutated = true;
+                }
+                if let Some(v) = secret_key_secret {
+                    cfg.s3.secret_key_secret = opt_string_patch(v);
+                    mutated = true;
+                }
+                if path_style {
+                    cfg.s3.path_style = true;
+                    mutated = true;
+                } else if virtual_hosted_style {
+                    cfg.s3.path_style = false;
+                    mutated = true;
+                }
+            }
+            SyncConfigCmd::Hub {
+                enable,
+                disable,
+                url,
+                token_secret,
+                json,
+            } => {
+                sub_json = json;
+                if enable {
+                    cfg.hub.enabled = true;
+                    mutated = true;
+                } else if disable {
+                    cfg.hub.enabled = false;
+                    mutated = true;
+                }
+                if let Some(v) = url {
+                    cfg.hub.url = opt_string_patch(v);
+                    mutated = true;
+                }
+                if let Some(v) = token_secret {
+                    cfg.hub.auth_token_secret = opt_string_patch(v);
+                    mutated = true;
+                }
+            }
+        }
+    }
+
+    if mutated {
+        cfg.save(paths)?;
+        notify_running_daemon_refresh(paths);
+    }
+
+    print_sync_config(&cfg, top_json || sub_json)
 }
 
 fn resolve_workspace_add_path(raw: &Path) -> anyhow::Result<PathBuf> {
@@ -1545,7 +1863,7 @@ fn default_workspace_alias(path: &Path) -> anyhow::Result<String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             anyhow::anyhow!(Error::InvalidInput(
-                "unable to infer workspace name from path; pass --name".into()
+                "unable to infer workspace name from path; pass -n/--name".into()
             ))
         })?;
     Ok(base.to_string())
@@ -1554,7 +1872,7 @@ fn default_workspace_alias(path: &Path) -> anyhow::Result<String> {
 fn parse_header_arg(spec: &str) -> anyhow::Result<(String, String)> {
     let (name, value) = spec
         .split_once(':')
-        .ok_or_else(|| Error::InvalidInput("--header expects 'Name: Value'".into()))?;
+        .ok_or_else(|| Error::InvalidInput("-H/--header expects 'Name: Value'".into()))?;
     let name = name.trim();
     let value = value.trim();
     if name.is_empty() {
@@ -1567,12 +1885,12 @@ fn parse_with_bindings(specs: &[String]) -> anyhow::Result<Vec<SecretEnvBinding>
     let mut out = Vec::new();
     for s in specs {
         if s.is_empty() {
-            anyhow::bail!(Error::InvalidInput("empty --with binding".into()));
+            anyhow::bail!(Error::InvalidInput("empty -w/--with binding".into()));
         }
         let (secret, as_env) = if let Some((name, env)) = s.split_once('=') {
             if name.is_empty() || env.is_empty() {
                 anyhow::bail!(Error::InvalidInput(
-                    "--with expects NAME or NAME=ENV".into()
+                    "-w/--with expects NAME or NAME=ENV".into()
                 ));
             }
             (name.to_string(), env.to_string())
@@ -1598,6 +1916,38 @@ fn default_env_name(secret_name: &str) -> String {
         .collect()
 }
 
+fn normalize_secret_cmd(command: Commands) -> Result<SecretCmd, Box<Commands>> {
+    match command {
+        Commands::Secret { cmd } => Ok(cmd),
+        Commands::Set(a) => Ok(SecretCmd::Set(a)),
+        Commands::Get(a) => Ok(SecretCmd::Get(a)),
+        Commands::List(a) => Ok(SecretCmd::List(a)),
+        Commands::Describe(a) => Ok(SecretCmd::Describe(a)),
+        Commands::Rm(a) => Ok(SecretCmd::Rm(a)),
+        other => Err(Box::new(other)),
+    }
+}
+
+fn print_secret_describe(d: &SecretDescribeResult, json: bool) -> anyhow::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(d)?);
+    } else {
+        println!("name:        {}", d.name);
+        println!("id:          {}", d.id);
+        println!("kind:        {}", d.kind);
+        println!("revision:    {}", d.revision);
+        if !d.labels.is_empty() {
+            println!("labels:      {}", d.labels.join(", "));
+        }
+        if let Some(desc) = &d.description {
+            println!("description: {desc}");
+        }
+        println!("created_at:  {}", d.created_at);
+        println!("updated_at:  {}", d.updated_at);
+    }
+    Ok(())
+}
+
 fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
     daemon::ensure_daemon_running(&paths)?;
     let token = auth_tokens::read_human_token(&paths)?;
@@ -1606,9 +1956,82 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
         let mut client =
             rpc_client::RpcClient::connect(&paths.socket_path(), Principal::Human, token.as_str())
                 .await?;
-        match command {
-            Commands::Unlock { password } => {
-                let secret = resolve_password(password, "Password or recovery key: ", false)?;
+        let command = match normalize_secret_cmd(command) {
+            Ok(secret_cmd) => {
+                match secret_cmd {
+                    SecretCmd::Set(SecretSetArgs { name, kind, desc }) => {
+                        let mut value = read_secret_value(kind.into())?;
+                        let res: SecretSetResult = client
+                            .call(
+                                "secret.set",
+                                serde_json::to_value(SecretSetParams {
+                                    name: name.clone(),
+                                    kind: kind.into(),
+                                    value: std::mem::take(&mut *value),
+                                    description: desc,
+                                })?,
+                            )
+                            .await?;
+                        println!("stored {} ({}) id={}", res.name, res.kind, res.id);
+                    }
+                    SecretCmd::Get(SecretGetArgs { name }) => {
+                        let res: SecretGetResult = client
+                            .call("secret.get", serde_json::to_value(NameParams { name })?)
+                            .await?;
+                        print!("{}", res.value);
+                        if io::stdout().is_terminal() {
+                            println!();
+                        }
+                    }
+                    SecretCmd::List(SecretListArgs { json }) => {
+                        let res: SecretListResult =
+                            client.call("secret.list", serde_json::json!({})).await?;
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&res.entries)?);
+                        } else if res.entries.is_empty() {
+                            println!("(no secrets)");
+                        } else {
+                            println!("{:<32} {:<12} DESCRIPTION", "NAME", "KIND");
+                            for e in res.entries {
+                                println!(
+                                    "{:<32} {:<12} {}",
+                                    e.name,
+                                    e.kind,
+                                    e.description.as_deref().unwrap_or("-")
+                                );
+                            }
+                        }
+                    }
+                    SecretCmd::Describe(SecretDescribeArgs { name, json }) => {
+                        let res: SecretDescribeResult = client
+                            .call(
+                                "secret.describe",
+                                serde_json::to_value(NameParams { name })?,
+                            )
+                            .await?;
+                        print_secret_describe(&res, json)?;
+                    }
+                    SecretCmd::Rm(RemoveNameArgs { name, yes }) => {
+                        if confirm_remove("secret", &name, yes)? {
+                            let _: OkResult = client
+                                .call(
+                                    "secret.delete",
+                                    serde_json::to_value(NameParams { name: name.clone() })?,
+                                )
+                                .await?;
+                            println!("removed {name}");
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            Err(other) => other,
+        };
+
+        match *command {
+            Commands::Unlock { password_stdin } => {
+                let secret =
+                    resolve_vault_password(password_stdin, "Password or recovery key: ", false)?;
                 let _: OkResult = client
                     .call(
                         "session.unlock",
@@ -1637,58 +2060,6 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     println!("principal:   {}", st.principal.as_str());
                 }
             }
-            Commands::Set { name, kind, desc } => {
-                let mut value = read_secret_value(kind.into())?;
-                let res: SecretSetResult = client
-                    .call(
-                        "secret.set",
-                        serde_json::to_value(SecretSetParams {
-                            name: name.clone(),
-                            kind: kind.into(),
-                            value: std::mem::take(&mut *value),
-                            description: desc,
-                        })?,
-                    )
-                    .await?;
-                println!("stored {} ({}) id={}", res.name, res.kind, res.id);
-            }
-            Commands::Get { name } => {
-                let res: SecretGetResult = client
-                    .call("secret.get", serde_json::to_value(NameParams { name })?)
-                    .await?;
-                print!("{}", res.value);
-                if io::stdout().is_terminal() {
-                    println!();
-                }
-            }
-            Commands::List { json } => {
-                let res: SecretListResult =
-                    client.call("secret.list", serde_json::json!({})).await?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&res.entries)?);
-                } else if res.entries.is_empty() {
-                    println!("(no secrets)");
-                } else {
-                    println!("{:<32} {:<12} DESCRIPTION", "NAME", "KIND");
-                    for e in res.entries {
-                        println!(
-                            "{:<32} {:<12} {}",
-                            e.name,
-                            e.kind,
-                            e.description.as_deref().unwrap_or("-")
-                        );
-                    }
-                }
-            }
-            Commands::Rm { name } => {
-                let _: OkResult = client
-                    .call(
-                        "secret.delete",
-                        serde_json::to_value(NameParams { name: name.clone() })?,
-                    )
-                    .await?;
-                println!("removed {name}");
-            }
             Commands::Run {
                 with_secrets,
                 timeout_ms,
@@ -1696,7 +2067,6 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 json,
                 cmd,
             } => {
-                // Allow `sm run --with x -- cmd` or `sm run --with x cmd` (strip leading --)
                 let mut argv = cmd;
                 if argv.first().map(|s| s.as_str()) == Some("--") {
                     argv.remove(0);
@@ -1736,8 +2106,6 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         eprintln!("(output redacted)");
                     }
                 }
-                // Propagate exit code via process exit when not JSON? Keep CLI success if RPC ok.
-                // User can inspect exit_code in --json.
                 if !json {
                     if let Some(code) = res.exit_code {
                         if code != 0 {
@@ -1870,7 +2238,6 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     let params = if let Some(path) = file {
                         let raw = std::fs::read_to_string(&path)?;
                         let mut v: serde_json::Value = serde_json::from_str(&raw)?;
-                        // Allow file without name if CLI name provided
                         if let Some(n) = name {
                             v["name"] = serde_json::Value::String(n);
                         }
@@ -1883,13 +2250,12 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         if let Some(vm) = via {
                             v["via_machine"] = serde_json::Value::String(vm);
                         }
-                        // Legacy SSH files omit action — default stays ssh via Option.
                         let p: ProfileSetParams = serde_json::from_value(v)?;
                         p
                     } else {
                         let name = name.ok_or_else(|| {
                             anyhow::anyhow!(Error::InvalidInput(
-                                "profile set requires name or --file".into()
+                                "profile set requires name or -f/--file".into()
                             ))
                         })?;
                         let action_s = action.as_deref().unwrap_or("ssh");
@@ -1905,7 +2271,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         if action_s == "config" {
                             let data_raw = data.ok_or_else(|| {
                                 anyhow::anyhow!(Error::InvalidInput(
-                                    "config profile requires --data JSON or --file".into()
+                                    "config profile requires --data JSON or -f/--file".into()
                                 ))
                             })?;
                             let data_val: serde_json::Value = serde_json::from_str(&data_raw)
@@ -1977,14 +2343,16 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         );
                     }
                 }
-                ProfileCmd::Rm { name } => {
-                    let _: OkResult = client
-                        .call(
-                            "profile.delete",
-                            serde_json::to_value(NameParams { name: name.clone() })?,
-                        )
-                        .await?;
-                    println!("removed profile {name}");
+                ProfileCmd::Rm(RemoveNameArgs { name, yes }) => {
+                    if confirm_remove("profile", &name, yes)? {
+                        let _: OkResult = client
+                            .call(
+                                "profile.delete",
+                                serde_json::to_value(NameParams { name: name.clone() })?,
+                            )
+                            .await?;
+                        println!("removed profile {name}");
+                    }
                 }
                 ProfileCmd::Clone {
                     source,
@@ -2133,21 +2501,31 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     }
                 }
             }
-            Commands::Transfer {
-                direction,
-                profile,
-                host,
-                port,
-                user,
-                auth_type,
-                secret,
-                local,
-                remote,
-                recursive,
-                timeout_ms,
-                via,
-                json,
-            } => {
+            Commands::Transfer { cmd } => {
+                let (direction, common, local, remote) = match cmd {
+                    TransferCmd::Put {
+                        common,
+                        local,
+                        remote,
+                    } => (TransferDirection::Put, common, local, remote),
+                    TransferCmd::Get {
+                        common,
+                        remote,
+                        local,
+                    } => (TransferDirection::Get, common, local, remote),
+                };
+                let TransferCommonArgs {
+                    recursive,
+                    profile,
+                    host,
+                    port,
+                    user,
+                    auth_type,
+                    secret,
+                    timeout_ms,
+                    via,
+                    json,
+                } = common;
                 let auth = match (auth_type, secret) {
                     (Some(kind), Some(secret)) => Some(kind.to_use_ssh_auth(secret)),
                     (None, None) => None,
@@ -2156,7 +2534,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     )),
                 };
                 let params = UseTransferParams {
-                    direction: direction.into(),
+                    direction,
                     profile,
                     host,
                     port,
@@ -2204,15 +2582,28 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 }
             }
             Commands::Http {
-                method,
                 url,
+                method,
                 headers,
-                body,
+                data,
+                data_stdin,
                 timeout_ms,
                 profile,
                 via,
                 json,
             } => {
+                let body = if data_stdin {
+                    let mut buf = String::new();
+                    io::stdin().read_to_string(&mut buf)?;
+                    Some(buf)
+                } else {
+                    data
+                };
+                let method = match method {
+                    Some(m) => m.to_ascii_uppercase(),
+                    None if body.is_some() => "POST".to_string(),
+                    None => "GET".to_string(),
+                };
                 let mut header_map = std::collections::HashMap::new();
                 for h in headers {
                     let (name, value) = parse_header_arg(&h)?;
@@ -2273,7 +2664,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     name,
                     mode,
                     desc,
-                    overwrite,
+                    force,
                     json,
                 } => {
                     let abs_path = resolve_workspace_add_path(&path)?;
@@ -2289,7 +2680,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                 path: abs_path.to_string_lossy().into_owned(),
                                 mode: mode.into(),
                                 description: desc,
-                                overwrite,
+                                overwrite: force,
                             })?,
                         )
                         .await?;
@@ -2300,6 +2691,33 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                             "workspace {} registered ({}) path={}",
                             res.workspace.name, res.workspace.mode, res.workspace.path
                         );
+                    }
+                }
+                WorkspaceCmd::Show {
+                    name,
+                    machine,
+                    json,
+                } => {
+                    let res: WorkspaceListResult = client
+                        .call(
+                            "workspace.list",
+                            serde_json::to_value(WorkspaceListParams { machine })?,
+                        )
+                        .await?;
+                    let w = res
+                        .workspaces
+                        .into_iter()
+                        .find(|item| item.name == name)
+                        .ok_or_else(|| Error::NotFound(format!("workspace '{name}'")))?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&w)?);
+                    } else {
+                        println!("name:        {}", w.name);
+                        println!("mode:        {}", w.mode);
+                        println!("path:        {}", w.path);
+                        if let Some(desc) = &w.description {
+                            println!("description: {desc}");
+                        }
                     }
                 }
                 WorkspaceCmd::List { machine, json } => {
@@ -2326,14 +2744,16 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         }
                     }
                 }
-                WorkspaceCmd::Rm { name } => {
-                    let _: OkResult = client
-                        .call(
-                            "workspace.remove",
-                            serde_json::to_value(WorkspaceRemoveParams { name: name.clone() })?,
-                        )
-                        .await?;
-                    println!("removed workspace {name}");
+                WorkspaceCmd::Rm(RemoveNameArgs { name, yes }) => {
+                    if confirm_remove("workspace", &name, yes)? {
+                        let _: OkResult = client
+                            .call(
+                                "workspace.remove",
+                                serde_json::to_value(WorkspaceRemoveParams { name: name.clone() })?,
+                            )
+                            .await?;
+                        println!("removed workspace {name}");
+                    }
                 }
             },
             Commands::Machine { cmd } => match cmd {
@@ -2346,7 +2766,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     secret,
                     jumps,
                     remote_sm_bin,
-                    hub_enabled,
+                    hub,
                     desc,
                     cluster_key_out,
                     json,
@@ -2376,7 +2796,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                 cluster_key: None,
                                 description: desc,
                                 ssh,
-                                hub_enabled,
+                                hub_enabled: hub,
                             })?,
                         )
                         .await?;
@@ -2405,10 +2825,18 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     jumps,
                     remote_sm_bin,
                     clear_ssh,
-                    hub_enabled,
+                    hub,
+                    no_hub,
                     desc,
                     json,
                 } => {
+                    let hub_enabled = if hub {
+                        Some(true)
+                    } else if no_hub {
+                        Some(false)
+                    } else {
+                        None
+                    };
                     let ssh = build_machine_ssh_endpoint(
                         host,
                         port,
@@ -2441,6 +2869,31 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         );
                     }
                 }
+                MachineCmd::Show { selector, json } => {
+                    let res: MachineListResult =
+                        client.call("machine.list", serde_json::json!({})).await?;
+                    let m = res
+                        .machines
+                        .into_iter()
+                        .find(|item| item.name == selector || item.machine_id == selector)
+                        .ok_or_else(|| Error::NotFound(format!("machine '{selector}'")))?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&m)?);
+                    } else {
+                        println!("name:        {}", m.name);
+                        println!("machine_id:  {}", m.machine_id);
+                        println!("platform:    {}", m.platform);
+                        println!("is_local:    {}", m.is_local);
+                        println!("hub_enabled: {}", m.hub_enabled);
+                        if let (Some(u), Some(h), Some(p)) = (&m.ssh_user, &m.ssh_host, m.ssh_port)
+                        {
+                            println!("ssh:         {u}@{h}:{p}");
+                        }
+                        if let Some(desc) = &m.description {
+                            println!("description: {desc}");
+                        }
+                    }
+                }
                 MachineCmd::List { json } => {
                     let res: MachineListResult =
                         client.call("machine.list", serde_json::json!({})).await?;
@@ -2469,22 +2922,23 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         }
                     }
                 }
-                MachineCmd::Rm { selector } => {
-                    let _: OkResult = client
-                        .call(
-                            "machine.delete",
-                            serde_json::to_value(MachineDeleteParams {
-                                selector: selector.clone(),
-                            })?,
-                        )
-                        .await?;
-                    println!("removed machine {selector}");
+                MachineCmd::Rm(RemoveSelectorArgs { selector, yes }) => {
+                    if confirm_remove("machine", &selector, yes)? {
+                        let _: OkResult = client
+                            .call(
+                                "machine.delete",
+                                serde_json::to_value(MachineDeleteParams {
+                                    selector: selector.clone(),
+                                })?,
+                            )
+                            .await?;
+                        println!("removed machine {selector}");
+                    }
                 }
-                MachineCmd::ExportJoin { .. }
+                MachineCmd::Export { .. }
                 | MachineCmd::Join { .. }
-                | MachineCmd::KeygenCluster { .. }
-                | MachineCmd::ExportClusterKey { .. }
-                | MachineCmd::JoinInit { .. } => unreachable!(),
+                | MachineCmd::Keygen { .. }
+                | MachineCmd::ExportKey { .. } => unreachable!(),
             },
             Commands::Sync { peer, json, cmd } => match cmd {
                 Some(SyncCmd::Status { json: sub_json }) => {
@@ -2515,7 +2969,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         }
                     }
                 }
-                Some(SyncCmd::Config(_)) => unreachable!(),
+                Some(SyncCmd::Config { .. }) => unreachable!(),
                 None => {
                     let res: SyncRunResult = client
                         .call("sync.run", serde_json::to_value(SyncRunParams { peer })?)
@@ -2614,12 +3068,19 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 cmd: HubCmd::Keygen { .. } | HubCmd::Run { .. },
             } => unreachable!(),
             Commands::Init { .. }
+            | Commands::Completions { .. }
             | Commands::Daemon { .. }
             | Commands::Mcp
             | Commands::PeerRpc
             | Commands::Migrate { .. }
             | Commands::Passwd { .. }
-            | Commands::Audit { .. } => unreachable!(),
+            | Commands::Audit { .. }
+            | Commands::Secret { .. }
+            | Commands::Set(_)
+            | Commands::Get(_)
+            | Commands::List(_)
+            | Commands::Describe(_)
+            | Commands::Rm(_) => unreachable!(),
         }
         Ok(())
     })
@@ -2627,9 +3088,66 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
 
 fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
     let vault = Vault::new(paths.clone());
-    match command {
-        Commands::Unlock { password } => {
-            let secret = resolve_password(password, "Password or recovery key: ", false)?;
+    let command = match normalize_secret_cmd(command) {
+        Ok(secret_cmd) => {
+            match secret_cmd {
+                SecretCmd::Set(SecretSetArgs { name, kind, desc }) => {
+                    let mut value = read_secret_value(kind.into())?;
+                    let meta = vault.set_with_description(
+                        &name,
+                        kind.into(),
+                        std::mem::take(&mut *value),
+                        desc,
+                    )?;
+                    println!("stored {} ({}) id={}", meta.name, meta.kind, meta.id);
+                }
+                SecretCmd::Get(SecretGetArgs { name }) => {
+                    let payload = vault.get(&name)?;
+                    print!("{}", payload.value());
+                    if io::stdout().is_terminal() {
+                        println!();
+                    }
+                }
+                SecretCmd::List(SecretListArgs { json }) => {
+                    let entries = vault.list()?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&entries)?);
+                    } else if entries.is_empty() {
+                        println!("(no secrets)");
+                    } else {
+                        println!("{:<32} {:<12} {:<36} DESCRIPTION", "NAME", "KIND", "ID");
+                        for e in entries {
+                            println!(
+                                "{:<32} {:<12} {:<36} {}",
+                                e.name,
+                                e.kind,
+                                e.id,
+                                e.description.as_deref().unwrap_or("-")
+                            );
+                        }
+                    }
+                }
+                SecretCmd::Describe(SecretDescribeArgs { name, json }) => {
+                    let meta = vault.describe(&name)?;
+                    let res = SecretDescribeResult::from(&meta);
+                    print_secret_describe(&res, json)?;
+                }
+                SecretCmd::Rm(RemoveNameArgs { name, yes }) => {
+                    if confirm_remove("secret", &name, yes)? {
+                        vault.rm(&name)?;
+                        println!("removed {name}");
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Err(other) => other,
+    };
+
+    match *command {
+        Commands::Unlock { password_stdin } => {
+            let secret =
+                resolve_vault_password(password_stdin, "Password or recovery key: ", false)?;
             vault.unlock(&secret)?;
             println!("Unlocked.");
         }
@@ -2648,46 +3166,6 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 println!("entries:     {}", st.entry_count);
             }
         }
-        Commands::Set { name, kind, desc } => {
-            let mut value = read_secret_value(kind.into())?;
-            let meta = vault.set_with_description(
-                &name,
-                kind.into(),
-                std::mem::take(&mut *value),
-                desc,
-            )?;
-            println!("stored {} ({}) id={}", meta.name, meta.kind, meta.id);
-        }
-        Commands::Get { name } => {
-            let payload = vault.get(&name)?;
-            print!("{}", payload.value());
-            if io::stdout().is_terminal() {
-                println!();
-            }
-        }
-        Commands::List { json } => {
-            let entries = vault.list()?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&entries)?);
-            } else if entries.is_empty() {
-                println!("(no secrets)");
-            } else {
-                println!("{:<32} {:<12} {:<36} DESCRIPTION", "NAME", "KIND", "ID");
-                for e in entries {
-                    println!(
-                        "{:<32} {:<12} {:<36} {}",
-                        e.name,
-                        e.kind,
-                        e.id,
-                        e.description.as_deref().unwrap_or("-")
-                    );
-                }
-            }
-        }
-        Commands::Rm { name } => {
-            vault.rm(&name)?;
-            println!("removed {name}");
-        }
         Commands::Workspace { cmd } => {
             let store = WorkspaceStore::new(paths);
             match cmd {
@@ -2696,7 +3174,7 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     name,
                     mode,
                     desc,
-                    overwrite,
+                    force,
                     json,
                 } => {
                     let abs_path = resolve_workspace_add_path(&path)?;
@@ -2704,7 +3182,7 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         Some(n) => n,
                         None => default_workspace_alias(&abs_path)?,
                     };
-                    let entry = if overwrite {
+                    let entry = if force {
                         store.upsert(&alias, &abs_path, mode.into(), desc)?
                     } else {
                         store.add(&alias, &abs_path, mode.into(), desc)?
@@ -2716,6 +3194,31 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                             "workspace {} registered ({}) path={}",
                             entry.name, entry.mode, entry.path
                         );
+                    }
+                }
+                WorkspaceCmd::Show {
+                    name,
+                    machine,
+                    json,
+                } => {
+                    if machine
+                        .as_deref()
+                        .is_some_and(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("local"))
+                    {
+                        anyhow::bail!(
+                            "remote workspace show requires the daemon; unset SM_NO_DAEMON"
+                        );
+                    }
+                    let w = store.get(&name)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&w)?);
+                    } else {
+                        println!("name:        {}", w.name);
+                        println!("mode:        {}", w.mode);
+                        println!("path:        {}", w.path);
+                        if let Some(desc) = &w.description {
+                            println!("description: {desc}");
+                        }
                     }
                 }
                 WorkspaceCmd::List { machine, json } => {
@@ -2745,9 +3248,11 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         }
                     }
                 }
-                WorkspaceCmd::Rm { name } => {
-                    store.remove(&name)?;
-                    println!("removed workspace {name}");
+                WorkspaceCmd::Rm(RemoveNameArgs { name, yes }) => {
+                    if confirm_remove("workspace", &name, yes)? {
+                        store.remove(&name)?;
+                        println!("removed workspace {name}");
+                    }
                 }
             }
         }
@@ -2761,7 +3266,7 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 secret,
                 jumps,
                 remote_sm_bin,
-                hub_enabled,
+                hub,
                 desc,
                 cluster_key_out,
                 json,
@@ -2784,7 +3289,7 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     remote_sm_bin,
                 )?;
                 let identity = LocalMachineIdentity::init_cluster(&paths, &name)?;
-                let rec = identity.to_machine_record(desc, ssh, hub_enabled)?;
+                let rec = identity.to_machine_record(desc, ssh, hub)?;
                 MachineStore::new(paths.clone()).upsert(rec)?;
                 if let Some(out_file) = cluster_key_out {
                     write_cluster_key_file(&out_file, &identity.cluster_key)?;
@@ -2804,6 +3309,23 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     );
                 }
             }
+            MachineCmd::Show { selector, json } => {
+                let m = MachineStore::new(paths).get(&selector)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&m)?);
+                } else {
+                    println!("name:        {}", m.name);
+                    println!("machine_id:  {}", m.machine_id);
+                    println!("platform:    {}", m.platform);
+                    println!("hub_enabled: {}", m.hub_enabled);
+                    if let Some(ssh) = &m.ssh {
+                        println!("ssh:         {}@{}:{}", ssh.user, ssh.host, ssh.port);
+                    }
+                    if let Some(desc) = &m.description {
+                        println!("description: {desc}");
+                    }
+                }
+            }
             MachineCmd::List { json } => {
                 let records = MachineStore::new(paths).list()?;
                 if json {
@@ -2816,18 +3338,19 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     }
                 }
             }
-            MachineCmd::Rm { selector } => {
-                MachineStore::new(paths).remove(&selector)?;
-                println!("removed machine {selector}");
+            MachineCmd::Rm(RemoveSelectorArgs { selector, yes }) => {
+                if confirm_remove("machine", &selector, yes)? {
+                    MachineStore::new(paths).remove(&selector)?;
+                    println!("removed machine {selector}");
+                }
             }
             MachineCmd::Set { .. } => {
                 anyhow::bail!("sm machine set requires the daemon; unset SM_NO_DAEMON");
             }
-            MachineCmd::ExportJoin { .. }
+            MachineCmd::Export { .. }
             | MachineCmd::Join { .. }
-            | MachineCmd::KeygenCluster { .. }
-            | MachineCmd::ExportClusterKey { .. }
-            | MachineCmd::JoinInit { .. } => unreachable!(),
+            | MachineCmd::Keygen { .. }
+            | MachineCmd::ExportKey { .. } => unreachable!(),
         },
         Commands::Sync { .. } => {
             anyhow::bail!(
@@ -2856,36 +3379,60 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
             );
         }
         Commands::Init { .. }
+        | Commands::Completions { .. }
         | Commands::Daemon { .. }
         | Commands::Mcp
         | Commands::PeerRpc
         | Commands::Migrate { .. }
         | Commands::Passwd { .. }
-        | Commands::Audit { .. } => unreachable!(),
+        | Commands::Audit { .. }
+        | Commands::Secret { .. }
+        | Commands::Set(_)
+        | Commands::Get(_)
+        | Commands::List(_)
+        | Commands::Describe(_)
+        | Commands::Rm(_) => unreachable!(),
     }
     Ok(())
 }
 
-fn resolve_password(
-    provided: Option<String>,
+fn read_line_trimmed(reader: &mut impl BufRead) -> anyhow::Result<Option<String>> {
+    let mut s = String::new();
+    let n = reader.read_line(&mut s)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    Ok(Some(s.trim_end_matches(['\r', '\n']).to_string()))
+}
+
+fn resolve_vault_password(
+    password_stdin: bool,
     prompt: &str,
     confirm: bool,
 ) -> anyhow::Result<String> {
-    if let Some(p) = provided {
-        if p.is_empty() {
-            anyhow::bail!(sm_core::Error::InvalidInput(
-                "password must not be empty".into()
-            ));
-        }
-        return Ok(p);
-    }
-    if !io::stdin().is_terminal() {
-        let mut s = String::new();
-        io::stdin().read_line(&mut s)?;
-        let s = s.trim_end_matches(['\r', '\n']).to_string();
+    if password_stdin {
+        let stdin = io::stdin();
+        let mut lock = stdin.lock();
+        let s = read_line_trimmed(&mut lock)?.unwrap_or_default();
         if s.is_empty() {
             anyhow::bail!(sm_core::Error::InvalidInput(
-                "password required (prompt, --password, or SM_PASSWORD)".into()
+                "password from stdin must not be empty".into()
+            ));
+        }
+        return Ok(s);
+    }
+    if let Ok(env_pw) = std::env::var("SM_PASSWORD") {
+        if !env_pw.is_empty() {
+            return Ok(env_pw);
+        }
+    }
+    if !io::stdin().is_terminal() {
+        let stdin = io::stdin();
+        let mut lock = stdin.lock();
+        let s = read_line_trimmed(&mut lock)?.unwrap_or_default();
+        if s.is_empty() {
+            anyhow::bail!(sm_core::Error::InvalidInput(
+                "password required (prompt, --password-stdin, or SM_PASSWORD)".into()
             ));
         }
         return Ok(s);
@@ -2905,6 +3452,80 @@ fn resolve_password(
         }
     }
     Ok(p1)
+}
+
+fn resolve_passwd_pair(password_stdin: bool) -> anyhow::Result<(String, String)> {
+    if password_stdin {
+        let stdin = io::stdin();
+        let mut lock = stdin.lock();
+        let current = read_line_trimmed(&mut lock)?.unwrap_or_default();
+        let new_pw = read_line_trimmed(&mut lock)?.unwrap_or_default();
+        if current.is_empty() || new_pw.is_empty() {
+            anyhow::bail!(sm_core::Error::InvalidInput(
+                "passwd --password-stdin expects current password on line 1 and new password on line 2".into()
+            ));
+        }
+        return Ok((current, new_pw));
+    }
+
+    let env_cur = std::env::var("SM_PASSWORD").ok().filter(|s| !s.is_empty());
+    let env_new = std::env::var("SM_NEW_PASSWORD")
+        .ok()
+        .filter(|s| !s.is_empty());
+    if let (Some(c), Some(n)) = (env_cur.clone(), env_new.clone()) {
+        return Ok((c, n));
+    }
+
+    if !io::stdin().is_terminal() {
+        let stdin = io::stdin();
+        let mut lock = stdin.lock();
+        let current = match env_cur {
+            Some(c) => c,
+            None => read_line_trimmed(&mut lock)?.unwrap_or_default(),
+        };
+        let new_pw = match env_new {
+            Some(n) => n,
+            None => read_line_trimmed(&mut lock)?.unwrap_or_default(),
+        };
+        if current.is_empty() || new_pw.is_empty() {
+            anyhow::bail!(sm_core::Error::InvalidInput(
+                "passwd requires current and new password (TTY, --password-stdin, or SM_PASSWORD + SM_NEW_PASSWORD)".into()
+            ));
+        }
+        return Ok((current, new_pw));
+    }
+
+    let current = match env_cur {
+        Some(c) => c,
+        None => {
+            let p = rpassword::prompt_password("Current password: ")?;
+            if p.is_empty() {
+                anyhow::bail!(sm_core::Error::InvalidInput(
+                    "password must not be empty".into()
+                ));
+            }
+            p
+        }
+    };
+    let new_pw = match env_new {
+        Some(n) => n,
+        None => {
+            let p1 = rpassword::prompt_password("New password: ")?;
+            if p1.is_empty() {
+                anyhow::bail!(sm_core::Error::InvalidInput(
+                    "password must not be empty".into()
+                ));
+            }
+            let p2 = rpassword::prompt_password("Confirm password: ")?;
+            if p1 != p2 {
+                anyhow::bail!(sm_core::Error::InvalidInput(
+                    "passwords do not match".into()
+                ));
+            }
+            p1
+        }
+    };
+    Ok((current, new_pw))
 }
 
 fn read_secret_value(kind: SecretKind) -> anyhow::Result<Zeroizing<String>> {
@@ -2943,10 +3564,6 @@ fn normalize_secret_value(
     Ok(buf)
 }
 
-// silence unused import in some cfgs
-#[allow(dead_code)]
-fn _touch_describe(_: SecretDescribeResult) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2966,5 +3583,51 @@ mod tests {
         let input = Zeroizing::new("fixture-secret\r\n".to_owned());
         let output = normalize_secret_value(SecretKind::Token, input).unwrap();
         assert_eq!(&*output, "fixture-secret");
+    }
+
+    #[test]
+    fn parse_duration_ms_valid_and_invalid() {
+        assert_eq!(parse_duration_ms("500ms").unwrap(), 500);
+        assert_eq!(parse_duration_ms("30s").unwrap(), 30_000);
+        assert_eq!(parse_duration_ms("2m").unwrap(), 120_000);
+        assert_eq!(parse_duration_ms("1h").unwrap(), 3_600_000);
+        assert_eq!(parse_duration_ms("1m30s").unwrap(), 90_000);
+        assert_eq!(parse_duration_ms(" 1h2m3s4ms ").unwrap(), 3_723_004);
+
+        assert!(parse_duration_ms("").is_err());
+        assert!(parse_duration_ms("1000").is_err());
+        assert!(parse_duration_ms("0s").is_err());
+        assert!(parse_duration_ms("5d").is_err());
+        assert!(parse_duration_ms("abc").is_err());
+        assert!(parse_duration_ms("-5s").is_err());
+        assert!(parse_duration_ms("999999999999999999h").is_err());
+    }
+
+    #[test]
+    fn completions_include_standard_names_and_hide_peer_rpc() {
+        let cmd = Cli::command();
+        for shell in [
+            completions::ShellArg::Bash,
+            completions::ShellArg::Zsh,
+            completions::ShellArg::Fish,
+            completions::ShellArg::Powershell,
+        ] {
+            let mut buf = Vec::new();
+            completions::write_completions(&cmd, shell, &mut buf).unwrap();
+            let text = String::from_utf8(buf).unwrap();
+            assert!(text.contains("secret"), "missing secret in {shell:?}");
+            assert!(
+                text.contains("private-key"),
+                "missing private-key in {shell:?}"
+            );
+            assert!(
+                text.contains("workspace-dev"),
+                "missing workspace-dev in {shell:?}"
+            );
+            assert!(
+                !text.contains("peer-rpc"),
+                "hidden peer-rpc leaked in {shell:?}"
+            );
+        }
     }
 }

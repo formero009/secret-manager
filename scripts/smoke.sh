@@ -120,7 +120,7 @@ BACKUP="$TMP/backup.smpkg"
 echo "==> migrate keygen"
 "$SM_BIN" migrate keygen "$MIGRATION_KEY" >/dev/null
 echo "==> migrate export $BACKUP"
-"$SM_BIN" migrate export "$BACKUP" --migration-key-file "$MIGRATION_KEY" >/dev/null
+"$SM_BIN" migrate export "$BACKUP" -k "$MIGRATION_KEY" >/dev/null
 [[ -f "$BACKUP" ]] || {
   echo "export missing $BACKUP" >&2
   exit 1
@@ -128,7 +128,7 @@ echo "==> migrate export $BACKUP"
 
 echo "==> migrate import into second SM_HOME"
 export SM_HOME="$HOME_B"
-"$SM_BIN" migrate import "$BACKUP" --migration-key-file "$MIGRATION_KEY" >/dev/null
+"$SM_BIN" migrate import "$BACKUP" -k "$MIGRATION_KEY" >/dev/null
 echo "==> unlock + list after import"
 "$SM_BIN" unlock >/dev/null
 LIST2="$("$SM_BIN" list)"
@@ -143,19 +143,19 @@ BARE_GIT="$TMP/sync-bare.git"
 mkdir -p "$BARE_GIT"
 git -C "$BARE_GIT" init --bare -q
 
-SM_HOME="$HOME_A" "$SM_BIN" machine init --name smoke-a --cluster-key-out "$CLUSTER_KEY" >/dev/null
-SM_HOME="$HOME_B" "$SM_BIN" machine join-init --name smoke-b --cluster-key-file "$CLUSTER_KEY" >/dev/null
+SM_HOME="$HOME_A" "$SM_BIN" machine init smoke-a --cluster-key-out "$CLUSTER_KEY" >/dev/null
+SM_HOME="$HOME_B" "$SM_BIN" machine join smoke-b --cluster-key-file "$CLUSTER_KEY" >/dev/null
 
-SM_HOME="$HOME_A" "$SM_BIN" sync config \
-  --git-enabled true \
-  --git-repo-path "$TMP/git-a" \
-  --git-remote "$BARE_GIT" \
-  --git-branch main >/dev/null
-SM_HOME="$HOME_B" "$SM_BIN" sync config \
-  --git-enabled true \
-  --git-repo-path "$TMP/git-b" \
-  --git-remote "$BARE_GIT" \
-  --git-branch main >/dev/null
+SM_HOME="$HOME_A" "$SM_BIN" sync config git \
+  --enable \
+  --repo "$TMP/git-a" \
+  --remote "$BARE_GIT" \
+  --branch main >/dev/null
+SM_HOME="$HOME_B" "$SM_BIN" sync config git \
+  --enable \
+  --repo "$TMP/git-b" \
+  --remote "$BARE_GIT" \
+  --branch main >/dev/null
 
 SYNC_SECRET="sync-secret-only-on-a-DO-NOT-LEAK"
 printf '%s\n' "$SYNC_SECRET" | SM_HOME="$HOME_A" "$SM_BIN" set sync/from-a --kind token --desc "synced via git" >/dev/null
@@ -174,6 +174,22 @@ if git -C "$BARE_GIT" cat-file --batch-all-objects --batch | grep -q "$SYNC_SECR
   echo "PLAINTEXT LEAK in bare git sync repository!" >&2
   exit 1
 fi
+
+echo "==> secret describe + completions smoke"
+DESC_OUT="$(SM_HOME="$HOME_A" "$SM_BIN" secret describe api/tok)"
+echo "$DESC_OUT" | grep -q 'smoke API credential' || {
+  echo "secret describe missing description: $DESC_OUT" >&2
+  exit 1
+}
+if echo "$DESC_OUT" | grep -q "$SECRET_VAL"; then
+  echo "PLAINTEXT LEAK in secret describe output: $DESC_OUT" >&2
+  exit 1
+fi
+COMP_OUT="$("$SM_BIN" completions zsh)"
+echo "$COMP_OUT" | grep -q 'private-key' || {
+  echo "completions zsh missing private-key" >&2
+  exit 1
+}
 
 SM_HOME="$HOME_A" "$SM_BIN" daemon stop >/dev/null 2>&1 || true
 SM_HOME="$HOME_B" "$SM_BIN" daemon stop >/dev/null 2>&1 || true

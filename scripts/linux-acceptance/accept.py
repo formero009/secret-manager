@@ -334,7 +334,7 @@ class Acceptance:
             extra_env={"SM_NO_DAEMON": "1"},
         )
         self.run_sm(
-            ["set", "ssh/target-key", "--kind", "private_key"],
+            ["set", "ssh/target-key", "--kind", "private-key"],
             input_text=self.private_key,
             extra_env={"SM_NO_DAEMON": "1"},
         )
@@ -516,9 +516,7 @@ class Acceptance:
                     "put",
                     "--profile",
                     "direct",
-                    "--local",
                     str(human_local),
-                    "--remote",
                     "/tmp/pm1-human-put.txt",
                 ]
             )

@@ -439,13 +439,7 @@ fn local_workspace_agent_mcp_and_rpc_full_cycle() {
     // Human cannot register $SM_HOME as a workspace.
     sm_cmd()
         .env("SM_HOME", &home)
-        .args([
-            "workspace",
-            "add",
-            home.to_str().unwrap(),
-            "--name",
-            "bad-sm",
-        ])
+        .args(["workspace", "add", home.to_str().unwrap(), "-n", "bad-sm"])
         .assert()
         .failure();
 
@@ -456,11 +450,11 @@ fn local_workspace_agent_mcp_and_rpc_full_cycle() {
             "workspace",
             "add",
             repo.to_str().unwrap(),
-            "--name",
+            "-n",
             "demo",
-            "--mode",
+            "-m",
             "workspace-dev",
-            "--desc",
+            "-d",
             "Local test repo",
         ])
         .assert()
@@ -865,7 +859,7 @@ fi
             "migrate",
             "export",
             mig_pkg_file.to_str().unwrap(),
-            "--migration-key-file",
+            "--key-file",
             mig_key_file.to_str().unwrap(),
         ])
         .assert()
@@ -879,7 +873,6 @@ fi
         .args([
             "machine",
             "init",
-            "--name",
             "node-a",
             "--desc",
             "Primary workstation A",
@@ -889,19 +882,17 @@ fi
         .assert()
         .success();
 
-    // Bootstrap Node B in one command using `join-init --migrate-package --cluster-key-file`.
+    // Bootstrap Node B in one command using `join <name> <seed> --cluster-key-file`.
     sm_cmd()
         .env("SM_HOME", &home_b)
         .args([
             "machine",
-            "join-init",
-            "--name",
+            "join",
             "node-b",
+            mig_pkg_file.to_str().unwrap(),
             "--cluster-key-file",
             cluster_key_file.to_str().unwrap(),
-            "--migrate-package",
-            mig_pkg_file.to_str().unwrap(),
-            "--migration-key-file",
+            "--key-file",
             mig_key_file.to_str().unwrap(),
             "--host",
             "node-b.local",
@@ -1021,7 +1012,7 @@ fi
     // Configure sync.json on Node A via `sm sync config`.
     sm_cmd()
         .env("SM_HOME", &home_a)
-        .args(["sync", "config", "--direct-enabled", "true", "--json"])
+        .args(["sync", "config", "direct", "--enable", "--json"])
         .assert()
         .success();
 
@@ -1046,11 +1037,11 @@ fi
             "workspace",
             "add",
             ws_b_dir.to_str().unwrap(),
-            "--name",
+            "-n",
             "repo-b",
-            "--mode",
+            "-m",
             "workspace-dev",
-            "--desc",
+            "-d",
             "Code repo on Node B",
         ])
         .assert()
@@ -1277,9 +1268,7 @@ fi
             "put",
             "-p",
             "ext-c",
-            "--local",
             upload_src.to_str().unwrap(),
-            "--remote",
             "/data/uploaded.bin",
             "--json",
         ])
@@ -1311,10 +1300,8 @@ fi
             "get",
             "-p",
             "ext-c",
-            "--local",
-            download_dst.to_str().unwrap(),
-            "--remote",
             "/data/from_c.bin",
+            download_dst.to_str().unwrap(),
             "--json",
         ])
         .output()

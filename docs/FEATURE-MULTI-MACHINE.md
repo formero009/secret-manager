@@ -159,8 +159,8 @@ $SM_HOME/                                # 默认 ~/.sm（Windows 为 %USERPROFI
 
 - `cluster_key`：32 字节 CSPRNG 随机密钥（文本编码采用 `smc1_` + RFC 4648 Base32 无 padding 或规范 Base64，解码后固定 32 字节），内存中实现 `ZeroizeOnDrop`。
 - `sm machine init` 生成全新 `cluster_key` 与本机 `machine_id` 并写入共享名册 `vault/machines/<machine_id>.json`。
-- **单包一键入群（首选）**：`sm machine export-join <dest>` 将 vault 快照与一次性 `vault/.cluster_join.json`（含 `cluster_key` 与可移植同步模板）打包为 package v2 `.smpkg`；新机运行 `sm machine join <pkg> --name <machine_name> [--hub-enabled]` 在私有 staging 中完成校验、擦除 `.cluster_join.json` 并原子落盘本机专属 `machine.json`、`sync.json` 与集群名册，导入后本地 `sm unlock` 即可投入使用。
-- 亦保留 `sm machine join-init` 向后兼容（经隐藏 TTY 或 `0600` 密钥文件提供 `cluster_key`，禁止普通 argv 明文），绝不覆盖其他节点身份。
+- **单包一键入群（首选）**：`sm machine export <dest>` 将 vault 快照与一次性 `vault/.cluster_join.json`（含 `cluster_key` 与可移植同步模板）打包为 package v2 `.smpkg`；新机运行 `sm machine join <name> <pkg> [--hub]` 在私有 staging 中完成校验、擦除 `.cluster_join.json` 并原子落盘本机专属 `machine.json`、`sync.json` 与集群名册，导入后本地 `sm unlock` 即可投入使用。
+- 亦支持通过 `sm machine join <name> [pkg] --cluster-key-file <0600-file>` 手动指定独立集群密钥文件（经隐藏 TTY 或 `0600` 密钥文件提供 `cluster_key`，禁止普通 argv 明文），绝不覆盖其他节点身份。
 - Agent RPC/MCP **绝不可读取 `machine.json` 或返回 `cluster_key`**。
 
 #### 4. 集群共享节点名册 `$SM_HOME/vault/machines/<machine_id>.json`（`MachineRecord`）
@@ -242,7 +242,7 @@ $SM_HOME/                                # 默认 ~/.sm（Windows 为 %USERPROFI
 ```
 
 - 所有外部后端认证凭据（S3 AK/SK、Hub 准入 Token）均**仅存 vault `secret_ref` 字符串**，绝不写明文。
-- `auto_sync_on_change` 默认为 `true`（可通过 `sm sync config --auto-sync <true|false>` 调整）：当本地 secret/profile/machine 发生写操作时，daemon 经单飞防抖（~150ms 合并批量写）在后台异步同步已启用的后端，不阻塞前台 RPC。
+- `auto_sync_on_change` 默认为 `true`（可通过 `sm sync config auto on|off` 调整）：当本地 secret/profile/machine 发生写操作时，daemon 经单飞防抖（~150ms 合并批量写）在后台异步同步已启用的后端，不阻塞前台 RPC。
 
 #### 7. 软删除墓碑 `$SM_HOME/vault/tombstones.json`（`TombstoneRecord`）
 
@@ -549,7 +549,7 @@ Offset  Size   Field
 | `workspace.add` / `workspace.rm` | ✅ | ❌ | 注册/移除工作区及修改沙箱档位（human 专属） |
 | `sync.status` | ✅ | ✅（只读摘要） | 查看同步后端启用状态、`auto_sync_on_change` 与连接摘要（无凭据明文） |
 | `sync.run` | ✅ | ✅（按需密文同步） | 触发人类已配置后端的密文拉齐/推送，仅返回无敏感计数的合并与 GC 摘要（不可改配置） |
-| `sync.config`（本机 CLI） | ✅ | ❌ | 修改 `$SM_HOME/sync.json` 后端与 `--auto-sync` 开关（human 专属） |
+| `sync.config`（本机 CLI） | ✅ | ❌ | 修改 `$SM_HOME/sync.json` 后端与 `auto on|off` 开关（human 专属） |
 | `use.ssh` / `use.transfer` / `use.http`（新增可选 `via`） | ✅ | ✅ | 支持按 `via` 或 Profile 默认 `via_machine` 借道 |
 
 ### 8.2 MCP 工具映射增量

@@ -49,7 +49,7 @@ sm 的答案：**保管与使用分离，Agent 可用而不可见。**
 |------|------|
 | AI Agent 调用付费 API | Key 存 vault，Agent 走 `use_http` 或 config profile，上下文无明文 |
 | Agent SSH 远程运维 | 密码 / 私钥 / 跳板链代执行远程命令，可多命令合并复用连接 |
-| CLI 工具鉴权 | `sm run --with api/github=GITHUB_TOKEN -- gh api user`，密钥只存在于该进程 |
+| CLI 工具鉴权 | `sm run -w api/github=GITHUB_TOKEN -- gh api user`，密钥只存在于该进程 |
 | 个人密码管理 | `set` / `get` / `list`，值走 stdin，从不进入命令行参数 |
 | 换机 / 备份 | `migrate export` / `import`，完整校验后原子安装，导入后仍保持上锁 |
 
@@ -67,10 +67,11 @@ cargo build --release -p sm
 30 秒上手：
 
 ```bash
-sm init                                             # 创建 vault：口令 + 恢复密钥
-echo 'my-token' | sm set api/github --kind token    # 值走 stdin，不进 argv
-sm list
-sm run --with api/github=GITHUB_TOKEN -- gh api user   # 代执行：明文不出现在输出
+sm init                                                # 创建 vault：口令 + 恢复密钥
+echo 'my-token' | sm set api/github -k token            # 值走 stdin，不进 argv
+sm secret ls                                            # 或 sm list / sm ls
+sm secret describe api/github                           # 查看元数据与备注（无明文）
+sm run -w api/github=GITHUB_TOKEN -- gh api user        # 代执行：明文不出现在输出
 sm lock
 ```
 
@@ -114,31 +115,32 @@ Agent ──MCP/RPC（agent token）▶ │  sm daemon  │ ── run / ssh / h
 
 | 命令 | 说明 |
 |------|------|
-| `sm init` | 创建 vault，口令 + base32 恢复密钥 |
-| `sm unlock` / `lock` / `status` | 会话管理 |
-| `sm set` / `get` / `list` / `rm` | 人用 CRUD（支持 `--desc` 非敏感备注；get 仅 human） |
-| `sm run --with NAME[=ENV] -- cmd…` | 注入 env 后执行（策略 allowlist） |
-| `sm profile …` / `sm ssh` / `sm http` / `sm transfer` | profile 管理（支持 `--desc`/`--via`）与远程命令/HTTP/文件传输 |
-| `sm machine init\|export-join\|join\|set\|list\|rm` | 多机集群身份、单文件一键入群与受控机名册管理 |
-| `sm workspace add\|list\|rm` | 本机授权代码工作区与沙箱档位管理 |
-| `sm sync [status\|config]` | 多机密文增量同步（Direct / Git / S3 / Hub，支持变更后自动后台同步） |
+| `sm init [--password-stdin]` | 创建 vault，口令 + base32 恢复密钥（不接受明文 `--password` 参数） |
+| `sm unlock [--password-stdin]` / `lock` / `status` | 会话管理 |
+| `sm secret set\|get\|ls\|describe\|rm`（顶层亦有 `set`/`get`/`ls`/`describe`/`rm`） | 人用 CRUD（支持 `-k private-key`、`-d` 非敏感备注、`-y` 跳过删除确认；get 仅 human） |
+| `sm run -w NAME[=ENV] [-t 1m] -- cmd…` | 注入 env 后执行（策略 allowlist） |
+| `sm profile …` / `sm ssh` / `sm http` / `sm transfer` | profile 管理（`-d`/`--via`）、`curl` 风格 HTTP、`scp` 风格传输（`-r`、`-t 2m`） |
+| `sm machine init\|export\|join\|set\|show\|ls\|rm\|keygen\|export-key` | 多机集群身份、单文件一键入群与受控机名册管理 |
+| `sm workspace add\|show\|ls\|rm` | 本机授权代码工作区与沙箱档位管理 |
+| `sm sync [status\|config <show\|auto\|direct\|git\|s3\|hub>]` | 多机密文增量同步（支持变更后自动后台同步） |
 | `sm hub keygen\|run\|online` | 内置零信任中控服务与在线受控机查看 |
-| `sm migrate keygen\|export\|import\|convert-v1` | 安全迁移（`.smpkg`） |
-| `sm passwd` | 改口令（保留恢复密钥 slot） |
+| `sm migrate keygen\|export\|import\|convert-v1` | 安全迁移（`.smpkg`，`-k/--key-file`） |
+| `sm passwd [--password-stdin]` | 改口令（保留恢复密钥 slot） |
 | `sm audit [-n N]` | 最近审计行（仅元数据） |
+| `sm completions <bash\|zsh\|fish\|powershell>` | 生成 Shell Tab 自动补全脚本 |
 | `sm daemon run\|start\|stop\|status` | 守护进程 |
 | `sm mcp` | MCP stdio 适配（agent，无 get） |
 
 日常示例：
 
 ```bash
-sm set ssh/prod --kind password                     # 值走 stdin / 交互
+sm set ssh/prod -k password                         # 值走 stdin / 交互
 sm profile set jumper --host bastion.example --user ops \
   --auth-type password --secret ssh/prod            # SSH profile（可含跳板链）
-sm ssh jumper -- uptime
+sm ssh jumper -t 2m -- uptime
 
-echo 'sk-...' | sm set llm/openai --kind token
-sm profile set llm/openai --action config --labels llm \
+echo 'sk-...' | sm set llm/openai -k token
+sm profile set llm/openai -a config --labels llm \
   --data '{"base_url":"https://api.openai.com/v1","model":"gpt-4o","api_key":{"$secret":"llm/openai"}}'
 sm profile show llm/openai --json                   # agent 同权可读；无明文 key
 ```
@@ -182,48 +184,48 @@ MCP 工具集：`secret_list`、`secret_describe`、`profile_list`、`profile_ge
 
 ```bash
 # 机器 A：初始化集群、配置好同步后端（如 Hub/S3），然后导出单个加密入群包
-sm machine init --name mac-office --hub-enabled
-sm machine export-join /secure/join.smpkg
-# （终端一次性显示 smk1_ 迁移密钥；自动化场景可传 --migration-key-file /secure/migration.key）
+sm machine init mac-office --hub
+sm machine export /secure/join.smpkg
+# （终端一次性显示 smk1_ 迁移密钥；自动化场景可传 -k /secure/migration.key）
 
 # 机器 B（空的 SM_HOME）：凭单个 .smpkg 与迁移密钥一键入群并解锁
-sm machine join /secure/join.smpkg --name linux-home --hub-enabled
+sm machine join linux-home /secure/join.smpkg --hub
 sm unlock
 ```
 
 - **同源校验防混库**：集群内所有节点基于主密钥指纹（`lineage_id`）强制校验同源性，误用独立 `sm init` 产生的新库会被自动拦截，不会污染已有 vault。
-- **变更后无感自动同步**：`auto_sync_on_change` 默认开启——在任一节点执行 `sm set`/`rm`/`profile set`/`machine` 变更落盘后，daemon 会在后台防抖（~150ms 合并批量写入）自动异步推送密文同步，无需每次手动敲 `sm sync`（可用 `sm sync config --auto-sync false` 关闭）。Agent 也可经 MCP `sync_now` / `sync_status` 按需拉齐最新密文，但无权修改同步配置。
+- **变更后无感自动同步**：`auto_sync_on_change` 默认开启——在任一节点执行 `sm set`/`rm`/`profile set`/`machine` 变更落盘后，daemon 会在后台防抖（~150ms 合并批量写入）自动异步推送密文同步，无需每次手动敲 `sm sync`（可用 `sm sync config auto off` 关闭）。Agent 也可经 MCP `sync_now` / `sync_status` 按需拉齐最新密文，但无权修改同步配置。
 - **退役节点自动 GC**：使用 `sm machine rm <name>` 退役机器后，旧机器的滞留同步包会被忽略，Git / S3 / `sm hub` 会在同步时自动物理清理退役机器的孤儿密文包。
-- （如需手动拆分迁移包与集群密钥，旧版 `sm machine join-init` 命令仍保持向后兼容。）
+- （如需手动拆分迁移包与集群密钥，可执行 `sm machine join <name> [pkg] --cluster-key-file /secure/cluster.key -k /secure/migration.key`。）
 
 ### 2. 配置同步后端并执行 `sm sync`
 
 ```bash
 # 方式 A：私有 Git 仓库（locked 状态也可直接密文同步）
-sm sync config --git-enabled true \
-  --git-repo-path ~/.sm-sync-repo \
-  --git-remote git@example.com:you/sm-vault-sync.git \
-  --git-branch main
+sm sync config git --enable \
+  --repo ~/.sm-sync-repo \
+  --remote git@example.com:you/sm-vault-sync.git \
+  --branch main
 sm sync
 
 # 方式 B：S3 兼容对象存储（凭据仅存 secret ref）
-printf '%s' "$AK" | sm set s3/ak --kind token
-printf '%s' "$SK" | sm set s3/sk --kind password
-sm sync config --s3-enabled true \
-  --s3-endpoint https://s3.example.com --s3-region us-east-1 \
-  --s3-bucket my-sm-bucket --s3-prefix prod --s3-path-style true \
-  --s3-access-key-secret s3/ak --s3-secret-key-secret s3/sk
+printf '%s' "$AK" | sm set s3/ak -k token
+printf '%s' "$SK" | sm set s3/sk -k password
+sm sync config s3 --enable \
+  --endpoint https://s3.example.com --region us-east-1 \
+  --bucket my-sm-bucket --prefix prod --path-style \
+  --access-key-secret s3/ak --secret-key-secret s3/sk
 sm sync
 
 # 方式 C：自托管零信任 sm hub（公网小机运行，双内网机器出站反向建连）
 sm hub keygen /etc/sm-hub/hub.token
-sm hub run --listen 0.0.0.0:8443 --data-dir /var/lib/sm-hub --token-file /etc/sm-hub/hub.token
+sm hub run -l 0.0.0.0:8443 --data-dir /var/lib/sm-hub -k /etc/sm-hub/hub.token
 
 # 在每台内网受控机上导入 hub token 并启用（解锁后自动建立反向长连接）
-sm set hub/token --kind token < /secure/hub.token
-sm sync config --hub-enabled true \
-  --hub-url smhub://hub.example.com:8443 \
-  --hub-auth-token-secret hub/token
+sm set hub/token -k token < /secure/hub.token
+sm sync config hub --enable \
+  --url smhub://hub.example.com:8443 \
+  --token-secret hub/token
 sm hub online       # 查看当前在线受控机（由 daemon 代查，CLI 不读取明文 token）
 sm sync             # 经 Hub 盲存储完成双向增量密文同步
 ```
@@ -234,8 +236,9 @@ sm sync             # 经 Hub 盲存储完成双向增量密文同步
 
 ```bash
 # 在目标受控机（如 linux-home）上授权代码目录
-sm workspace add ~/projects/my-app --name my-app --mode workspace-dev --desc "后端服务仓库"
-sm workspace list
+sm workspace add ~/projects/my-app -n my-app -m workspace-dev -d "后端服务仓库"
+sm workspace ls
+sm workspace show my-app
 ```
 
 - **三档沙箱**：`readonly`（只读白名单、禁写与禁多行脚本）、`workspace-dev`（默认，仅工作区内可写，封锁工作区外写与 `.git/hooks`/`.git/config` 改写、拦截提权/破坏性命令）、`full`（放开执行限制，仍保留敏感路径黑名单与输出脱敏）
@@ -249,13 +252,14 @@ sm workspace list
 ```bash
 # 为外部服务器 Profile 绑定默认借道受控机
 sm profile set prod-db-box --host 10.20.0.8 --user ops \
-  --auth-type private_key --secret ssh/prod-key \
-  --via linux-home --desc "仅办公内网可达的生产跳板"
+  --auth-type private-key --secret ssh/prod-key \
+  --via linux-home -d "仅办公内网可达的生产跳板"
 
 # 本机执行，自动经 linux-home 借道（也可单次用 --via <machine> 或 --via local 覆盖）
-sm ssh prod-db-box -- uptime
-sm http --url 'http://10.20.0.8:8080/health' --header 'Authorization: Bearer {{secret:api/internal}}' --via linux-home
-sm transfer put -p prod-db-box --local ./release.tar.gz --remote /tmp/release.tar.gz
+sm ssh prod-db-box -t 2m -- uptime
+sm http http://10.20.0.8:8080/health -H 'Authorization: Bearer {{secret:api/internal}}' --via linux-home
+sm transfer put -p prod-db-box ./release.tar.gz /tmp/release.tar.gz
+sm transfer get -p prod-db-box /var/log/app.log ./app.log
 ```
 
 - `use.http` 借道时，`{{secret:...}}` 占位符仅在目标受控机本地展开，响应脱敏后回传；
@@ -273,12 +277,10 @@ sm transfer put -p prod-db-box --local ./release.tar.gz --remote /tmp/release.ta
 ```bash
 # 机器 A：key file 只创建一次，经安全渠道带到机器 B
 sm migrate keygen /secure/path/migration.key
-sm migrate export ./sm-backup.smpkg \
-  --migration-key-file /secure/path/migration.key
+sm migrate export ./sm-backup.smpkg -k /secure/path/migration.key
 
 # 机器 B（空的 SM_HOME）
-sm migrate import ./sm-backup.smpkg \
-  --migration-key-file /secure/path/migration.key
+sm migrate import ./sm-backup.smpkg -k /secure/path/migration.key
 sm unlock    # 原口令或恢复密钥
 ```
 
@@ -292,8 +294,21 @@ sm unlock    # 原口令或恢复密钥
 
 ```bash
 sm passwd
-# 或
-SM_PASSWORD=old sm passwd --new-password new
+# 或非交互（第 1 行当前口令，第 2 行新口令）
+printf '%s\n%s\n' "$OLD_PW" "$NEW_PW" | sm passwd --password-stdin
+```
+
+## Shell 自动补全
+
+```bash
+# Zsh
+sm completions zsh > "${fpath[1]}/_sm"
+# Bash
+sm completions bash > /etc/bash_completion.d/sm
+# Fish
+sm completions fish > ~/.config/fish/completions/sm.fish
+# PowerShell
+sm completions powershell > sm.ps1
 ```
 
 需要当前登录口令验证后重写 password slot；**恢复密钥 slot 保留**，主密钥不变，条目无需重加密。

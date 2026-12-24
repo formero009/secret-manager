@@ -429,7 +429,7 @@ fn redteam_use_ssh_and_profiles_block_option_and_config_newline_injection() {
     // Human CLI `machine set` must reject option/newline-injected SSH endpoint fields.
     sm_cmd()
         .env("SM_HOME", &home)
-        .args(["machine", "init", "--name", "local-box"])
+        .args(["machine", "init", "local-box"])
         .assert()
         .success();
 
@@ -516,9 +516,9 @@ fn redteam_workspace_sandbox_blocks_env_git_bypass_and_readonly_hijack() {
             "workspace",
             "add",
             ws.to_str().unwrap(),
-            "--name",
+            "-n",
             "dev",
-            "--mode",
+            "-m",
             "workspace-dev",
         ])
         .assert()
@@ -529,9 +529,9 @@ fn redteam_workspace_sandbox_blocks_env_git_bypass_and_readonly_hijack() {
             "workspace",
             "add",
             ws.to_str().unwrap(),
-            "--name",
+            "-n",
             "ro",
-            "--mode",
+            "-m",
             "readonly",
         ])
         .assert()
@@ -1121,7 +1121,7 @@ fn redteam_peer_rpc_requires_e2ee_framing_and_accepts_valid_sealed_request() {
 
     sm_cmd()
         .env("SM_HOME", &home)
-        .args(["machine", "init", "--name", "node-auth"])
+        .args(["machine", "init", "node-auth"])
         .assert()
         .success();
 
