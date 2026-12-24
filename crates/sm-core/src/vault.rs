@@ -4,15 +4,22 @@ use chrono::{DateTime, Utc};
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::crypto::{decrypt_entry, encrypt_entry, MasterKey, MasterWrap, RecoveryKey};
+use crate::capsule::{CapsuleCreateParams, DeviceCapsule};
+use crate::crypto::{
+    decrypt_entry, encrypt_entry, split_master_key, MasterKey, MasterWrap, RecoveryKey,
+    MASTER_KEY_LEN,
+};
 use crate::error::{Error, Result};
-use crate::machine::current_machine_id;
+use crate::keystore::DeviceKeystore;
+use crate::machine::{current_machine_id, LocalMachineIdentity, MachineStore};
 use crate::migrate::acquire_mutation_lock;
 use crate::paths::SmPaths;
 use crate::platform::private_fs;
+use crate::policy::Policy;
 use crate::session::Session;
+use crate::sync::SyncConfig;
 use crate::tombstone::{SyncItemKind, TombstoneRecord, TombstoneStore};
 use crate::types::{
     default_revision, normalize_description, EntryMeta, SecretKind, SecretPayload, SweepSummary,
@@ -60,7 +67,22 @@ impl Manifest {
     }
 }
 
+/// Output of initializing a sharded v2 vault (`ZeroizeOnDrop` clears sensitive material).
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct InitShardedOutcome {
+    pub recovery_key: String,
+    pub master_key: MasterKey,
+    pub s_hub: [u8; MASTER_KEY_LEN],
+    pub cluster_key: String,
+    pub machine_id: String,
+    pub machine_name: String,
+}
+
 /// High-level vault operations bound to an `SmPaths` root.
+///
+/// Plaintext `MasterKey` is NEVER persisted to disk; callers hold `MasterKey` in
+/// memory (e.g., inside the daemon process) and pass `&MasterKey` to decrypting
+/// or mutating operations.
 pub struct Vault {
     paths: SmPaths,
 }
@@ -78,78 +100,150 @@ impl Vault {
         self.paths.is_initialized()
     }
 
-    pub fn is_unlocked(&self) -> bool {
-        Session::is_unlocked(&self.paths)
+    /// Initialize a new sharded v2 vault:
+    /// - Generates `M`, `S_hub`, `S_device_vault = M ^ S_hub`, `cluster_key`,
+    ///   `RecoveryKey`, and `K_keychain` (persisted via [`DeviceKeystore`]).
+    /// - Writes `vault/master.wrap` (v2, dual-factor `disaster_slot` only),
+    ///   `vault/manifest.json`, `config.toml`, `vault/policy.json`,
+    ///   `vault/policy.sig` (HMAC signed with `M`), `device_capsule.json`,
+    ///   `machine.json`, `sync.json`, and `vault/machines/<id>.json`.
+    /// - Never writes plaintext `MasterKey` to `runtime/session`.
+    pub fn init_sharded(
+        &self,
+        root_password: &str,
+        machine_name: &str,
+        hub_url: Option<&str>,
+        hub_token: Option<&str>,
+    ) -> Result<InitShardedOutcome> {
+        let master = MasterKey::generate();
+        let (s_hub, _s_device_vault) = split_master_key(&master);
+        let recovery = RecoveryKey::generate();
+        let identity = LocalMachineIdentity::new_cluster(machine_name)?;
+        self.init_sharded_with_precomputed(
+            master,
+            *s_hub,
+            recovery,
+            identity,
+            root_password,
+            hub_url,
+            hub_token,
+        )
     }
 
-    /// Initialize vault. Returns recovery key base32 (show once).
-    pub fn init(&self, password: &str) -> Result<String> {
-        if password.is_empty() {
+    /// Persist a pre-generated sharded v2 vault (used when `sm init --hub` registers
+    /// `S_hub` with the Hub before atomically publishing the local vault files).
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_sharded_with_precomputed(
+        &self,
+        master: MasterKey,
+        s_hub: [u8; MASTER_KEY_LEN],
+        recovery: RecoveryKey,
+        identity: LocalMachineIdentity,
+        root_password: &str,
+        hub_url: Option<&str>,
+        hub_token: Option<&str>,
+    ) -> Result<InitShardedOutcome> {
+        if root_password.is_empty() {
             return Err(Error::InvalidInput("password must not be empty".into()));
         }
 
-        // The root may not exist yet, so the publication lock lives beside it.
-        // Re-check core files only after acquiring the cross-process lock so
-        // concurrent publishers cannot both pass the precondition.
         let _publication_lock = private_fs().acquire_lock(&self.paths.publication_lock_file())?;
         if self.paths.has_core_files() {
             return Err(Error::AlreadyInitialized);
         }
 
-        // Restrictive permissions on the complete private layout.
-        set_dir_private(self.paths.root())?;
-        set_dir_private(&self.paths.vault_dir())?;
-        set_dir_private(&self.paths.entries_dir())?;
-        set_dir_private(&self.paths.runtime_dir())?;
-
-        let master = MasterKey::generate();
-        let recovery = RecoveryKey::generate();
-        let wrap = MasterWrap::create(&master, password, &recovery)?;
-        write_json_private(&self.paths.master_wrap(), &wrap)?;
-
-        let manifest = Manifest::new(Some(master.lineage_id()));
-        write_json_private(&self.paths.manifest(), &manifest)?;
-
-        // Minimal config.toml
-        let config = "format_version = 1\n# sm config (P0)\n";
-        write_bytes_private(&self.paths.config_toml(), config.as_bytes())?;
-
-        // Default policy (agent run allowlist, human allow-all)
-        write_bytes_private(
-            &self.paths.policy_json(),
-            crate::policy::DEFAULT_POLICY_JSON.as_bytes(),
-        )?;
-
-        // Auto-unlock after init for convenience
-        Session::save(&self.paths, &master)?;
-
-        Ok(recovery.to_base32())
-    }
-
-    pub fn unlock(&self, secret: &str) -> Result<()> {
-        if !self.is_initialized() {
-            return Err(Error::NotInitialized);
+        let s_hub = Zeroizing::new(s_hub);
+        let mut s_device_vault = Zeroizing::new([0u8; MASTER_KEY_LEN]);
+        for i in 0..MASTER_KEY_LEN {
+            s_device_vault[i] = master.as_bytes()[i] ^ s_hub[i];
         }
-        let wrap: MasterWrap = read_json(&self.paths.master_wrap())?;
-        let master = wrap.unlock_auto(secret)?;
-        if self.load_manifest()?.lineage_id.is_none() {
-            let _mutation_lock = acquire_mutation_lock(&self.paths)?;
-            self.backfill_lineage_locked(&master)?;
+
+        let k_keychain = DeviceKeystore::generate_and_store(&identity.machine_id)?;
+
+        // Ensure complete private layout.
+        let write_result = (|| -> Result<()> {
+            set_dir_private(self.paths.root())?;
+            set_dir_private(&self.paths.vault_dir())?;
+            set_dir_private(&self.paths.entries_dir())?;
+            set_dir_private(&self.paths.runtime_dir())?;
+            let _ = Session::purge_legacy_file(&self.paths);
+
+            let wrap = MasterWrap::create_v2(
+                &master,
+                &s_hub,
+                Some(&identity.cluster_key),
+                root_password,
+                &recovery,
+            )?;
+            write_json_private(&self.paths.master_wrap(), &wrap)?;
+
+            let manifest = Manifest::new(Some(master.lineage_id()));
+            write_json_private(&self.paths.manifest(), &manifest)?;
+
+            let config = "format_version = 2\n# sm config\n";
+            write_bytes_private(&self.paths.config_toml(), config.as_bytes())?;
+
+            // Signed least-privilege default policy (`human_allow_all = false`).
+            Policy::write_raw_signed(
+                &self.paths,
+                &master,
+                crate::policy::DEFAULT_POLICY_JSON.as_bytes(),
+            )?;
+
+            let capsule = DeviceCapsule::create(CapsuleCreateParams {
+                machine_id: &identity.machine_id,
+                master: &master,
+                s_hub: &s_hub,
+                s_device_vault: &s_device_vault,
+                cluster_key: &identity.cluster_key,
+                root_password,
+                k_keychain: &k_keychain,
+                hub_token,
+                hub_url,
+            })?;
+            capsule.save(&self.paths)?;
+
+            identity.save(&self.paths)?;
+            let hub_enabled = hub_url.map(str::trim).is_some_and(|u| !u.is_empty());
+            let rec = identity.to_machine_record(None, hub_enabled)?;
+            MachineStore::write_record_locked(&self.paths, &rec)?;
+
+            let mut sync_cfg = SyncConfig::default();
+            if hub_enabled {
+                sync_cfg.hub.enabled = true;
+                sync_cfg.hub.url = hub_url.map(|u| u.trim().to_string());
+                // hub_token lives inside device_capsule.json -> online_slot (no bootstrap deadlock).
+                sync_cfg.hub.auth_token_secret = None;
+            }
+            let sync_bytes = serde_json::to_vec_pretty(&sync_cfg)
+                .map_err(|e| Error::Internal(format!("sync config encode: {e}")))?;
+            write_bytes_private(&self.paths.sync_config_file(), &sync_bytes)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = DeviceKeystore::delete(&identity.machine_id);
+            return Err(err);
         }
-        Session::save(&self.paths, &master)?;
-        Ok(())
+
+        Ok(InitShardedOutcome {
+            recovery_key: recovery.to_base32(),
+            master_key: master,
+            s_hub: *s_hub,
+            cluster_key: identity.cluster_key.clone(),
+            machine_id: identity.machine_id.clone(),
+            machine_name: identity.name.clone(),
+        })
     }
 
-    pub fn lock(&self) -> Result<()> {
-        Session::clear(&self.paths)?;
-        Ok(())
-    }
-
-    /// Change the vault password while keeping the recovery-key slot.
-    ///
-    /// Requires an unlocked session (or will unlock with `current_password` if locked).
-    /// Recovery key continues to unlock the same master key.
-    pub fn change_password(&self, current_password: &str, new_password: &str) -> Result<()> {
+    /// Re-wrap both `master.wrap` (`disaster_slot`) and `device_capsule.json` (`emergency_slot`)
+    /// with a new root password while preserving `master_key`, `s_hub`, `cluster_key`, and `recovery_key`.
+    pub fn change_password_v2(
+        &self,
+        current_password: &str,
+        recovery: &RecoveryKey,
+        new_password: &str,
+    ) -> Result<()> {
         if !self.is_initialized() {
             return Err(Error::NotInitialized);
         }
@@ -158,21 +252,20 @@ impl Vault {
         }
         let _mutation_lock = acquire_mutation_lock(&self.paths)?;
         let wrap: MasterWrap = read_json(&self.paths.master_wrap())?;
-        // Prefer verifying with the provided current password (works even if unlocked via recovery).
-        let master = wrap
-            .unlock_with_password(current_password)
-            .map_err(|_| Error::UnlockFailed)?;
-        // If session is unlocked, also ensure it matches (defense in depth).
-        if let Ok(session_mk) = Session::load(&self.paths) {
-            if session_mk.as_bytes() != master.as_bytes() {
-                return Err(Error::UnlockFailed);
-            }
+        let new_wrap = wrap.change_password_v2(current_password, recovery, new_password)?;
+
+        if let Some(capsule) = DeviceCapsule::load_optional(&self.paths)? {
+            let k_keychain = DeviceKeystore::get(&capsule.machine_id)?;
+            let new_capsule =
+                capsule.with_changed_root_password(current_password, new_password, &k_keychain)?;
+            write_json_private(&self.paths.master_wrap(), &new_wrap)?;
+            new_capsule.save(&self.paths)?;
+        } else {
+            write_json_private(&self.paths.master_wrap(), &new_wrap)?;
         }
-        let new_wrap = wrap.change_password(&master, new_password)?;
-        write_json_private(&self.paths.master_wrap(), &new_wrap)?;
+        let payload = new_wrap.unlock_disaster(new_password, recovery)?;
+        let master = payload.master_key()?;
         self.backfill_lineage_locked(&master)?;
-        // Keep session unlocked with same master.
-        Session::save(&self.paths, &master)?;
         Ok(())
     }
 
@@ -185,19 +278,12 @@ impl Vault {
         Ok(())
     }
 
-    pub fn require_master(&self) -> Result<MasterKey> {
-        if !self.is_initialized() {
-            return Err(Error::NotInitialized);
-        }
-        Session::load(&self.paths)
-    }
-
-    pub fn status(&self) -> VaultStatus {
+    pub fn status(&self, unlocked: bool) -> VaultStatus {
         let now = Utc::now();
         VaultStatus {
             home: self.paths.root().display().to_string(),
             initialized: self.is_initialized(),
-            unlocked: self.is_unlocked(),
+            unlocked,
             entry_count: self
                 .load_manifest()
                 .map(|m| m.entries.iter().filter(|e| !e.is_expired_at(now)).count())
@@ -220,21 +306,21 @@ impl Vault {
         m.save_to(&self.paths)
     }
 
-    /// Create or update a secret value.
-    ///
-    /// Updating an existing entry preserves its `description` so callers that
-    /// only rotate secret values do not accidentally clear human notes.
-    pub fn set(&self, name: &str, kind: SecretKind, value: String) -> Result<EntryMeta> {
-        self.set_entry(name, kind, value, None)
+    /// Create or update a secret value using an in-memory `MasterKey`.
+    pub fn set_with_master(
+        &self,
+        master: &MasterKey,
+        name: &str,
+        kind: SecretKind,
+        value: String,
+    ) -> Result<EntryMeta> {
+        self.set_entry_with_options_and_master(master, name, kind, value, None, None, None)
     }
 
     /// Create or update a secret value along with an optional description.
-    ///
-    /// Passing `description = None` preserves an existing entry's description
-    /// (and leaves a new entry without one). Passing `Some("")` clears the
-    /// description; passing `Some(text)` replaces it.
-    pub fn set_with_description(
+    pub fn set_with_description_and_master(
         &self,
+        master: &MasterKey,
         name: &str,
         kind: SecretKind,
         value: String,
@@ -244,21 +330,7 @@ impl Vault {
             Some(raw) => Some(normalize_description(Some(raw))?),
             None => None,
         };
-        self.set_entry(name, kind, value, patch)
-    }
-
-    /// Create or update a secret entry with explicit tri-state description control:
-    /// - `None`: preserve existing description (or `None` on create)
-    /// - `Some(None)`: explicitly clear description
-    /// - `Some(Some(text))`: set normalized description
-    pub fn set_entry(
-        &self,
-        name: &str,
-        kind: SecretKind,
-        value: String,
-        description: Option<Option<String>>,
-    ) -> Result<EntryMeta> {
-        self.set_entry_with_options(name, kind, value, description, None, None)
+        self.set_entry_with_options_and_master(master, name, kind, value, patch, None, None)
     }
 
     /// Create or update a secret entry with explicit tri-state metadata controls:
@@ -266,13 +338,10 @@ impl Vault {
     /// - `scope`: `None` preserve (default `Cluster` on create), `Some(s)` set
     /// - `expires_at`: `None` preserve (`None` on create), `Some(None)` clear to permanent,
     ///   `Some(Some(ts))` set expiry timestamp
-    ///
-    /// Transitioning `Cluster -> Local` records a `Cluster` tombstone so peers delete
-    /// the old replicated copy while the local `Local` entry remains intact.
-    /// Transitioning `Local -> Cluster` allocates a revision strictly greater than
-    /// any historical tombstone for the same name.
-    pub fn set_entry_with_options(
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_entry_with_options_and_master(
         &self,
+        master: &MasterKey,
         name: &str,
         kind: SecretKind,
         value: String,
@@ -289,7 +358,6 @@ impl Vault {
             None => None,
         };
         let _mutation_lock = acquire_mutation_lock(&self.paths)?;
-        let master = self.require_master()?;
         let mut manifest = self.load_manifest()?;
         let max_tomb_rev =
             TombstoneStore::max_revision_for_paths(&self.paths, SyncItemKind::Secret, name)?
@@ -327,7 +395,6 @@ impl Vault {
                     deleted_at: now,
                     deleted_by: actor.clone(),
                 });
-                // Keep the local entry strictly newer than the emitted cluster tombstone.
                 existing.revision = tomb_rev.saturating_add(1);
             } else {
                 existing.revision = existing.revision.max(max_tomb_rev).saturating_add(1);
@@ -335,7 +402,7 @@ impl Vault {
             existing.updated_by = actor;
             existing.updated_at = now;
             let id = existing.id.clone();
-            let blob = encrypt_entry(&master, &id, &payload_bytes)?;
+            let blob = encrypt_entry(master, &id, &payload_bytes)?;
             write_bytes_private(&self.paths.entry_path(&id), &blob)?;
             existing.clone()
         } else {
@@ -358,7 +425,7 @@ impl Vault {
                 created_at: now,
                 updated_at: now,
             };
-            let blob = encrypt_entry(&master, &id, &payload_bytes)?;
+            let blob = encrypt_entry(master, &id, &payload_bytes)?;
             write_bytes_private(&self.paths.entry_path(&id), &blob)?;
             manifest.entries.push(meta.clone());
             meta
@@ -373,11 +440,15 @@ impl Vault {
 
     /// Update or clear only the non-secret description of an existing entry
     /// without modifying its ciphertext blob.
-    pub fn update_description(&self, name: &str, description: Option<String>) -> Result<EntryMeta> {
+    pub fn update_description_with_master(
+        &self,
+        _master: &MasterKey,
+        name: &str,
+        description: Option<String>,
+    ) -> Result<EntryMeta> {
         validate_name(name)?;
         let normalized = normalize_description(description)?;
         let _mutation_lock = acquire_mutation_lock(&self.paths)?;
-        let _master = self.require_master()?;
         let mut manifest = self.load_manifest()?;
         let max_tomb_rev =
             TombstoneStore::max_revision_for_paths(&self.paths, SyncItemKind::Secret, name)?
@@ -411,8 +482,7 @@ impl Vault {
         Ok(meta.clone())
     }
 
-    pub fn get(&self, name: &str) -> Result<SecretPayload> {
-        let master = self.require_master()?;
+    pub fn get_with_master(&self, master: &MasterKey, name: &str) -> Result<SecretPayload> {
         let manifest = self.load_manifest()?;
         let meta = manifest
             .find_by_name(name)
@@ -423,14 +493,13 @@ impl Vault {
         let entry_path = self.paths.entry_path(&meta.id);
         private_fs().validate_private_regular_file(&entry_path)?;
         let blob = fs::read(entry_path)?;
-        let pt = Zeroizing::new(decrypt_entry(&master, &meta.id, &blob)?);
+        let pt = Zeroizing::new(decrypt_entry(master, &meta.id, &blob)?);
         let payload: SecretPayload = serde_json::from_slice(&pt)
             .map_err(|e| Error::Crypto(format!("corrupt entry payload: {e}")))?;
         Ok(payload)
     }
 
     pub fn list(&self) -> Result<Vec<EntryMeta>> {
-        // List metadata does not require unlock per SPEC agent list; P0 human path: allow locked list of names from manifest
         let manifest = self.load_manifest()?;
         let now = Utc::now();
         let mut entries: Vec<EntryMeta> = manifest
@@ -442,9 +511,8 @@ impl Vault {
         Ok(entries)
     }
 
-    pub fn rm(&self, name: &str) -> Result<()> {
+    pub fn rm_with_master(&self, _master: &MasterKey, name: &str) -> Result<()> {
         let _mutation_lock = acquire_mutation_lock(&self.paths)?;
-        let _master = self.require_master()?; // require unlock for destructive ops
         let mut manifest = self.load_manifest()?;
         let idx = manifest
             .entries
@@ -572,9 +640,9 @@ impl Vault {
         Ok(summary)
     }
 
-    /// Alias for [`Self::rm`].
-    pub fn remove(&self, name: &str) -> Result<()> {
-        self.rm(name)
+    /// Alias for [`Self::rm_with_master`].
+    pub fn remove_with_master(&self, master: &MasterKey, name: &str) -> Result<()> {
+        self.rm_with_master(master, name)
     }
 }
 
@@ -643,35 +711,67 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    fn temp_vault() -> (tempfile::TempDir, Vault) {
+    fn temp_vault() -> (tempfile::TempDir, Vault, std::sync::MutexGuard<'static, ()>) {
         let dir = tempfile::tempdir().unwrap();
-        let v = Vault::new(SmPaths::from_root(dir.path()));
-        (dir, v)
+        let ks_dir = dir.path().join("keystore");
+        let guard = crate::keystore::test_keystore_guard(&ks_dir);
+        let v = Vault::new(SmPaths::from_root(dir.path().join("sm_home")));
+        (dir, v, guard)
     }
 
     #[test]
-    fn init_set_get_list_rm_lock_unlock() {
-        let (_dir, v) = temp_vault();
+    fn init_set_get_list_rm_sharded_and_no_disk_session() {
+        let (_dir, v, _g) = temp_vault();
         assert!(!v.is_initialized());
-        let recovery = v.init("test-password-123").unwrap();
+        let outcome = v
+            .init_sharded("test-password-123", "mac-dev", None, None)
+            .unwrap();
         assert!(v.is_initialized());
-        assert!(v.is_unlocked());
+        assert!(!v.paths().session_file().exists());
+        assert!(v.paths().device_capsule_file().is_file());
+        assert!(v.paths().policy_sig().is_file());
+
+        let mk = outcome.master_key.clone();
+        let recovery = RecoveryKey::from_base32(&outcome.recovery_key).unwrap();
+
+        // Single-factor unwrap MUST fail on v2 master.wrap.
+        let wrap: MasterWrap = read_json(&v.paths().master_wrap()).unwrap();
+        assert_eq!(wrap.format_version, 2);
+        assert!(wrap.slots.is_empty());
+        assert!(wrap.unlock_with_password("test-password-123").is_err());
+        assert!(wrap.unlock_with_recovery(&recovery).is_err());
+        let disaster = wrap
+            .unlock_disaster("test-password-123", &recovery)
+            .unwrap();
+        assert_eq!(disaster.master_key().unwrap().as_bytes(), mk.as_bytes());
+
+        // Capsule requires BOTH root_password and K_keychain for emergency_slot.
+        let capsule = DeviceCapsule::load(v.paths()).unwrap();
+        let k_keychain = DeviceKeystore::get(&outcome.machine_id).unwrap();
+        let online = capsule.unlock_online(&k_keychain).unwrap();
+        let recombined = crate::crypto::combine_master_shares(
+            &outcome.s_hub,
+            &online.s_device_vault_bytes().unwrap(),
+        );
+        assert_eq!(recombined.as_bytes(), mk.as_bytes());
+        assert!(capsule.unlock_emergency("wrong", &k_keychain).is_err());
 
         let meta = v
-            .set("ssh/prod", SecretKind::Password, "hunter2".into())
+            .set_with_master(&mk, "ssh/prod", SecretKind::Password, "hunter2".into())
             .unwrap();
         assert_eq!(meta.name, "ssh/prod");
         assert_eq!(meta.kind, SecretKind::Password);
 
-        let payload = v.get("ssh/prod").unwrap();
+        let payload = v.get_with_master(&mk, "ssh/prod").unwrap();
         assert_eq!(payload.value(), "hunter2");
 
-        v.set("api/github", SecretKind::Token, "ghp_abc".into())
+        v.set_with_master(&mk, "api/github", SecretKind::Token, "ghp_abc".into())
             .unwrap();
         let list = v.list().unwrap();
         assert_eq!(list.len(), 2);
 
-        // disk has no plaintext
+        // disk has no plaintext and no session file
+        assert!(!v.paths().session_file().exists());
         let entries_dir = v.paths().entries_dir();
         for ent in fs::read_dir(&entries_dir).unwrap() {
             let data = fs::read(ent.unwrap().path()).unwrap();
@@ -682,41 +782,35 @@ mod tests {
         let manifest_raw = fs::read_to_string(v.paths().manifest()).unwrap();
         assert!(!manifest_raw.contains("hunter2"));
 
-        v.lock().unwrap();
-        assert!(!v.is_unlocked());
-        assert!(matches!(v.get("ssh/prod"), Err(Error::Locked)));
-
-        // wrong password
-        assert!(matches!(v.unlock("wrong"), Err(Error::UnlockFailed)));
-
-        // recovery unlock
-        v.unlock(&recovery).unwrap();
-        assert_eq!(v.get("ssh/prod").unwrap().value(), "hunter2");
-
-        // password unlock
-        v.lock().unwrap();
-        v.unlock("test-password-123").unwrap();
-
         // update
-        v.set("ssh/prod", SecretKind::Password, "newpass".into())
+        v.set_with_master(&mk, "ssh/prod", SecretKind::Password, "newpass".into())
             .unwrap();
-        assert_eq!(v.get("ssh/prod").unwrap().value(), "newpass");
+        assert_eq!(
+            v.get_with_master(&mk, "ssh/prod").unwrap().value(),
+            "newpass"
+        );
 
-        v.rm("ssh/prod").unwrap();
-        assert!(matches!(v.get("ssh/prod"), Err(Error::NotFound(_))));
+        v.rm_with_master(&mk, "ssh/prod").unwrap();
+        assert!(matches!(
+            v.get_with_master(&mk, "ssh/prod"),
+            Err(Error::NotFound(_))
+        ));
         assert_eq!(v.list().unwrap().len(), 1);
 
         // double init fails without rewriting either core file
         let manifest_before = fs::read(v.paths().manifest()).unwrap();
         let wrap_before = fs::read(v.paths().master_wrap()).unwrap();
-        assert!(matches!(v.init("x"), Err(Error::AlreadyInitialized)));
+        assert!(matches!(
+            v.init_sharded("x", "other", None, None),
+            Err(Error::AlreadyInitialized)
+        ));
         assert_eq!(fs::read(v.paths().manifest()).unwrap(), manifest_before);
         assert_eq!(fs::read(v.paths().master_wrap()).unwrap(), wrap_before);
     }
 
     #[test]
     fn init_rejects_incomplete_core_without_rewriting_existing_file() {
-        let (_dir, v) = temp_vault();
+        let (_dir, v, _g) = temp_vault();
         private_fs()
             .ensure_private_dir(&v.paths().vault_dir())
             .unwrap();
@@ -724,7 +818,7 @@ mod tests {
         fs::write(v.paths().manifest(), original).unwrap();
 
         assert!(matches!(
-            v.init("new-password"),
+            v.init_sharded("new-password", "mac-dev", None, None),
             Err(Error::AlreadyInitialized)
         ));
         assert_eq!(fs::read(v.paths().manifest()).unwrap(), original);
@@ -733,7 +827,7 @@ mod tests {
 
     #[test]
     fn init_rejects_master_wrap_without_manifest() {
-        let (_dir, v) = temp_vault();
+        let (_dir, v, _g) = temp_vault();
         private_fs()
             .ensure_private_dir(&v.paths().vault_dir())
             .unwrap();
@@ -741,7 +835,7 @@ mod tests {
         fs::write(v.paths().master_wrap(), original).unwrap();
 
         assert!(matches!(
-            v.init("new-password"),
+            v.init_sharded("new-password", "mac-dev", None, None),
             Err(Error::AlreadyInitialized)
         ));
         assert_eq!(fs::read(v.paths().master_wrap()).unwrap(), original);
@@ -752,8 +846,7 @@ mod tests {
     #[test]
     fn init_rejects_insecure_core_without_rewriting_existing_file() {
         use std::os::unix::fs::PermissionsExt;
-
-        let (_dir, v) = temp_vault();
+        let (_dir, v, _g) = temp_vault();
         private_fs()
             .ensure_private_dir(&v.paths().vault_dir())
             .unwrap();
@@ -762,7 +855,7 @@ mod tests {
         fs::set_permissions(v.paths().manifest(), std::fs::Permissions::from_mode(0o644)).unwrap();
 
         assert!(matches!(
-            v.init("new-password"),
+            v.init_sharded("new-password", "mac-dev", None, None),
             Err(Error::AlreadyInitialized)
         ));
         assert_eq!(fs::read(v.paths().manifest()).unwrap(), original);
@@ -781,6 +874,7 @@ mod tests {
     fn concurrent_init_has_one_winner_across_processes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("home");
+        let ks_dir = dir.path().join("keystore");
         let gate = dir.path().join("start");
         let result_a = dir.path().join("result-a");
         let result_b = dir.path().join("result-b");
@@ -792,6 +886,7 @@ mod tests {
                 .env("SM_TEST_INIT_ROOT", &root)
                 .env("SM_TEST_INIT_GATE", &gate)
                 .env("SM_TEST_INIT_RESULT", result)
+                .env(crate::keystore::DEVICE_KEYSTORE_ENV, &ks_dir)
                 .spawn()
                 .unwrap()
         };
@@ -833,7 +928,12 @@ mod tests {
         while !std::path::Path::new(&gate).exists() {
             thread::sleep(Duration::from_millis(1));
         }
-        let outcome = match Vault::new(SmPaths::from_root(root)).init("parallel-init") {
+        let outcome = match Vault::new(SmPaths::from_root(root)).init_sharded(
+            "parallel-init",
+            "worker-node",
+            None,
+            None,
+        ) {
             Ok(_) => "ok",
             Err(Error::AlreadyInitialized) => "already",
             Err(Error::Io(_)) => "locked",
@@ -843,39 +943,58 @@ mod tests {
     }
 
     #[test]
-    fn change_password_keeps_recovery() {
-        let (_dir, v) = temp_vault();
-        let recovery = v.init("old-pass").unwrap();
-        v.set("x", SecretKind::Password, "val".into()).unwrap();
-        v.change_password("old-pass", "new-pass").unwrap();
-        v.lock().unwrap();
-        assert!(matches!(v.unlock("old-pass"), Err(Error::UnlockFailed)));
-        v.unlock("new-pass").unwrap();
-        assert_eq!(v.get("x").unwrap().value(), "val");
-        v.lock().unwrap();
-        v.unlock(&recovery).unwrap();
-        assert_eq!(v.get("x").unwrap().value(), "val");
+    fn change_password_v2_keeps_recovery_and_rewraps_capsule() {
+        let (_dir, v, _g) = temp_vault();
+        let outcome = v.init_sharded("old-pass", "mac-dev", None, None).unwrap();
+        let mk = outcome.master_key.clone();
+        let recovery = RecoveryKey::from_base32(&outcome.recovery_key).unwrap();
+        v.set_with_master(&mk, "x", SecretKind::Password, "val".into())
+            .unwrap();
+        v.change_password_v2("old-pass", &recovery, "new-pass")
+            .unwrap();
+
+        let wrap: MasterWrap = read_json(&v.paths().master_wrap()).unwrap();
+        assert!(wrap.unlock_disaster("old-pass", &recovery).is_err());
+        let dis = wrap.unlock_disaster("new-pass", &recovery).unwrap();
+        assert_eq!(dis.master_key().unwrap().as_bytes(), mk.as_bytes());
+
+        let capsule = DeviceCapsule::load(v.paths()).unwrap();
+        let k_keychain = DeviceKeystore::get(&outcome.machine_id).unwrap();
+        assert!(capsule.unlock_emergency("old-pass", &k_keychain).is_err());
+        let em = capsule.unlock_emergency("new-pass", &k_keychain).unwrap();
+        assert_eq!(em.master_key().unwrap().as_bytes(), mk.as_bytes());
+        assert_eq!(v.get_with_master(&mk, "x").unwrap().value(), "val");
     }
 
     #[test]
     fn name_validation() {
-        let (_dir, v) = temp_vault();
-        v.init("pw").unwrap();
-        assert!(v.set("", SecretKind::Blob, "x".into()).is_err());
-        assert!(v.set("/bad", SecretKind::Blob, "x".into()).is_err());
-        assert!(v.set("has space", SecretKind::Blob, "x".into()).is_err());
-        assert!(v.set("ok/name_1.2-3", SecretKind::Blob, "x".into()).is_ok());
+        let (_dir, v, _g) = temp_vault();
+        let outcome = v.init_sharded("pw", "mac-dev", None, None).unwrap();
+        let mk = outcome.master_key.clone();
+        assert!(v
+            .set_with_master(&mk, "", SecretKind::Blob, "x".into())
+            .is_err());
+        assert!(v
+            .set_with_master(&mk, "/bad", SecretKind::Blob, "x".into())
+            .is_err());
+        assert!(v
+            .set_with_master(&mk, "has space", SecretKind::Blob, "x".into())
+            .is_err());
+        assert!(v
+            .set_with_master(&mk, "ok/name_1.2-3", SecretKind::Blob, "x".into())
+            .is_ok());
     }
 
     #[test]
     fn description_preserved_on_set_and_revision_tracks_updates_and_tombstones() {
-        let (_dir, v) = temp_vault();
-        v.init("pw").unwrap();
-        let local =
-            crate::machine::LocalMachineIdentity::init_cluster(v.paths(), "dev-mac").unwrap();
+        let (_dir, v, _g) = temp_vault();
+        let outcome = v.init_sharded("pw", "dev-mac", None, None).unwrap();
+        let mk = outcome.master_key.clone();
+        let local_id = outcome.machine_id.clone();
 
         let created = v
-            .set_with_description(
+            .set_with_description_and_master(
+                &mk,
                 "db/prod",
                 SecretKind::Password,
                 "v1".into(),
@@ -887,24 +1006,27 @@ mod tests {
             Some("Primary production DB")
         );
         assert_eq!(created.revision, 1);
-        assert_eq!(
-            created.updated_by.as_deref(),
-            Some(local.machine_id.as_str())
-        );
+        assert_eq!(created.updated_by.as_deref(), Some(local_id.as_str()));
 
-        // Plain `Vault::set` preserves existing description and increments revision.
-        let rotated = v.set("db/prod", SecretKind::Password, "v2".into()).unwrap();
+        let rotated = v
+            .set_with_master(&mk, "db/prod", SecretKind::Password, "v2".into())
+            .unwrap();
         assert_eq!(rotated.id, created.id);
         assert_eq!(
             rotated.description.as_deref(),
             Some("Primary production DB")
         );
         assert_eq!(rotated.revision, 2);
-        assert_eq!(v.get("db/prod").unwrap().value(), "v2");
+        assert_eq!(v.get_with_master(&mk, "db/prod").unwrap().value(), "v2");
 
-        // `set_with_description(..., None)` also preserves description.
         let rotated2 = v
-            .set_with_description("db/prod", SecretKind::Password, "v3".into(), None)
+            .set_with_description_and_master(
+                &mk,
+                "db/prod",
+                SecretKind::Password,
+                "v3".into(),
+                None,
+            )
             .unwrap();
         assert_eq!(
             rotated2.description.as_deref(),
@@ -912,39 +1034,35 @@ mod tests {
         );
         assert_eq!(rotated2.revision, 3);
 
-        // `update_description` changes metadata without altering ciphertext value.
         let updated_desc = v
-            .update_description("db/prod", Some("Updated DB note".into()))
+            .update_description_with_master(&mk, "db/prod", Some("Updated DB note".into()))
             .unwrap();
         assert_eq!(updated_desc.description.as_deref(), Some("Updated DB note"));
         assert_eq!(updated_desc.revision, 4);
-        assert_eq!(v.get("db/prod").unwrap().value(), "v3");
+        assert_eq!(v.get_with_master(&mk, "db/prod").unwrap().value(), "v3");
         assert_eq!(
             v.describe("db/prod").unwrap().description.as_deref(),
             Some("Updated DB note")
         );
 
-        // Explicitly clear description via `update_description(..., None)`.
-        let cleared = v.update_description("db/prod", None).unwrap();
+        let cleared = v
+            .update_description_with_master(&mk, "db/prod", None)
+            .unwrap();
         assert_eq!(cleared.description, None);
         assert_eq!(cleared.revision, 5);
 
-        // Remove writes tombstone with revision = 6.
-        v.rm("db/prod").unwrap();
+        v.rm_with_master(&mk, "db/prod").unwrap();
         let tombs = TombstoneStore::new(v.paths().clone()).list().unwrap();
         assert_eq!(tombs.len(), 1);
         assert_eq!(tombs[0].kind, SyncItemKind::Secret);
         assert_eq!(tombs[0].id, created.id);
         assert_eq!(tombs[0].name, "db/prod");
         assert_eq!(tombs[0].revision, 6);
-        assert_eq!(
-            tombs[0].deleted_by.as_deref(),
-            Some(local.machine_id.as_str())
-        );
+        assert_eq!(tombs[0].deleted_by.as_deref(), Some(local_id.as_str()));
 
-        // Recreating same-name secret gets revision > tombstone revision (7).
         let recreated = v
-            .set_with_description(
+            .set_with_description_and_master(
+                &mk,
                 "db/prod",
                 SecretKind::Password,
                 "v4".into(),
@@ -976,13 +1094,15 @@ mod tests {
 
     #[test]
     fn ttl_expiry_intercepts_before_decrypt_and_sweep_respects_scope() {
-        let (_dir, v) = temp_vault();
-        v.init("pw").unwrap();
+        let (_dir, v, _g) = temp_vault();
+        let outcome = v.init_sharded("pw", "mac-dev", None, None).unwrap();
+        let mk = outcome.master_key.clone();
         let past = Utc::now() - chrono::Duration::seconds(5);
         let future = Utc::now() + chrono::Duration::hours(2);
 
         let exp_cluster = v
-            .set_entry_with_options(
+            .set_entry_with_options_and_master(
+                &mk,
                 "exp/cluster",
                 SecretKind::Token,
                 "cluster-val".into(),
@@ -992,7 +1112,8 @@ mod tests {
             )
             .unwrap();
         let exp_local = v
-            .set_entry_with_options(
+            .set_entry_with_options_and_master(
+                &mk,
                 "exp/local",
                 SecretKind::Token,
                 "local-val".into(),
@@ -1001,7 +1122,8 @@ mod tests {
                 Some(Some(past)),
             )
             .unwrap();
-        v.set_entry_with_options(
+        v.set_entry_with_options_and_master(
+            &mk,
             "live/temp",
             SecretKind::Token,
             "live-val".into(),
@@ -1011,25 +1133,29 @@ mod tests {
         )
         .unwrap();
 
-        // Corrupt the ciphertext file of the expired entry to prove `get` never decrypts it.
         fs::write(v.paths().entry_path(&exp_cluster.id), b"corrupt").unwrap();
-        assert!(matches!(v.get("exp/cluster"), Err(Error::Expired(_))));
-        assert!(matches!(v.describe("exp/cluster"), Err(Error::Expired(_))));
-        assert!(matches!(v.get("exp/local"), Err(Error::Expired(_))));
         assert!(matches!(
-            v.update_description("exp/cluster", Some("note".into())),
+            v.get_with_master(&mk, "exp/cluster"),
+            Err(Error::Expired(_))
+        ));
+        assert!(matches!(v.describe("exp/cluster"), Err(Error::Expired(_))));
+        assert!(matches!(
+            v.get_with_master(&mk, "exp/local"),
+            Err(Error::Expired(_))
+        ));
+        assert!(matches!(
+            v.update_description_with_master(&mk, "exp/cluster", Some("note".into())),
             Err(Error::Expired(_))
         ));
 
-        // `list` and `status` hide expired entries.
         let listed = v.list().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "live/temp");
-        assert_eq!(v.status().entry_count, 1);
+        assert_eq!(v.status(true).entry_count, 1);
 
-        // Preserve expires_at when omitted, clear to permanent with Some(None).
         let updated = v
-            .set_entry_with_options(
+            .set_entry_with_options_and_master(
+                &mk,
                 "live/temp",
                 SecretKind::Token,
                 "live-val-2".into(),
@@ -1040,7 +1166,8 @@ mod tests {
             .unwrap();
         assert_eq!(updated.expires_at, Some(future));
         let persisted = v
-            .set_entry_with_options(
+            .set_entry_with_options_and_master(
+                &mk,
                 "live/temp",
                 SecretKind::Token,
                 "live-val-3".into(),
@@ -1051,7 +1178,6 @@ mod tests {
             .unwrap();
         assert_eq!(persisted.expires_at, None);
 
-        // Sweep deletes both files; only the cluster item writes a tombstone.
         let sweep = v.sweep_expired().unwrap();
         assert_eq!(sweep.removed_local, 1);
         assert_eq!(sweep.removed_cluster, 1);
@@ -1067,11 +1193,13 @@ mod tests {
 
     #[test]
     fn scope_transitions_and_local_delete_tombstone_rules() {
-        let (_dir, v) = temp_vault();
-        v.init("pw").unwrap();
+        let (_dir, v, _g) = temp_vault();
+        let outcome = v.init_sharded("pw", "mac-dev", None, None).unwrap();
+        let mk = outcome.master_key.clone();
 
         let created = v
-            .set_entry_with_options(
+            .set_entry_with_options_and_master(
+                &mk,
                 "svc/key",
                 SecretKind::Token,
                 "v1".into(),
@@ -1083,9 +1211,9 @@ mod tests {
         assert_eq!(created.scope, SyncScope::Cluster);
         assert_eq!(created.revision, 1);
 
-        // Cluster -> Local writes a cluster tombstone while keeping the local entry newer.
         let downgraded = v
-            .set_entry_with_options(
+            .set_entry_with_options_and_master(
+                &mk,
                 "svc/key",
                 SecretKind::Token,
                 "v2-local".into(),
@@ -1096,16 +1224,19 @@ mod tests {
             .unwrap();
         assert_eq!(downgraded.scope, SyncScope::Local);
         assert_eq!(downgraded.id, created.id);
-        assert_eq!(v.get("svc/key").unwrap().value(), "v2-local");
+        assert_eq!(
+            v.get_with_master(&mk, "svc/key").unwrap().value(),
+            "v2-local"
+        );
         let tombs = TombstoneStore::new(v.paths().clone()).list().unwrap();
         assert_eq!(tombs.len(), 1);
         assert_eq!(tombs[0].name, "svc/key");
         assert_eq!(tombs[0].revision, 2);
         assert!(downgraded.revision > tombs[0].revision);
 
-        // Local -> Cluster allocates a revision strictly higher than the historical tombstone.
         let upgraded = v
-            .set_entry_with_options(
+            .set_entry_with_options_and_master(
+                &mk,
                 "svc/key",
                 SecretKind::Token,
                 "v3-cluster".into(),
@@ -1117,8 +1248,8 @@ mod tests {
         assert_eq!(upgraded.scope, SyncScope::Cluster);
         assert!(upgraded.revision > tombs[0].revision);
 
-        // Deleting a Local secret must never emit a tombstone.
-        v.set_entry_with_options(
+        v.set_entry_with_options_and_master(
+            &mk,
             "only/local",
             SecretKind::Token,
             "local-secret".into(),
@@ -1127,18 +1258,19 @@ mod tests {
             None,
         )
         .unwrap();
-        v.rm("only/local").unwrap();
+        v.rm_with_master(&mk, "only/local").unwrap();
         let tombs_after = TombstoneStore::new(v.paths().clone()).list().unwrap();
         assert_eq!(tombs_after.len(), 1);
         assert_eq!(tombs_after[0].name, "svc/key");
     }
 
     #[test]
-    fn manifest_lineage_populated_on_init_and_backfilled_on_unlock_and_change_password() {
-        let (_dir, v) = temp_vault();
-        v.init("pw-1").unwrap();
-        let master = v.require_master().unwrap();
-        let expected_lineage = master.lineage_id();
+    fn manifest_lineage_populated_on_init_and_backfilled_on_change_password() {
+        let (_dir, v, _g) = temp_vault();
+        let outcome = v.init_sharded("pw-1", "mac-dev", None, None).unwrap();
+        let mk = outcome.master_key.clone();
+        let recovery = RecoveryKey::from_base32(&outcome.recovery_key).unwrap();
+        let expected_lineage = mk.lineage_id();
 
         let manifest = Manifest::load_from(v.paths()).unwrap();
         assert_eq!(
@@ -1146,29 +1278,10 @@ mod tests {
             Some(expected_lineage.as_str())
         );
 
-        // Simulate a legacy manifest.json without the `lineage_id` field.
         let mut legacy = manifest.clone();
         legacy.lineage_id = None;
         legacy.save_to(v.paths()).unwrap();
-        let raw_legacy = fs::read_to_string(v.paths().manifest()).unwrap();
-        assert!(!raw_legacy.contains("lineage_id"));
-
-        // Unlock backfills `manifest.lineage_id`.
-        v.lock().unwrap();
-        v.unlock("pw-1").unwrap();
-        assert_eq!(
-            Manifest::load_from(v.paths())
-                .unwrap()
-                .lineage_id
-                .as_deref(),
-            Some(expected_lineage.as_str())
-        );
-
-        // Remove `lineage_id` again and verify `change_password` also backfills it.
-        let mut legacy2 = Manifest::load_from(v.paths()).unwrap();
-        legacy2.lineage_id = None;
-        legacy2.save_to(v.paths()).unwrap();
-        v.change_password("pw-1", "pw-2").unwrap();
+        v.change_password_v2("pw-1", &recovery, "pw-2").unwrap();
         assert_eq!(
             Manifest::load_from(v.paths())
                 .unwrap()

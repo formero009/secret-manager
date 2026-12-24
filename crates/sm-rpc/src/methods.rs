@@ -4,6 +4,7 @@
 pub enum Method {
     RpcHello,
     SessionUnlock,
+    SessionOfflineUnlock,
     SessionLock,
     SessionStatus,
     SecretList,
@@ -41,6 +42,7 @@ pub enum Method {
 pub const METHOD_NAMES: &[&str] = &[
     "rpc.hello",
     "session.unlock",
+    "session.offline_unlock",
     "session.lock",
     "session.status",
     "secret.list",
@@ -80,6 +82,7 @@ impl Method {
         match self {
             Self::RpcHello => "rpc.hello",
             Self::SessionUnlock => "session.unlock",
+            Self::SessionOfflineUnlock => "session.offline_unlock",
             Self::SessionLock => "session.lock",
             Self::SessionStatus => "session.status",
             Self::SecretList => "secret.list",
@@ -119,6 +122,7 @@ impl Method {
         match s {
             "rpc.hello" => Some(Self::RpcHello),
             "session.unlock" => Some(Self::SessionUnlock),
+            "session.offline_unlock" => Some(Self::SessionOfflineUnlock),
             "session.lock" => Some(Self::SessionLock),
             "session.status" => Some(Self::SessionStatus),
             "secret.list" => Some(Self::SecretList),

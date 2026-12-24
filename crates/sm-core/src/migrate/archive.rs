@@ -88,6 +88,9 @@ pub(crate) fn snapshot_vault(
     copy_required_file(&paths.manifest(), snapshot, "vault/manifest.json")?;
     copy_required_file(&paths.master_wrap(), snapshot, "vault/master.wrap")?;
     copy_required_file(&paths.policy_json(), snapshot, "vault/policy.json")?;
+    if paths.policy_sig().exists() {
+        copy_required_file(&paths.policy_sig(), snapshot, "vault/policy.sig")?;
+    }
     if options.include_audit && paths.audit_log().exists() {
         copy_required_file(&paths.audit_log(), snapshot, "vault/audit.log")?;
     }
@@ -261,6 +264,7 @@ fn collect_payload_files(snapshot: &Path) -> Result<Vec<PayloadFile>> {
         "vault/manifest.json",
         "vault/master.wrap",
         "vault/policy.json",
+        "vault/policy.sig",
         "vault/audit.log",
         "vault/tombstones.json",
         CLUSTER_JOIN_FILE,
@@ -518,6 +522,7 @@ fn allowed_path(path: &Path, is_dir: bool, mode: ArchiveMode) -> bool {
         | "vault/manifest.json"
         | "vault/master.wrap"
         | "vault/policy.json"
+        | "vault/policy.sig"
         | "vault/audit.log"
         | "vault/tombstones.json" => true,
         value if value.starts_with("vault/entries/") => value.ends_with(".bin"),
@@ -629,7 +634,9 @@ pub(crate) fn validate_vault_snapshot(stage: &Path) -> Result<()> {
         return Err(Error::UnsupportedPackage);
     }
     let wrap: MasterWrap = read_json(&stage.join("vault/master.wrap"))?;
-    if wrap.format_version != 1 || wrap.slots.is_empty() {
+    let valid_v1 = wrap.format_version == 1 && !wrap.slots.is_empty();
+    let valid_v2 = wrap.format_version == 2 && wrap.disaster_slot.is_some();
+    if !valid_v1 && !valid_v2 {
         return Err(Error::UnsafeMigrationArchive);
     }
     let mut secret_names = HashSet::new();

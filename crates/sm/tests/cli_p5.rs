@@ -2,31 +2,15 @@
 
 #![cfg(unix)]
 
-use assert_cmd::cargo::cargo_bin_cmd;
-use predicates::prelude::*;
+mod common;
+
+use common::{sm_cmd, TestHubAndVault};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
-use tempfile::tempdir;
-
-fn sm_cmd() -> assert_cmd::Command {
-    cargo_bin_cmd!("sm")
-}
-
-fn wait_socket(sock: &Path, timeout: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if sock.exists() && UnixStream::connect(sock).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("socket not ready: {}", sock.display());
-}
 
 fn rpc_call(
     sock: &Path,
@@ -64,7 +48,6 @@ fn rpc_call(
     serde_json::from_str(line.trim()).expect("parse response")
 }
 
-/// Tiny HTTP server that echoes Authorization and optionally embeds token in body.
 fn spawn_echo_server(expected_token: &str) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -72,7 +55,6 @@ fn spawn_echo_server(expected_token: &str) -> (String, Arc<Mutex<Vec<String>>>) 
     let seen_c = Arc::clone(&seen);
     let token = expected_token.to_string();
     thread::spawn(move || {
-        // Handle a few sequential requests.
         for _ in 0..8 {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
@@ -98,54 +80,25 @@ fn spawn_echo_server(expected_token: &str) -> (String, Arc<Mutex<Vec<String>>>) 
     (format!("http://{addr}"), seen)
 }
 
-fn setup(home: &Path, secret: &str) {
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_NO_DAEMON", "1")
-        .env("SM_PASSWORD", "p5-pass")
-        .arg("init")
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_NO_DAEMON", "1")
-        .args(["set", "api/github", "--kind", "token"])
-        .write_stdin(secret)
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "start"])
-        .assert()
-        .success();
-    wait_socket(&home.join("runtime/smd.sock"), Duration::from_secs(8));
-}
-
 #[test]
 fn use_http_expands_template_and_redacts_response() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
     let secret = "p5-super-secret-token-ABCXYZ";
-    setup(home, secret);
-
+    let env = TestHubAndVault::new("p5-http", "p5-pass");
+    env.set_secret("api/github", "token", secret);
     let (base, seen) = spawn_echo_server(secret);
     let url = format!("{base}/user");
 
-    let sock = home.join("runtime/smd.sock");
-    let human_token = std::fs::read_to_string(home.join("runtime/human.token")).unwrap();
-    let human_token = human_token.trim();
-
+    let sock = env.home.join("runtime/smd.sock");
+    let human_token = std::fs::read_to_string(env.home.join("runtime/human.token")).unwrap();
     let resp = rpc_call(
         &sock,
         "human",
-        human_token,
+        human_token.trim(),
         "use.http",
         serde_json::json!({
             "method": "GET",
             "url": url,
-            "headers": {
-                "Authorization": "Bearer {{secret:api/github}}"
-            },
+            "headers": { "Authorization": "Bearer {{secret:api/github}}" },
             "timeout_ms": 5000
         }),
     );
@@ -159,38 +112,26 @@ fn use_http_expands_template_and_redacts_response() {
         "body should redact: {body}"
     );
     assert!(!body.contains(secret), "secret leaked in body: {body}");
-    // Server must have received expanded token
-    let requests = seen.lock().unwrap();
-    assert!(!requests.is_empty());
-    assert!(
-        requests[0].contains(secret),
-        "server did not receive expanded secret"
-    );
+    assert!(seen.lock().unwrap()[0].contains(secret));
 
-    // Audit has refs, no plaintext
-    let audit = std::fs::read_to_string(home.join("vault/audit.log")).unwrap();
+    let audit = std::fs::read_to_string(env.home.join("vault/audit.log")).unwrap();
     assert!(audit.contains("use.http"));
     assert!(audit.contains("api/github"));
     assert!(!audit.contains(secret));
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
 fn agent_http_localhost_ok_remote_denied_and_no_get() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
     let secret = "p5-agent-token-SECRET99";
-    setup(home, secret);
-
+    let env = TestHubAndVault::new("p5-agent", "p5-pass");
+    env.set_secret("api/github", "token", secret);
     let (base, _) = spawn_echo_server(secret);
     let url = format!("{base}/user");
 
-    let sock = home.join("runtime/smd.sock");
-    let agent_token = std::fs::read_to_string(home.join("runtime/agent.token")).unwrap();
+    let sock = env.home.join("runtime/smd.sock");
+    let agent_token = std::fs::read_to_string(env.home.join("runtime/agent.token")).unwrap();
     let agent_token = agent_token.trim();
 
-    // Agent can use.http to localhost
     let resp = rpc_call(
         &sock,
         "agent",
@@ -199,9 +140,7 @@ fn agent_http_localhost_ok_remote_denied_and_no_get() {
         serde_json::json!({
             "method": "GET",
             "url": url,
-            "headers": {
-                "Authorization": "Bearer {{secret:api/github}}"
-            },
+            "headers": { "Authorization": "Bearer {{secret:api/github}}" },
             "timeout_ms": 5000
         }),
     );
@@ -213,7 +152,6 @@ fn agent_http_localhost_ok_remote_denied_and_no_get() {
     assert_eq!(result["status"], 200);
     assert!(!result["body"].as_str().unwrap().contains(secret));
 
-    // Agent denied remote host by default
     let denied = rpc_call(
         &sock,
         "agent",
@@ -222,17 +160,12 @@ fn agent_http_localhost_ok_remote_denied_and_no_get() {
         serde_json::json!({
             "method": "GET",
             "url": "https://api.github.com/user",
-            "headers": {
-                "Authorization": "Bearer {{secret:api/github}}"
-            },
+            "headers": { "Authorization": "Bearer {{secret:api/github}}" },
             "timeout_ms": 3000
         }),
     );
-    let err = denied.get("error").expect("expected policy_denied");
-    let code = err["data"]["sm_code"].as_str().unwrap();
-    assert_eq!(code, "policy_denied");
+    assert_eq!(denied["error"]["data"]["sm_code"], "policy_denied");
 
-    // Agent still cannot secret.get
     let get = rpc_call(
         &sock,
         "agent",
@@ -240,24 +173,18 @@ fn agent_http_localhost_ok_remote_denied_and_no_get() {
         "secret.get",
         serde_json::json!({ "name": "api/github" }),
     );
-    let err = get.get("error").expect("agent get must fail");
-    assert_eq!(err["data"]["sm_code"], "permission_denied");
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
+    assert_eq!(get["error"]["data"]["sm_code"], "permission_denied");
 }
 
 #[test]
 fn cli_http_json_roundtrip() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
     let secret = "p5-cli-token-VALUE";
-    setup(home, secret);
-
+    let env = TestHubAndVault::new("p5-cli", "p5-pass");
+    env.set_secret("api/github", "token", secret);
     let (base, _) = spawn_echo_server(secret);
     let url = format!("{base}/cli");
 
-    let assert = sm_cmd()
-        .env("SM_HOME", home)
+    let assert = sm_cmd(&env.home, &env.keystore_dir)
         .args([
             "http",
             &url,
@@ -273,27 +200,19 @@ fn cli_http_json_roundtrip() {
     assert!(out.contains("\"status\": 200") || out.contains("\"status\":200"));
     assert!(!out.contains(secret));
     assert!(out.contains("REDACTED") || out.contains("redacted"));
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
 fn human_remote_allowed_by_default_policy() {
-    // Human allow-all: policy check should not deny remote hosts (we don't actually hit network if DNS fails —
-    // but policy_denied must not be returned).
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    let secret = "p5-human-remote-tok";
-    setup(home, secret);
+    let env = TestHubAndVault::new("p5-remote", "p5-pass");
+    env.set_secret("api/github", "token", "p5-human-remote-tok");
 
-    let sock = home.join("runtime/smd.sock");
-    let human_token = std::fs::read_to_string(home.join("runtime/human.token")).unwrap();
-    let human_token = human_token.trim();
-
+    let sock = env.home.join("runtime/smd.sock");
+    let human_token = std::fs::read_to_string(env.home.join("runtime/human.token")).unwrap();
     let resp = rpc_call(
         &sock,
         "human",
-        human_token,
+        human_token.trim(),
         "use.http",
         serde_json::json!({
             "method": "GET",
@@ -302,7 +221,6 @@ fn human_remote_allowed_by_default_policy() {
             "timeout_ms": 1500
         }),
     );
-    // Should not be policy_denied; may be exec_failed due to DNS/connect.
     if let Some(err) = resp.get("error") {
         let code = err["data"]["sm_code"].as_str().unwrap_or("");
         assert_ne!(
@@ -310,12 +228,4 @@ fn human_remote_allowed_by_default_policy() {
             "human should not be host-denied: {resp}"
         );
     }
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
-}
-
-// silence unused predicate import warning in some rustc versions
-#[allow(dead_code)]
-fn _pred() {
-    let _ = predicate::str::contains("x");
 }

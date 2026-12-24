@@ -1,16 +1,63 @@
-//! Policy loaded from `$SM_HOME/vault/policy.json`.
+//! Policy loaded from `$SM_HOME/vault/policy.json` and integrity-protected by
+//! `$SM_HOME/vault/policy.sig` (`HMAC-SHA256(master_key, "sm/policy-v1:" || policy_bytes)`).
 
+use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use crate::error::Result;
+use crate::crypto::MasterKey;
+use crate::error::{Error, Result};
+use crate::hub_e2ee::{ct_eq, hmac_sha256};
 use crate::paths::SmPaths;
+use crate::platform::private_fs;
+
+const POLICY_SIG_PREFIX: &[u8] = b"sm/policy-v1:";
+
+/// Unbypassable high-risk interpreters / env-dump binaries rejected whenever
+/// `use.run` injects any secret (`!with_secrets.is_empty()`), regardless of
+/// principal or allowlist configuration.
+const FORBIDDEN_SECRET_RUN_EXACT: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "ksh",
+    "csh",
+    "tcsh",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "python",
+    "python3",
+    "node",
+    "deno",
+    "bun",
+    "perl",
+    "ruby",
+    "php",
+    "lua",
+    "env",
+    "printenv",
+    "awk",
+    "sed",
+    "base64",
+    "xxd",
+    "hexdump",
+    "od",
+    "cat",
+    "tee",
+    "dd",
+];
+
+const FORBIDDEN_SECRET_RUN_VERSIONED_PREFIXES: &[&str] =
+    &["python", "perl", "ruby", "php", "lua", "node"];
 
 /// Default `vault/policy.json` written at `sm init`.
 ///
 /// Field notes:
-/// - `run.human_allow_all`: human may run any binary via `sm run` when true.
-/// - `run.human_allowed_binaries`: used only when `human_allow_all` is false.
+/// - `run.human_allow_all`: false by default (least privilege).
+/// - `run.human_allowed_binaries`: empty by default; grant via `sm policy allow-run`.
 /// - `run.agent_allowed_binaries`: agent `use.run` allowlist (basename of argv[0]).
 /// - `http.human_allow_all` / `http.human_allowed_hosts`: human HTTP host policy.
 /// - `http.agent_allow_localhost`: agent may call loopback without explicit hosts.
@@ -20,7 +67,7 @@ use crate::paths::SmPaths;
 pub const DEFAULT_POLICY_JSON: &str = r#"{
   "version": 1,
   "run": {
-    "human_allow_all": true,
+    "human_allow_all": false,
     "human_allowed_binaries": [],
     "agent_allowed_binaries": ["gh", "curl"]
   },
@@ -64,8 +111,8 @@ fn default_version() -> u32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunPolicy {
-    /// If true, human may run any binary (default).
-    #[serde(default = "default_true")]
+    /// If true, human may run allow-unrestricted non-forbidden binaries (defaults to false).
+    #[serde(default)]
     pub human_allow_all: bool,
     /// Optional extra / restrictive allowlist for human when `human_allow_all` is false.
     #[serde(default)]
@@ -163,7 +210,7 @@ impl Default for TransferPolicy {
 impl Default for RunPolicy {
     fn default() -> Self {
         Self {
-            human_allow_all: true,
+            human_allow_all: false,
             human_allowed_binaries: Vec::new(),
             agent_allowed_binaries: vec!["gh".into(), "curl".into()],
         }
@@ -184,23 +231,96 @@ impl Default for HttpPolicy {
 }
 
 impl Policy {
+    /// Read `policy.json` without signature verification (display-only, e.g. `sm policy list`).
+    /// Security-sensitive execution paths MUST call [`Self::load_verified`].
     pub fn load(paths: &SmPaths) -> Result<Self> {
         load_from_path(&paths.policy_json())
+    }
+
+    /// Compute `HMAC-SHA256(master_key, "sm/policy-v1:" || policy_bytes)`.
+    pub fn sign_bytes(master: &MasterKey, policy_bytes: &[u8]) -> [u8; 32] {
+        let mut msg = Vec::with_capacity(POLICY_SIG_PREFIX.len() + policy_bytes.len());
+        msg.extend_from_slice(POLICY_SIG_PREFIX);
+        msg.extend_from_slice(policy_bytes);
+        hmac_sha256(master.as_bytes(), &msg)
+    }
+
+    /// Atomically write raw `policy.json` bytes and its `policy.sig` HMAC signature (`0600`).
+    pub fn write_raw_signed(
+        paths: &SmPaths,
+        master: &MasterKey,
+        policy_bytes: &[u8],
+    ) -> Result<()> {
+        let sig = Self::sign_bytes(master, policy_bytes);
+        let mut sig_hex = HEXLOWER.encode(&sig);
+        sig_hex.push('\n');
+        private_fs().atomic_write_private(&paths.policy_json(), policy_bytes)?;
+        private_fs().atomic_write_private(&paths.policy_sig(), sig_hex.as_bytes())?;
+        Ok(())
+    }
+
+    /// Serialize `policy` to pretty JSON, atomically persist `policy.json`, and write `policy.sig`.
+    pub fn write_signed(paths: &SmPaths, master: &MasterKey, policy: &Policy) -> Result<()> {
+        let mut bytes = serde_json::to_vec_pretty(policy)
+            .map_err(|e| Error::Internal(format!("policy encode: {e}")))?;
+        bytes.push(b'\n');
+        Self::write_raw_signed(paths, master, &bytes)
+    }
+
+    /// Load `vault/policy.json` only after constant-time HMAC verification against
+    /// `vault/policy.sig` using `master`. Fails closed on missing, insecure, corrupt,
+    /// or tampered files.
+    pub fn load_verified(paths: &SmPaths, master: &MasterKey) -> Result<Self> {
+        let policy_path = paths.policy_json();
+        let sig_path = paths.policy_sig();
+        if fs_err::symlink_metadata(&policy_path).is_err()
+            || fs_err::symlink_metadata(&sig_path).is_err()
+        {
+            return Err(Error::PolicyDenied(
+                "policy signature verification failed (missing policy.json or policy.sig)".into(),
+            ));
+        }
+        private_fs()
+            .validate_private_regular_file(&policy_path)
+            .map_err(|_| Error::PolicyDenied("policy signature verification failed".into()))?;
+        private_fs()
+            .validate_private_regular_file(&sig_path)
+            .map_err(|_| Error::PolicyDenied("policy signature verification failed".into()))?;
+        let policy_bytes = fs_err::read(&policy_path)?;
+        let sig_text = fs_err::read_to_string(&sig_path)?;
+        let provided = HEXLOWER
+            .decode(sig_text.trim().to_ascii_lowercase().as_bytes())
+            .map_err(|_| Error::PolicyDenied("policy signature verification failed".into()))?;
+        let expected = Self::sign_bytes(master, &policy_bytes);
+        if !ct_eq(&provided, &expected) {
+            return Err(Error::PolicyDenied(
+                "policy signature verification failed (policy.json may have been tampered)".into(),
+            ));
+        }
+        serde_json::from_slice::<Policy>(&policy_bytes)
+            .map_err(|e| Error::PolicyDenied(format!("policy.json is invalid: {e}")))
     }
 
     pub fn default_json() -> &'static str {
         DEFAULT_POLICY_JSON
     }
 
-    /// Check whether principal may execute `argv[0]` under run policy.
+    /// Check whether principal may execute `argv[0]` under run policy when injecting secrets.
     ///
-    /// Returns `Ok(binary_name)` or `Err` with a policy denial message.
-    pub fn check_run_binary(
+    /// High-risk interpreters and environment-dump utilities are unconditionally blocked
+    /// whenever `has_secrets` is true, regardless of principal or allowlist configuration.
+    pub fn check_run_binary_with_secrets(
         &self,
         principal: PolicyPrincipal,
         argv0: &str,
+        has_secrets: bool,
     ) -> std::result::Result<String, String> {
         let binary = binary_name(argv0);
+        if has_secrets && is_forbidden_secret_run_binary(&binary) {
+            return Err(format!(
+                "binary '{binary}' is forbidden when injecting secrets; use 'sm ssh', 'sm transfer', or 'sm http' instead"
+            ));
+        }
         match principal {
             PolicyPrincipal::Human => {
                 if self.run.human_allow_all {
@@ -209,17 +329,30 @@ impl Policy {
                 if allowlist_contains(&self.run.human_allowed_binaries, &binary) {
                     Ok(binary)
                 } else {
-                    Err(format!("binary '{binary}' is not in human run allowlist"))
+                    Err(format!(
+                        "binary '{binary}' is not in human run allowlist (authorize with 'sm policy allow-run {binary}')"
+                    ))
                 }
             }
             PolicyPrincipal::Agent => {
                 if allowlist_contains(&self.run.agent_allowed_binaries, &binary) {
                     Ok(binary)
                 } else {
-                    Err(format!("binary '{binary}' is not in agent run allowlist"))
+                    Err(format!(
+                        "binary '{binary}' is not in agent run allowlist (authorize with 'sm policy allow-run {binary} --agent')"
+                    ))
                 }
             }
         }
+    }
+
+    /// Check whether principal may execute `argv[0]` under run policy (conservatively assumes secrets).
+    pub fn check_run_binary(
+        &self,
+        principal: PolicyPrincipal,
+        argv0: &str,
+    ) -> std::result::Result<String, String> {
+        self.check_run_binary_with_secrets(principal, argv0, true)
     }
 
     /// Check whether principal may HTTP to `host` under global + optional profile allowlists.
@@ -376,13 +509,33 @@ pub fn load_from_path(path: &Path) -> Result<Policy> {
     }
 }
 
-/// Basename of argv[0] for allowlist matching.
+/// Basename of argv[0] for allowlist matching (handles both `/` and `\`).
 pub fn binary_name(argv0: &str) -> String {
-    let p = Path::new(argv0);
-    p.file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(argv0)
-        .to_string()
+    let normalized = argv0.rsplit(['/', '\\']).next().unwrap_or(argv0);
+    if normalized.is_empty() {
+        argv0.to_string()
+    } else {
+        normalized.to_string()
+    }
+}
+
+/// Returns true if `binary` is a high-risk interpreter or environment-dump utility
+/// that must never receive injected secret environment variables via `sm run`.
+pub fn is_forbidden_secret_run_binary(argv0: &str) -> bool {
+    let base = binary_name(argv0).to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    if FORBIDDEN_SECRET_RUN_EXACT.contains(&base) {
+        return true;
+    }
+    FORBIDDEN_SECRET_RUN_VERSIONED_PREFIXES
+        .iter()
+        .any(|prefix| {
+            base.strip_prefix(prefix).is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    && rest.bytes().any(|b| b.is_ascii_digit())
+            })
+        })
 }
 
 fn allowlist_contains(list: &[String], binary: &str) -> bool {
@@ -437,11 +590,83 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_human_allows_any() {
+    fn default_human_denies_by_default_and_blocks_interpreters() {
         let p = Policy::default();
         assert!(p
             .check_run_binary(PolicyPrincipal::Human, "/usr/bin/printenv")
+            .is_err());
+        assert!(p
+            .check_run_binary(PolicyPrincipal::Human, "my-safe-tool")
+            .is_err());
+
+        // Even with human_allow_all = true, forbidden interpreters are blocked when injecting secrets.
+        let mut permissive = Policy::default();
+        permissive.run.human_allow_all = true;
+        for bad in [
+            "sh",
+            "/bin/bash",
+            "zsh",
+            "python3",
+            "/usr/bin/python3.11",
+            "node",
+            "env",
+            "printenv",
+            "base64",
+            "cat",
+            "dd",
+            "awk",
+            "sed",
+            "pwsh.exe",
+        ] {
+            assert!(
+                permissive
+                    .check_run_binary_with_secrets(PolicyPrincipal::Human, bad, true)
+                    .is_err(),
+                "expected {bad} to be blocked"
+            );
+            assert!(
+                permissive
+                    .check_run_binary_with_secrets(PolicyPrincipal::Agent, bad, true)
+                    .is_err(),
+                "expected agent {bad} to be blocked"
+            );
+        }
+        // Without secret injection, non-allowlisted check uses normal allowlist rules.
+        assert!(permissive
+            .check_run_binary_with_secrets(PolicyPrincipal::Human, "env", false)
             .is_ok());
+    }
+
+    #[test]
+    fn policy_hmac_signature_detects_tampering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SmPaths::from_root(tmp.path());
+        private_fs().ensure_private_dir(&paths.vault_dir()).unwrap();
+        let master = MasterKey::generate();
+        let mut policy = Policy::default();
+        policy.run.human_allowed_binaries.push("mytool".into());
+        Policy::write_signed(&paths, &master, &policy).unwrap();
+
+        let loaded = Policy::load_verified(&paths, &master).unwrap();
+        assert!(loaded
+            .check_run_binary(PolicyPrincipal::Human, "mytool")
+            .is_ok());
+
+        // Wrong master key rejected.
+        let other = MasterKey::generate();
+        assert!(matches!(
+            Policy::load_verified(&paths, &other),
+            Err(Error::PolicyDenied(_))
+        ));
+
+        // Tampering policy.json rejected.
+        let raw = fs_err::read_to_string(paths.policy_json()).unwrap();
+        let tampered = raw.replace("\"human_allow_all\": false", "\"human_allow_all\": true");
+        fs_err::write(paths.policy_json(), tampered).unwrap();
+        assert!(matches!(
+            Policy::load_verified(&paths, &master),
+            Err(Error::PolicyDenied(_))
+        ));
     }
 
     #[test]

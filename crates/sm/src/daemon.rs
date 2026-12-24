@@ -18,26 +18,26 @@ use sm_actions::{
 };
 use sm_core::platform::private_fs;
 use sm_core::{
-    audit_append, current_platform, derive_cluster_id, resolve_expires_at_patch, validate_ssh_host,
-    validate_ssh_user, validate_strict_host_key_checking, AuditEvent, ConfigProfileInput,
-    HubAuthToken, LocalMachineIdentity, MachineRecord, MachineStore, Policy, Profile,
-    ProfileAction, ProfileAuth, ProfileStore, SecretKind, SmPaths, SshProfileInput, SyncConfig,
-    SyncScope, Vault, WorkspaceMode, WorkspaceStore,
+    audit_append, combine_master_shares, current_platform, derive_cluster_id,
+    list_retired_machine_ids, resolve_expires_at_patch, validate_ssh_host, validate_ssh_user,
+    validate_strict_host_key_checking, AuditEvent, ConfigProfileInput, DeviceCapsule,
+    DeviceKeystore, HubAuthToken, LocalBackoff, LocalMachineIdentity, MachineRecord, MachineStore,
+    MasterKey, Policy, Profile, ProfileAction, ProfileAuth, ProfileStore, SecretKind, SmPaths,
+    SshProfileInput, SyncConfig, SyncScope, Vault, WorkspaceMode, WorkspaceStore,
 };
 use sm_rpc::{
     allowed, AuthParams, HelloResult, HubOnlinePeerItem, HubOnlineResult, JsonRpcRequest,
     JsonRpcResponse, MachineDeleteParams, MachineInitParams, MachineInitResult, MachineListItem,
-    MachineListResult, MachineSetParams, MachineSetResult, Method, NameParams, OkResult, Principal,
-    ProfileCloneParams, ProfileGetResult, ProfileListItem, ProfileListParams, ProfileListResult,
-    ProfileSetParams, ProfileSetResult, RpcError, RpcErrorCode, SecretDescribeResult,
-    SecretGetResult, SecretListEntry, SecretListResult, SecretSetParams, SecretSetResult,
+    MachineListResult, MachineSetParams, MachineSetResult, Method, NameParams, OfflineUnlockParams,
+    OkResult, Principal, ProfileCloneParams, ProfileGetResult, ProfileListItem, ProfileListParams,
+    ProfileListResult, ProfileSetParams, ProfileSetResult, RpcError, RpcErrorCode,
+    SecretDescribeResult, SecretListEntry, SecretListResult, SecretSetParams, SecretSetResult,
     SessionStatusResult, SyncPeerReport, SyncRunParams, SyncRunResult, SyncStatusResult,
-    TransferDirection, UnlockParams, UseHttpParams, UseHttpResult, UseRunParams, UseRunResult,
-    UseSshAuth, UseSshParams, UseSshResult, UseTransferParams, UseTransferResult,
-    WorkspaceAddParams, WorkspaceAddResult, WorkspaceEditParams, WorkspaceExecParams,
-    WorkspaceItem, WorkspaceListParams, WorkspaceListResult, WorkspaceLsParams,
-    WorkspaceReadParams, WorkspaceRemoveParams, WorkspaceSearchParams, WorkspaceWriteParams,
-    DAEMON_API_ID,
+    TransferDirection, UseHttpParams, UseHttpResult, UseRunParams, UseRunResult, UseSshAuth,
+    UseSshParams, UseSshResult, UseTransferParams, UseTransferResult, WorkspaceAddParams,
+    WorkspaceAddResult, WorkspaceEditParams, WorkspaceExecParams, WorkspaceItem,
+    WorkspaceListParams, WorkspaceListResult, WorkspaceLsParams, WorkspaceReadParams,
+    WorkspaceRemoveParams, WorkspaceSearchParams, WorkspaceWriteParams, DAEMON_API_ID,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify};
@@ -77,6 +77,70 @@ struct ActiveHubTunnel {
 
 const AUTO_SYNC_DEBOUNCE: Duration = Duration::from_millis(150);
 const EXPIRED_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const OFFLINE_EXPIRY_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_OFFLINE_UNLOCK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
+struct OfflineUnlockState {
+    master: MasterKey,
+    expires_at: Instant,
+}
+
+/// Strictly in-memory master key holder (never persisted to disk).
+#[derive(Default)]
+struct InMemoryKeyState {
+    online_master: Option<MasterKey>,
+    offline_unlock: Option<OfflineUnlockState>,
+    revoked: bool,
+    paused_online: bool,
+}
+
+impl InMemoryKeyState {
+    fn prune_expired_offline(&mut self) {
+        if let Some(ref st) = self.offline_unlock {
+            if Instant::now() >= st.expires_at {
+                // Dropping OfflineUnlockState zeroizes MasterKey via ZeroizeOnDrop.
+                self.offline_unlock = None;
+            }
+        }
+    }
+
+    fn effective_master(&mut self) -> Option<MasterKey> {
+        self.prune_expired_offline();
+        if let Some(ref off) = self.offline_unlock {
+            return Some(off.master.clone());
+        }
+        if self.revoked || self.paused_online {
+            return None;
+        }
+        self.online_master.clone()
+    }
+
+    fn is_unlocked(&mut self) -> bool {
+        self.prune_expired_offline();
+        self.offline_unlock.is_some()
+            || (!self.revoked && !self.paused_online && self.online_master.is_some())
+    }
+
+    fn offline_ttl_seconds(&mut self) -> Option<u64> {
+        self.prune_expired_offline();
+        self.offline_unlock.as_ref().map(|off| {
+            off.expires_at
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+        })
+    }
+
+    fn mark_revoked(&mut self) {
+        self.revoked = true;
+        self.online_master = None;
+    }
+
+    fn lock_all(&mut self) {
+        self.online_master = None;
+        self.offline_unlock = None;
+        self.paused_online = true;
+    }
+}
 
 #[derive(Clone, Default)]
 struct AutoSyncController {
@@ -103,6 +167,7 @@ pub struct DaemonState {
     pub paths: SmPaths,
     pub vault: Vault,
     pub build_id: String,
+    keys: InMemoryKeyState,
     hub_tunnel: Arc<Mutex<Option<ActiveHubTunnel>>>,
     auto_sync: AutoSyncController,
     sync_run_lock: Arc<Mutex<()>>,
@@ -115,6 +180,7 @@ impl DaemonState {
             paths,
             vault,
             build_id,
+            keys: InMemoryKeyState::default(),
             hub_tunnel: Arc::new(Mutex::new(None)),
             auto_sync: AutoSyncController::default(),
             sync_run_lock: Arc::new(Mutex::new(())),
@@ -249,15 +315,146 @@ fn spawn_auto_sync_worker(
     })
 }
 
+fn spawn_offline_expiry_worker(state: Arc<Mutex<DaemonState>>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(OFFLINE_EXPIRY_CHECK_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let mut st = state.lock().await;
+            st.keys.prune_expired_offline();
+        }
+    })
+}
+
+/// Read `(hub_url, hub_token, s_device_vault, local_identity)` from `device_capsule.json -> online_slot`
+/// using the local OS keystore key `K_keychain` (never requires the vault master key!).
+fn load_online_hub_bootstrap(
+    paths: &SmPaths,
+) -> Option<(
+    String,
+    HubAuthToken,
+    Zeroizing<[u8; 32]>,
+    LocalMachineIdentity,
+)> {
+    let sync_cfg = SyncConfig::load(paths).ok()?;
+    if !sync_cfg.hub.enabled {
+        return None;
+    }
+    let local_identity = LocalMachineIdentity::load_optional(paths).ok().flatten()?;
+    let capsule = DeviceCapsule::load_optional(paths).ok().flatten()?;
+    let k_keychain = DeviceKeystore::get(&capsule.machine_id).ok()?;
+    let online = capsule.unlock_online(&k_keychain).ok()?;
+    let s_device_vault = online.s_device_vault_bytes().ok()?;
+    let hub_url = sync_cfg
+        .hub
+        .url
+        .as_deref()
+        .or(online.hub_url.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let token_raw = online
+        .hub_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let hub_token = HubAuthToken::parse(token_raw).ok()?;
+    Some((hub_url, hub_token, s_device_vault, local_identity))
+}
+
+/// Ensure `keys.online_master` is populated by fetching `S_hub` from `sm hub`
+/// and XOR-combining with `S_device_vault` from `device_capsule.json -> online_slot`.
+/// If the Hub reports `MachineRevoked`, immediately zeroizes `online_master`,
+/// marks the daemon revoked, and shuts down the reverse tunnel.
+async fn ensure_online_master(state: &Arc<Mutex<DaemonState>>) {
+    let bootstrap = {
+        let mut st = state.lock().await;
+        st.keys.prune_expired_offline();
+        if st.keys.revoked || st.keys.paused_online || st.keys.online_master.is_some() {
+            return;
+        }
+        load_online_hub_bootstrap(&st.paths)
+    };
+    let Some((hub_url, hub_token, s_device_vault, local_identity)) = bootstrap else {
+        return;
+    };
+    let Ok(cluster_key) = local_identity.cluster_key_bytes() else {
+        return;
+    };
+    let cluster_id = derive_cluster_id(&cluster_key);
+    match crate::hub::hub_fetch_online_share(
+        &hub_url,
+        &hub_token,
+        &local_identity.machine_id,
+        &cluster_id,
+    )
+    .await
+    {
+        Ok(s_hub) => {
+            let master = combine_master_shares(&s_hub, &s_device_vault);
+            let mut st = state.lock().await;
+            if !st.keys.revoked && !st.keys.paused_online {
+                st.keys.online_master = Some(master);
+            }
+        }
+        Err(err) => {
+            if matches!(
+                err.downcast_ref::<crate::hub::HubClientError>(),
+                Some(crate::hub::HubClientError::MachineRevoked(_))
+            ) {
+                tracing::warn!(
+                    "hub rejected online share fetch: machine revoked; zeroizing master key"
+                );
+                {
+                    let mut st = state.lock().await;
+                    st.keys.mark_revoked();
+                }
+                stop_hub_tunnel(state).await;
+            } else {
+                tracing::debug!("online share fetch unavailable (vault remains locked unless offline-unlocked): {err:#}");
+            }
+        }
+    }
+}
+
+async fn revoke_machines_on_hub_best_effort(paths: &SmPaths, machine_ids: Vec<String>) {
+    if machine_ids.is_empty() {
+        return;
+    }
+    let Some((hub_url, hub_token, _s_dv, local_identity)) = load_online_hub_bootstrap(paths) else {
+        return;
+    };
+    let Ok(cluster_key) = local_identity.cluster_key_bytes() else {
+        return;
+    };
+    let cluster_id = derive_cluster_id(&cluster_key);
+    if let Err(err) = crate::hub::hub_revoke_machines(
+        &hub_url,
+        &hub_token,
+        &local_identity.machine_id,
+        &cluster_id,
+        machine_ids,
+    )
+    .await
+    {
+        tracing::warn!("failed to push machine revocation list to hub: {err:#}");
+    }
+}
+
 /// Idempotently synchronize the background Hub reverse-tunnel worker with
-/// `$SM_HOME/sync.json`, `$SM_HOME/machine.json`, and the unlocked vault.
+/// `$SM_HOME/sync.json`, `$SM_HOME/machine.json`, and `device_capsule.json -> online_slot`.
 ///
 /// Never holds the main `DaemonState` lock across network/shutdown awaits.
 async fn refresh_hub_tunnel_if_configured(state: &Arc<Mutex<DaemonState>>) {
     let (hub_tunnel_slot, desired) = {
         let st = state.lock().await;
         let slot = Arc::clone(&st.hub_tunnel);
-        let desired = compute_desired_hub_tunnel(&st.paths, &st.vault);
+        let desired = if st.keys.revoked || st.keys.paused_online {
+            None
+        } else {
+            compute_desired_hub_tunnel(&st.paths)
+        };
         (slot, desired)
     };
 
@@ -278,8 +475,29 @@ async fn refresh_hub_tunnel_if_configured(state: &Arc<Mutex<DaemonState>>) {
                         handle_hub_tunnel_request(st, from_machine_id, req_val).await
                     })
                 });
-            let handle =
-                crate::hub::spawn_hub_tunnel_worker(hub_url, hub_token, local_identity, handler);
+            let state_for_connected = Arc::clone(state);
+            let on_connected: crate::hub::HubTunnelCallback = Arc::new(move || {
+                let st = Arc::clone(&state_for_connected);
+                tokio::spawn(async move {
+                    ensure_online_master(&st).await;
+                });
+            });
+            let state_for_revoked = Arc::clone(state);
+            let on_revoked: crate::hub::HubTunnelCallback = Arc::new(move || {
+                let st = Arc::clone(&state_for_revoked);
+                tokio::spawn(async move {
+                    tracing::warn!("hub revoked this machine; zeroizing in-memory master key");
+                    st.lock().await.keys.mark_revoked();
+                });
+            });
+            let handle = crate::hub::spawn_hub_tunnel_worker_with_callbacks(
+                hub_url,
+                hub_token,
+                local_identity,
+                handler,
+                Some(on_connected),
+                Some(on_revoked),
+            );
             *slot_guard = Some(ActiveHubTunnel { key, handle });
         }
         None => {
@@ -314,37 +532,14 @@ async fn is_hub_tunnel_connected(state: &Arc<Mutex<DaemonState>>) -> bool {
 
 fn compute_desired_hub_tunnel(
     paths: &SmPaths,
-    vault: &Vault,
 ) -> Option<(
     ActiveHubTunnelKey,
     String,
     HubAuthToken,
     LocalMachineIdentity,
 )> {
-    if !vault.is_unlocked() {
-        return None;
-    }
-    let sync_cfg = SyncConfig::load(paths).ok()?;
-    if !sync_cfg.hub.enabled {
-        return None;
-    }
-    let hub_url = sync_cfg
-        .hub
-        .url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let token_secret = sync_cfg
-        .hub
-        .auth_token_secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let local_identity = LocalMachineIdentity::load_optional(paths).ok().flatten()?;
+    let (hub_url, hub_token, _s_device_vault, local_identity) = load_online_hub_bootstrap(paths)?;
     let cluster_key = local_identity.cluster_key_bytes().ok()?;
-    let payload = vault.get(token_secret).ok()?;
-    let hub_token = HubAuthToken::parse(payload.value()).ok()?;
 
     let key = ActiveHubTunnelKey {
         hub_url: hub_url.clone(),
@@ -556,6 +751,7 @@ async fn handle_hub_tunnel_request(
 }
 
 pub async fn run_foreground(paths: SmPaths) -> anyhow::Result<()> {
+    let _ = sm_core::session::Session::purge_legacy_file(&paths);
     ensure_tokens(&paths)?;
     private_fs().ensure_private_dir(&paths.runtime_dir())?;
     crate::peer::sweep_expired_transfer_stages(&paths);
@@ -601,7 +797,10 @@ pub async fn run_foreground(paths: SmPaths) -> anyhow::Result<()> {
         auto_sync_controller,
     ));
     let _expired_sweep_worker = AbortOnDrop(spawn_expired_sweep_worker(Arc::clone(&state)));
-    // Auto-start Hub reverse tunnel if session is already unlocked and hub.enabled == true.
+    let _offline_expiry_worker = AbortOnDrop(spawn_offline_expiry_worker(Arc::clone(&state)));
+    // Fetch online share from Hub (using hub_token sealed in device_capsule online_slot)
+    // and start the reverse tunnel without requiring any plaintext disk session.
+    ensure_online_master(&state).await;
     refresh_hub_tunnel_if_configured(&state).await;
 
     loop {
@@ -747,33 +946,90 @@ async fn handle_method(
         Method::RpcHello => unreachable!(),
         Method::SessionUnlock => {
             {
-                let st = state.lock().await;
-                let p: UnlockParams = serde_json::from_value(params)
-                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-                let secret = p
-                    .secret()
-                    .ok_or_else(|| RpcError::invalid_params("password or recovery_key required"))?;
-                st.vault
-                    .unlock(secret)
-                    .map_err(|e| RpcError::from_core(&e))?;
+                let mut st = state.lock().await;
+                if st.keys.revoked {
+                    return Err(RpcError::permission_denied(
+                        "this machine has been revoked by the cluster Hub",
+                    ));
+                }
+                st.keys.paused_online = false;
+            }
+            ensure_online_master(state).await;
+            refresh_hub_tunnel_if_configured(state).await;
+            let unlocked = state.lock().await.keys.is_unlocked();
+            if !unlocked {
+                return Err(RpcError::new(
+                    RpcErrorCode::Locked,
+                    "online Hub share unavailable; for offline access run 'sm offline-unlock --ttl 2h'",
+                ));
+            }
+            Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
+        }
+        Method::SessionOfflineUnlock => {
+            let mut p: OfflineUnlockParams = serde_json::from_value(params)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            if p.ttl_ms == 0 || p.ttl_ms > MAX_OFFLINE_UNLOCK_TTL_MS {
+                p.root_password.zeroize();
+                return Err(RpcError::invalid_params(
+                    "offline unlock ttl must be between 1ms and 24h",
+                ));
+            }
+            let paths = state.lock().await.paths.clone();
+            LocalBackoff::check_allowed(&paths).map_err(|e| RpcError::from_core(&e))?;
+
+            let capsule = DeviceCapsule::load(&paths).map_err(|e| {
+                RpcError::new(
+                    RpcErrorCode::UnlockFailed,
+                    format!("device_capsule.json unavailable: {e}"),
+                )
+            })?;
+            let k_keychain = DeviceKeystore::get(&capsule.machine_id).map_err(|e| {
+                RpcError::new(
+                    RpcErrorCode::UnlockFailed,
+                    format!("device key unavailable in local keystore: {e}"),
+                )
+            })?;
+            let emergency = match capsule.unlock_emergency(&p.root_password, &k_keychain) {
+                Ok(em) => {
+                    let _ = LocalBackoff::record_success(&paths);
+                    em
+                }
+                Err(_) => {
+                    let _ = LocalBackoff::record_failure(&paths);
+                    p.root_password.zeroize();
+                    return Err(RpcError::new(
+                        RpcErrorCode::UnlockFailed,
+                        "unlock failed: wrong root password or missing device key",
+                    ));
+                }
+            };
+            p.root_password.zeroize();
+            let master = emergency.master_key().map_err(|e| RpcError::from_core(&e))?;
+            let expires_at = Instant::now() + Duration::from_millis(p.ttl_ms);
+            {
+                let mut st = state.lock().await;
+                st.keys.offline_unlock = Some(OfflineUnlockState { master, expires_at });
             }
             refresh_hub_tunnel_if_configured(state).await;
             Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
         }
         Method::SessionLock => {
             {
-                let st = state.lock().await;
-                st.vault.lock().map_err(|e| RpcError::from_core(&e))?;
+                let mut st = state.lock().await;
+                st.keys.lock_all();
             }
             stop_hub_tunnel(state).await;
             Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
         }
         Method::SessionStatus => {
-            let st = state.lock().await;
-            let vs = st.vault.status();
+            ensure_online_master(state).await;
+            let mut st = state.lock().await;
+            let unlocked = st.keys.is_unlocked();
+            let ttl_seconds = st.keys.offline_ttl_seconds();
+            let vs = st.vault.status(unlocked);
             let result = SessionStatusResult {
                 unlocked: vs.unlocked,
-                ttl_seconds: None,
+                ttl_seconds,
                 principal,
                 initialized: vs.initialized,
                 home: vs.home,
@@ -782,9 +1038,11 @@ async fn handle_method(
             Ok(serde_json::to_value(result).unwrap())
         }
         Method::SecretList => {
-            let st = state.lock().await;
+            ensure_online_master(state).await;
+            let mut st = state.lock().await;
             let entries = st.vault.list().map_err(|e| RpcError::from_core(&e))?;
-            let known_secrets = collect_known_secrets(&st.vault);
+            let master = st.keys.effective_master();
+            let known_secrets = collect_known_secrets(&st.vault, master.as_ref());
             let list_entries = entries
                 .iter()
                 .map(|m| {
@@ -800,33 +1058,29 @@ async fn handle_method(
             Ok(serde_json::to_value(result).unwrap())
         }
         Method::SecretDescribe => {
-            let st = state.lock().await;
+            ensure_online_master(state).await;
+            let mut st = state.lock().await;
             let p: NameParams = serde_json::from_value(params)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             let meta = st
                 .vault
                 .describe(&p.name)
                 .map_err(|e| RpcError::from_core(&e))?;
-            let known_secrets = collect_known_secrets(&st.vault);
+            let master = st.keys.effective_master();
+            let known_secrets = collect_known_secrets(&st.vault, master.as_ref());
             let mut res = SecretDescribeResult::from(&meta);
             res.description = redact_optional_str(res.description, &known_secrets);
             drop(known_secrets);
             Ok(serde_json::to_value(res).unwrap())
         }
-        Method::SecretGet => {
-            let st = state.lock().await;
-            let p: NameParams = serde_json::from_value(params)
-                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-            let payload = st.vault.get(&p.name).map_err(|e| RpcError::from_core(&e))?;
-            let result = SecretGetResult {
-                kind: payload.kind(),
-                value: payload.value().to_string(),
-            };
-            Ok(serde_json::to_value(result).unwrap())
-        }
+        Method::SecretGet => Err(RpcError::permission_denied(
+            "plaintext secret retrieval via daemon RPC is disabled; run 'sm get <name>' interactively in a TTY",
+        )),
         Method::SecretSet => {
+            ensure_online_master(state).await;
             let (result, should_sync) = {
-                let st = state.lock().await;
+                let mut st = state.lock().await;
+                let master = st.keys.effective_master().ok_or_else(RpcError::locked)?;
                 let mut p: SecretSetParams = serde_json::from_value(params)
                     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
                 let expires_patch = resolve_expires_at_patch(p.ttl_ms, p.persist)
@@ -836,7 +1090,8 @@ async fn handle_method(
                 let value = std::mem::take(&mut p.value);
                 let meta = st
                     .vault
-                    .set_entry_with_options(
+                    .set_entry_with_options_and_master(
+                        &master,
                         &p.name,
                         p.kind,
                         value,
@@ -865,12 +1120,16 @@ async fn handle_method(
             Ok(serde_json::to_value(result).unwrap())
         }
         Method::SecretDelete => {
+            ensure_online_master(state).await;
             let should_sync = {
-                let st = state.lock().await;
+                let mut st = state.lock().await;
+                let master = st.keys.effective_master().ok_or_else(RpcError::locked)?;
                 let p: NameParams = serde_json::from_value(params)
                     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
                 let prev_scope = st.vault.entry_scope(&p.name);
-                st.vault.rm(&p.name).map_err(|e| RpcError::from_core(&e))?;
+                st.vault
+                    .rm_with_master(&master, &p.name)
+                    .map_err(|e| RpcError::from_core(&e))?;
                 prev_scope == Some(SyncScope::Cluster)
             };
             refresh_hub_tunnel_if_configured(state).await;
@@ -880,7 +1139,8 @@ async fn handle_method(
             Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
         }
         Method::ProfileList => {
-            let st = state.lock().await;
+            ensure_online_master(state).await;
+            let mut st = state.lock().await;
             let p: ProfileListParams =
                 serde_json::from_value(params).unwrap_or(ProfileListParams { action: None });
             let filter = match p.action.as_deref() {
@@ -892,7 +1152,8 @@ async fn handle_method(
             };
             let store = ProfileStore::new(st.paths.clone());
             let profiles = store.list(filter).map_err(|e| RpcError::from_core(&e))?;
-            let known_secrets = collect_known_secrets(&st.vault);
+            let master = st.keys.effective_master();
+            let known_secrets = collect_known_secrets(&st.vault, master.as_ref());
             let items = profiles
                 .iter()
                 .map(|prof| {
@@ -906,7 +1167,8 @@ async fn handle_method(
             Ok(serde_json::to_value(result).unwrap())
         }
         Method::ProfileGet => {
-            let st = state.lock().await;
+            ensure_online_master(state).await;
+            let mut st = state.lock().await;
             let p: NameParams = serde_json::from_value(params)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             let store = ProfileStore::new(st.paths.clone());
@@ -914,7 +1176,8 @@ async fn handle_method(
                 sm_core::Error::NotFound(n) => RpcError::not_found(n),
                 other => RpcError::from_core(&other),
             })?;
-            let known_secrets = collect_known_secrets(&st.vault);
+            let master = st.keys.effective_master();
+            let known_secrets = collect_known_secrets(&st.vault, master.as_ref());
             redact_profile_description(&mut profile, &known_secrets);
             drop(known_secrets);
             // Never expands $secret refs — agent-safe package of non-sensitive config + refs.
@@ -1116,29 +1379,40 @@ async fn handle_use_run(
         }
     }
 
-    // Resolve secrets + policy under lock, then drop lock before exec.
+    // Resolve secrets + verified policy under lock, then drop lock before exec.
+    ensure_online_master(state).await;
     let (env_map, secret_values, secret_refs, argv, cwd, timeout_ms, paths, argv0_name) = {
-        let st = state.lock().await;
-        if !st.vault.is_unlocked() {
-            return Err(RpcError::locked());
-        }
+        let mut st = state.lock().await;
+        let master = st.keys.effective_master().ok_or_else(RpcError::locked)?;
 
-        let policy = Policy::load(&st.paths).unwrap_or_default();
+        let policy = Policy::load_verified(&st.paths, &master).map_err(|e| {
+            let _ = audit_append(
+                &st.paths,
+                &AuditEvent::new(principal.as_str(), "use.run")
+                    .with_secret_refs(p.with_secrets.iter().map(|b| b.secret.clone()))
+                    .with_argv0(sm_core::policy::binary_name(&p.argv[0]))
+                    .with_result("policy_denied")
+                    .with_error_code("policy_denied"),
+            );
+            RpcError::from_core(&e)
+        })?;
         let argv0 = p.argv[0].as_str();
-        let argv0_name = match policy.check_run_binary(principal.to_policy(), argv0) {
-            Ok(name) => name,
-            Err(msg) => {
-                let _ = audit_append(
-                    &st.paths,
-                    &AuditEvent::new(principal.as_str(), "use.run")
-                        .with_secret_refs(p.with_secrets.iter().map(|b| b.secret.clone()))
-                        .with_argv0(sm_core::policy::binary_name(argv0))
-                        .with_result("policy_denied")
-                        .with_error_code("policy_denied"),
-                );
-                return Err(RpcError::policy_denied(msg));
-            }
-        };
+        let has_secrets = !p.with_secrets.is_empty();
+        let argv0_name =
+            match policy.check_run_binary_with_secrets(principal.to_policy(), argv0, has_secrets) {
+                Ok(name) => name,
+                Err(msg) => {
+                    let _ = audit_append(
+                        &st.paths,
+                        &AuditEvent::new(principal.as_str(), "use.run")
+                            .with_secret_refs(p.with_secrets.iter().map(|b| b.secret.clone()))
+                            .with_argv0(sm_core::policy::binary_name(argv0))
+                            .with_result("policy_denied")
+                            .with_error_code("policy_denied"),
+                    );
+                    return Err(RpcError::policy_denied(msg));
+                }
+            };
 
         let mut env_map = HashMap::new();
         let mut secret_values = Vec::new();
@@ -1146,7 +1420,7 @@ async fn handle_use_run(
         for b in &p.with_secrets {
             let payload = st
                 .vault
-                .get(&b.secret)
+                .get_with_master(&master, &b.secret)
                 .map_err(|e| RpcError::from_core(&e))?;
             let val = SecretText::from(payload.value());
             secret_values.push(val.clone());
@@ -1229,6 +1503,7 @@ fn profile_auth_to_use(auth: &ProfileAuth) -> UseSshAuth {
 
 fn resolve_auth_material(
     vault: &Vault,
+    master: &MasterKey,
     auth: &UseSshAuth,
 ) -> Result<(SshAuthMaterial, String, SecretText), RpcError> {
     let (secret_name, want_key) = match auth {
@@ -1236,7 +1511,7 @@ fn resolve_auth_material(
         UseSshAuth::PrivateKey { secret } => (secret.as_str(), true),
     };
     let payload = vault
-        .get(secret_name)
+        .get_with_master(master, secret_name)
         .map_err(|e| RpcError::from_core(&e))?;
     let value = SecretText::from(payload.value());
     let material = if want_key {
@@ -1345,6 +1620,7 @@ async fn handle_use_ssh(
         return forward_res;
     }
 
+    ensure_online_master(state).await;
     let (
         target_hop,
         jump_hops,
@@ -1358,10 +1634,8 @@ async fn handle_use_ssh(
         host_for_audit,
         jump_hosts_meta,
     ) = {
-        let st = state.lock().await;
-        if !st.vault.is_unlocked() {
-            return Err(RpcError::locked());
-        }
+        let mut st = state.lock().await;
+        let master = st.keys.effective_master().ok_or_else(RpcError::locked)?;
 
         let (host, port, user, auth, jump_auths, profile_name, strict) =
             if let Some(name) = p.profile.as_ref().filter(|s| !s.is_empty()) {
@@ -1446,8 +1720,8 @@ async fn handle_use_ssh(
                     "jumps[{i}].port must be non-zero"
                 )));
             }
-            let (material, secret_ref, secret_value) = resolve_auth_material(&st.vault, &jauth)
-                .map_err(|e| {
+            let (material, secret_ref, secret_value) =
+                resolve_auth_material(&st.vault, &master, &jauth).map_err(|e| {
                     // Annotate hop without leaking secret.
                     let mut err = RpcError::new(
                         e.code,
@@ -1472,7 +1746,8 @@ async fn handle_use_ssh(
             });
         }
 
-        let (material, secret_ref, secret_value) = resolve_auth_material(&st.vault, &auth)?;
+        let (material, secret_ref, secret_value) =
+            resolve_auth_material(&st.vault, &master, &auth)?;
         secret_values.push(secret_value);
         secret_refs.push(secret_ref);
 
@@ -1750,7 +2025,7 @@ async fn handle_use_transfer(
 
     // Check via_machine relay for transfer (path-level secure staging, no file body in RPC).
     let via_relay = {
-        let st = state.lock().await;
+        let mut st = state.lock().await;
         let profile_via = match p.profile.as_deref().filter(|s| !s.is_empty()) {
             Some(name) => match ProfileStore::new(st.paths.clone()).get_ssh(name) {
                 Ok(prof) => prof.via_machine,
@@ -1766,7 +2041,9 @@ async fn handle_use_transfer(
             is_forwarded,
         )?;
         if let Some(machine) = target_machine {
-            let policy = Policy::load(&st.paths).unwrap_or_default();
+            let master = st.keys.effective_master().ok_or_else(RpcError::locked)?;
+            let policy =
+                Policy::load_verified(&st.paths, &master).map_err(|e| RpcError::from_core(&e))?;
             let local_path = policy
                 .check_transfer_local_path(&p.local_path)
                 .map_err(RpcError::policy_denied)?;
@@ -1788,6 +2065,7 @@ async fn handle_use_transfer(
         .await;
     }
 
+    ensure_online_master(state).await;
     let (
         target_hop,
         jump_hops,
@@ -1805,11 +2083,10 @@ async fn handle_use_transfer(
         max_bytes,
         forwarded_stage_id,
     ) = {
-        let st = state.lock().await;
-        if !st.vault.is_unlocked() {
-            return Err(RpcError::locked());
-        }
-        let policy = Policy::load(&st.paths).unwrap_or_default();
+        let mut st = state.lock().await;
+        let master = st.keys.effective_master().ok_or_else(RpcError::locked)?;
+        let policy =
+            Policy::load_verified(&st.paths, &master).map_err(|e| RpcError::from_core(&e))?;
         let (local_path, forwarded_stage_id) = if is_forwarded {
             let candidate = Path::new(p.local_path.trim());
             if crate::peer::is_inside_transfer_stage(&st.paths, candidate) {
@@ -1926,7 +2203,8 @@ async fn handle_use_transfer(
                     "jumps[{i}].port must be non-zero"
                 )));
             }
-            let (material, secret_ref, secret_value) = resolve_auth_material(&st.vault, &auth)?;
+            let (material, secret_ref, secret_value) =
+                resolve_auth_material(&st.vault, &master, &auth)?;
             secret_values.push(secret_value);
             secret_refs.push(secret_ref);
             jump_hosts_meta.push(format!("{user}@{host}:{port}"));
@@ -1937,7 +2215,8 @@ async fn handle_use_transfer(
                 auth: material,
             });
         }
-        let (material, secret_ref, secret_value) = resolve_auth_material(&st.vault, &auth)?;
+        let (material, secret_ref, secret_value) =
+            resolve_auth_material(&st.vault, &master, &auth)?;
         secret_values.push(secret_value);
         secret_refs.push(secret_ref);
         let target_hop = SshHop {
@@ -2169,6 +2448,7 @@ async fn handle_use_http(
         return forward_res;
     }
 
+    ensure_online_master(state).await;
     let (
         expanded_url,
         expanded_headers,
@@ -2180,12 +2460,11 @@ async fn handle_use_http(
         host_for_audit,
         paths,
     ) = {
-        let st = state.lock().await;
-        if !st.vault.is_unlocked() {
-            return Err(RpcError::locked());
-        }
+        let mut st = state.lock().await;
+        let master = st.keys.effective_master().ok_or_else(RpcError::locked)?;
 
-        let policy = Policy::load(&st.paths).unwrap_or_default();
+        let policy =
+            Policy::load_verified(&st.paths, &master).map_err(|e| RpcError::from_core(&e))?;
 
         let mut profile_hosts: Option<Vec<String>> = None;
         if let Some(name) = p.profile.as_ref().filter(|s| !s.is_empty()) {
@@ -2223,7 +2502,10 @@ async fn handle_use_http(
         let mut secret_values: Vec<SecretText> = Vec::new();
         let mut secret_refs = Vec::new();
         for name in &refs {
-            let payload = st.vault.get(name).map_err(|e| RpcError::from_core(&e))?;
+            let payload = st
+                .vault
+                .get_with_master(&master, name)
+                .map_err(|e| RpcError::from_core(&e))?;
             let val = SecretText::from(payload.value());
             secret_values.push(val.clone());
             secret_refs.push(name.clone());
@@ -2345,16 +2627,16 @@ async fn handle_use_http(
 
 // --- Multi-machine helpers: redaction, via_machine routing, machine.*, workspace.*, sync.* ---
 
-fn collect_known_secrets(vault: &Vault) -> Vec<SecretText> {
-    if !vault.is_unlocked() {
+fn collect_known_secrets(vault: &Vault, master: Option<&MasterKey>) -> Vec<SecretText> {
+    let Some(master) = master else {
         return Vec::new();
-    }
+    };
     let Ok(entries) = vault.list() else {
         return Vec::new();
     };
     let mut secrets = Vec::with_capacity(entries.len());
     for meta in entries {
-        if let Ok(payload) = vault.get(&meta.name) {
+        if let Ok(payload) = vault.get_with_master(master, &meta.name) {
             let val = payload.value();
             if !val.is_empty() {
                 secrets.push(SecretText::from(val));
@@ -2692,7 +2974,7 @@ async fn handle_use_transfer_via_machine(
 async fn handle_machine_list(
     state: &Arc<Mutex<DaemonState>>,
 ) -> Result<serde_json::Value, RpcError> {
-    let st = state.lock().await;
+    let mut st = state.lock().await;
     let local =
         LocalMachineIdentity::load_optional(&st.paths).map_err(|e| RpcError::from_core(&e))?;
     let local_id = local.as_ref().map(|l| l.machine_id.clone());
@@ -2700,7 +2982,8 @@ async fn handle_machine_list(
     let records = MachineStore::new(st.paths.clone())
         .list()
         .map_err(|e| RpcError::from_core(&e))?;
-    let known_secrets = collect_known_secrets(&st.vault);
+    let master = st.keys.effective_master();
+    let known_secrets = collect_known_secrets(&st.vault, master.as_ref());
     let machines = records
         .iter()
         .map(|r| {
@@ -2843,7 +3126,7 @@ async fn handle_machine_delete(
 ) -> Result<serde_json::Value, RpcError> {
     let p: MachineDeleteParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
-    {
+    let (paths, removed_id) = {
         let st = state.lock().await;
         let store = MachineStore::new(st.paths.clone());
         let removed = store.remove(&p.selector).map_err(|e| match e {
@@ -2856,7 +3139,9 @@ async fn handle_machine_delete(
                 .with_host(&removed.name)
                 .with_result("ok"),
         );
-    }
+        (st.paths.clone(), removed.machine_id)
+    };
+    revoke_machines_on_hub_best_effort(&paths, vec![removed_id]).await;
     trigger_auto_sync_if_enabled(state).await;
     Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
 }
@@ -2905,13 +3190,14 @@ async fn load_local_workspace_context(
     state: &Arc<Mutex<DaemonState>>,
     workspace_selector: &str,
 ) -> Result<(SmPaths, String, WorkspaceContext), RpcError> {
-    let st = state.lock().await;
+    let mut st = state.lock().await;
     let store = WorkspaceStore::new(st.paths.clone());
     let entry = store.resolve(workspace_selector).map_err(|e| match e {
         sm_core::Error::NotFound(m) => RpcError::not_found(m),
         other => RpcError::from_core(&other),
     })?;
-    let known_secrets = collect_known_secrets(&st.vault);
+    let master = st.keys.effective_master();
+    let known_secrets = collect_known_secrets(&st.vault, master.as_ref());
     let ctx = WorkspaceContext {
         root: PathBuf::from(&entry.path),
         sm_home: Some(st.paths.root().to_path_buf()),
@@ -2942,11 +3228,12 @@ async fn handle_workspace_list(
         return Ok(remote);
     }
 
-    let st = state.lock().await;
+    let mut st = state.lock().await;
     let entries = WorkspaceStore::new(st.paths.clone())
         .list()
         .map_err(|e| RpcError::from_core(&e))?;
-    let known_secrets = collect_known_secrets(&st.vault);
+    let master = st.keys.effective_master();
+    let known_secrets = collect_known_secrets(&st.vault, master.as_ref());
     let local_name = LocalMachineIdentity::load_optional(&st.paths)
         .ok()
         .flatten()
@@ -3232,7 +3519,12 @@ async fn handle_workspace_exec(
         "sh -c".to_string()
     };
 
-    let policy = Policy::load(&paths).unwrap_or_default();
+    ensure_online_master(state).await;
+    let master = {
+        let mut st = state.lock().await;
+        st.keys.effective_master().ok_or_else(RpcError::locked)?
+    };
+    let policy = Policy::load_verified(&paths, &master).map_err(|e| RpcError::from_core(&e))?;
     let require_os_sandbox = if cfg!(target_os = "macos") {
         true
     } else if cfg!(target_os = "linux") {
@@ -3469,7 +3761,15 @@ async fn execute_sync_run(
         reports.push(report);
     }
 
+    // Push any newly merged retired machine IDs to the Hub revocation list.
+    if let Ok(retired) = list_retired_machine_ids(&paths) {
+        if !retired.is_empty() {
+            revoke_machines_on_hub_best_effort(&paths, retired).await;
+        }
+    }
+
     // Refresh Hub reverse tunnel in case sync pulled new credentials/config.
+    ensure_online_master(state).await;
     refresh_hub_tunnel_if_configured(state).await;
 
     let ok = reports.iter().all(|r| r.ok);

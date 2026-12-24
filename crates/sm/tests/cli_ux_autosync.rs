@@ -12,83 +12,29 @@
 
 #![cfg(unix)]
 
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use assert_cmd::cargo::cargo_bin_cmd;
+use common::{
+    extract_recovery_key, run_sm_in_pty, sm_bin, sm_cmd, wait_daemon_unlocked, wait_socket,
+    DaemonGuard, TestHub,
+};
 use tempfile::tempdir;
 
-fn sm_cmd() -> assert_cmd::Command {
-    cargo_bin_cmd!("sm")
-}
-
-fn sm_bin() -> PathBuf {
-    assert_cmd::cargo::cargo_bin!("sm").to_path_buf()
-}
-
-struct DaemonGuard {
-    home: PathBuf,
-}
-
-impl DaemonGuard {
-    fn new(home: &Path) -> Self {
-        Self {
-            home: home.to_path_buf(),
-        }
-    }
-}
-
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        let _ = Command::new(sm_bin())
-            .env("SM_HOME", &self.home)
-            .args(["daemon", "stop"])
-            .output();
-    }
-}
-
-struct ChildGuard {
-    child: Child,
-}
-
-impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self { child }
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn reserve_free_port() -> u16 {
-    let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().unwrap().port()
-}
-
-fn wait_tcp_ready(addr: &str, timeout: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if StdTcpStream::connect(addr).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    panic!("TCP listener not ready at {addr}");
-}
-
-fn wait_hub_online(home: &Path, expected_names: &[&str], timeout: Duration) -> serde_json::Value {
+fn wait_hub_online(
+    home: &Path,
+    ks: &Path,
+    expected_names: &[&str],
+    timeout: Duration,
+) -> serde_json::Value {
     let start = Instant::now();
     let mut last = serde_json::Value::Null;
     while start.elapsed() < timeout {
-        let out = sm_cmd()
-            .env("SM_HOME", home)
+        let out = sm_cmd(home, ks)
             .args(["hub", "online", "--json"])
             .output()
             .expect("sm hub online");
@@ -107,6 +53,48 @@ fn wait_hub_online(home: &Path, expected_names: &[&str], timeout: Duration) -> s
         std::thread::sleep(Duration::from_millis(100));
     }
     panic!("timed out waiting for hub peers {expected_names:?}; last={last}");
+}
+
+fn init_node_with_optional_hub(
+    home: &Path,
+    ks: &Path,
+    name: &str,
+    password: &str,
+    hub: Option<&TestHub>,
+) -> String {
+    let mut cmd = Command::new(sm_bin());
+    cmd.env("SM_HOME", home)
+        .env("SM_DEVICE_KEYSTORE_DIR", ks)
+        .args(["init", "--name", name]);
+    if let Some(h) = hub {
+        cmd.args([
+            "--hub",
+            &h.url,
+            "--hub-token-file",
+            h.token_file.to_str().unwrap(),
+        ]);
+    }
+    let mut child = cmd
+        .arg("--password-stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sm init");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{password}\n").as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().expect("wait sm init");
+    assert!(
+        out.status.success(),
+        "sm init failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    extract_recovery_key(&String::from_utf8_lossy(&out.stdout))
 }
 
 fn read_mcp(reader: &mut impl BufRead) -> serde_json::Value {
@@ -131,9 +119,10 @@ struct McpSession {
 }
 
 impl McpSession {
-    fn spawn(home: &Path) -> Self {
+    fn spawn(home: &Path, ks: &Path) -> Self {
         let mut child = Command::new(sm_bin())
             .env("SM_HOME", home)
+            .env("SM_DEVICE_KEYSTORE_DIR", ks)
             .arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -207,82 +196,31 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
     let dir = tempdir().unwrap();
     let password = "ux-autosync-pass-2026";
 
-    // 1. Start real `sm hub run` subprocess (v2 mutual auth + full-connection AEAD).
-    let token_file = dir.path().join("hub.token");
-    sm_cmd()
-        .args(["hub", "keygen", token_file.to_str().unwrap()])
-        .assert()
-        .success();
-    let hub_token = std::fs::read_to_string(&token_file)
+    // 1. Start real `sm hub init` + `sm hub run` subprocess (v2 mutual auth + full-connection AEAD).
+    let hub = TestHub::start(dir.path(), "hub", password);
+    let hub_token = std::fs::read_to_string(&hub.token_file)
         .unwrap()
         .trim()
         .to_string();
 
-    let hub_port = reserve_free_port();
-    let hub_addr = format!("127.0.0.1:{hub_port}");
-    let hub_url = format!("smhub://{hub_addr}");
-    let hub_data = dir.path().join("hub-data");
-    let _hub_guard = ChildGuard::new(
-        Command::new(sm_bin())
-            .args([
-                "hub",
-                "run",
-                "--listen",
-                &hub_addr,
-                "--data-dir",
-                hub_data.to_str().unwrap(),
-                "--token-file",
-                token_file.to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn sm hub run"),
-    );
-    wait_tcp_ready(&hub_addr, Duration::from_secs(5));
-
-    // 2. Initialize Node A, configure Hub sync, and export a single-file join package.
+    // 2. Initialize Node A with Hub root anchor, and export a single-file join package.
     let home_a = dir.path().join("node-a");
+    let ks_a = dir.path().join("ks-a");
     let home_b = dir.path().join("node-b");
-    let _guard_a = DaemonGuard::new(&home_a);
-    let _guard_b = DaemonGuard::new(&home_b);
+    let ks_b = dir.path().join("ks-b");
+    let _guard_a = DaemonGuard::new(&home_a, &ks_a);
+    let _guard_b = DaemonGuard::new(&home_b, &ks_b);
 
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .env("SM_PASSWORD", password)
-        .arg("init")
+    let recovery_key = init_node_with_optional_hub(&home_a, &ks_a, "node-a", password, Some(&hub));
+    sm_cmd(&home_a, &ks_a)
+        .args(["daemon", "start"])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .env("SM_PASSWORD", password)
-        .arg("unlock")
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .args(["machine", "init", "node-a", "--hub"])
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .args(["set", "hub/token", "--kind", "token"])
-        .write_stdin(hub_token.clone())
-        .assert()
-        .success();
+    wait_socket(&home_a.join("runtime/smd.sock"), Duration::from_secs(8));
+    wait_daemon_unlocked(&home_a, &ks_a, Duration::from_secs(8));
 
-    let cfg_out = sm_cmd()
-        .env("SM_HOME", &home_a)
-        .args([
-            "sync",
-            "config",
-            "hub",
-            "--enable",
-            "--url",
-            &hub_url,
-            "--token-secret",
-            "hub/token",
-        ])
+    let cfg_out = sm_cmd(&home_a, &ks_a)
+        .args(["sync", "config", "hub", "--enable", "--url", &hub.url])
         .output()
         .unwrap();
     assert!(cfg_out.status.success());
@@ -292,8 +230,7 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
         "sync config should display auto_sync_on_change: {cfg_stdout}"
     );
 
-    let status_out = sm_cmd()
-        .env("SM_HOME", &home_a)
+    let status_out = sm_cmd(&home_a, &ks_a)
         .args(["sync", "status"])
         .output()
         .unwrap();
@@ -306,22 +243,20 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
 
     let mig_key = dir.path().join("mig.key");
     let join_pkg = dir.path().join("join.smpkg");
-    sm_cmd()
+    sm_cmd(&home_a, &ks_a)
         .args(["migrate", "keygen", mig_key.to_str().unwrap()])
         .assert()
         .success();
 
     // Non-TTY export without --key-file must be rejected.
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    sm_cmd(&home_a, &ks_a)
         .args(["machine", "export", join_pkg.to_str().unwrap()])
         .assert()
         .failure();
     assert!(!join_pkg.exists());
 
     // Export single-file join package with --key-file.
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    sm_cmd(&home_a, &ks_a)
         .args([
             "machine",
             "export",
@@ -333,10 +268,11 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
         .success();
     assert!(join_pkg.is_file());
 
-    // 3. Node B joins with ONE command using only join.smpkg + mig.key, then unlocks.
-    let join_out = sm_cmd()
-        .env("SM_HOME", &home_b)
-        .args([
+    // 3. Node B joins with ONE command using only join.smpkg + mig.key via real PTY, then starts daemon.
+    let join_out = run_sm_in_pty(
+        &home_b,
+        &ks_b,
+        &[
             "machine",
             "join",
             "node-b",
@@ -346,32 +282,40 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
             "Joined via single package",
             "-k",
             mig_key.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+        ],
+        &[password, &recovery_key],
+    );
     assert!(
         join_out.status.success(),
         "sm machine join failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&join_out.stdout),
-        String::from_utf8_lossy(&join_out.stderr)
+        join_out.stdout,
+        join_out.stderr
     );
-    let join_text = String::from_utf8_lossy(&join_out.stdout);
+    let join_text = join_out.clean_output();
     assert!(join_text.contains("node-b"), "{join_text}");
-    assert!(join_text.contains("sm unlock"), "{join_text}");
+    assert!(
+        join_text.contains("Fresh device keystore binding created."),
+        "{join_text}"
+    );
     assert!(
         !home_b.join("vault/.cluster_join.json").exists(),
         "staging bootstrap credentials must be wiped after join"
     );
 
-    sm_cmd()
-        .env("SM_HOME", &home_b)
-        .env("SM_PASSWORD", password)
-        .arg("unlock")
+    sm_cmd(&home_b, &ks_b)
+        .args(["daemon", "start"])
         .assert()
         .success();
+    wait_socket(&home_b.join("runtime/smd.sock"), Duration::from_secs(8));
+    wait_daemon_unlocked(&home_b, &ks_b, Duration::from_secs(8));
 
     // Both nodes connect automatically to the Hub over v2 mutual-auth AEAD tunnels.
-    let online = wait_hub_online(&home_a, &["node-a", "node-b"], Duration::from_secs(8));
+    let online = wait_hub_online(
+        &home_a,
+        &ks_a,
+        &["node-a", "node-b"],
+        Duration::from_secs(8),
+    );
     let node_b_id = online["peers"]
         .as_array()
         .unwrap()
@@ -384,8 +328,7 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
 
     // 4. Write `auto/key` on Node A WITHOUT running `sm sync` manually!
     let auto_secret_val = "AUTO_SYNCED_SECRET_VALUE_981234";
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    sm_cmd(&home_a, &ks_a)
         .args([
             "set",
             "auto/key",
@@ -400,7 +343,7 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
 
     // 5. On Node B, connect as MCP Agent: verify `sync_status`, pull via `sync_now`,
     //    and observe `auto/key` in `secret_list` (with zero plaintext exposure).
-    let mut mcp_b = McpSession::spawn(&home_b);
+    let mut mcp_b = McpSession::spawn(&home_b, &ks_b);
 
     let mcp_status = mcp_b.call_tool("sync_status", serde_json::json!({}));
     assert_eq!(mcp_status["isError"], false, "{mcp_status}");
@@ -455,22 +398,14 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
     let denied_get = mcp_b.call_tool("secret_get", serde_json::json!({ "name": "auto/key" }));
     assert_eq!(denied_get["isError"], true);
 
-    // Human on Node B verifies the decrypted plaintext matches exactly.
-    let got_on_b = sm_cmd()
-        .env("SM_HOME", &home_b)
-        .args(["get", "auto/key"])
-        .output()
-        .unwrap();
+    // Human on Node B verifies the decrypted plaintext matches exactly via real PTY.
+    let got_on_b = run_sm_in_pty(&home_b, &ks_b, &["get", "auto/key"], &[password]);
     assert!(got_on_b.status.success());
-    assert_eq!(String::from_utf8_lossy(&got_on_b.stdout), auto_secret_val);
+    assert_eq!(got_on_b.clean_output().trim(), auto_secret_val);
 
     // 6. Verify `--auto-sync false` toggle and retired-machine remote bundle GC (`pruned_bundles`).
-    // First ensure Node B's bundle is uploaded on Hub (already done by `sync_now`), then take
-    // Node B offline (Hub only GC-prunes bundles for offline retired machines), disable auto-sync
-    // on Node A, retire `node-b`, and run `sm sync --json` to observe `pruned_bundles`.
     drop(mcp_b);
-    sm_cmd()
-        .env("SM_HOME", &home_b)
+    sm_cmd(&home_b, &ks_b)
         .args(["daemon", "stop"])
         .assert()
         .success();
@@ -478,8 +413,7 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
     // Wait until Hub observes `node-b` offline before retiring & pruning.
     let offline_deadline = Instant::now();
     while offline_deadline.elapsed() < Duration::from_secs(5) {
-        let out = sm_cmd()
-            .env("SM_HOME", &home_a)
+        let out = sm_cmd(&home_a, &ks_a)
             .args(["hub", "online", "--json"])
             .output()
             .unwrap();
@@ -496,13 +430,11 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
         std::thread::sleep(Duration::from_millis(80));
     }
 
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    sm_cmd(&home_a, &ks_a)
         .args(["sync", "config", "auto", "off"])
         .assert()
         .success();
-    let status_off = sm_cmd()
-        .env("SM_HOME", &home_a)
+    let status_off = sm_cmd(&home_a, &ks_a)
         .args(["sync", "status", "--json"])
         .output()
         .unwrap();
@@ -511,19 +443,13 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
     assert_eq!(status_off_json["auto_sync_on_change"], false);
 
     // Pull node-b into Node A's roster first, then retire node-b and sync to trigger Hub GC.
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .arg("sync")
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    sm_cmd(&home_a, &ks_a).arg("sync").assert().success();
+    sm_cmd(&home_a, &ks_a)
         .args(["machine", "rm", "node-b"])
         .assert()
         .success();
 
-    let gc_out = sm_cmd()
-        .env("SM_HOME", &home_a)
+    let gc_out = sm_cmd(&home_a, &ks_a)
         .args(["sync", "--json"])
         .output()
         .unwrap();
@@ -543,124 +469,88 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
 fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
     let dir = tempdir().unwrap();
 
-    // Start real `sm hub run` subprocess as the shared blind store.
-    let token_file = dir.path().join("hub-lineage.token");
-    sm_cmd()
-        .args(["hub", "keygen", token_file.to_str().unwrap()])
-        .assert()
-        .success();
-    let hub_token = std::fs::read_to_string(&token_file)
+    // Start real `sm hub init` + `sm hub run` subprocess as the shared blind store.
+    let hub = TestHub::start(dir.path(), "hub-lineage", "node-a-pass");
+    let hub_token = std::fs::read_to_string(&hub.token_file)
         .unwrap()
         .trim()
         .to_string();
-    let hub_port = reserve_free_port();
-    let hub_addr = format!("127.0.0.1:{hub_port}");
-    let hub_url = format!("smhub://{hub_addr}");
-    let hub_data = dir.path().join("hub-lineage-data");
-    let _hub_guard = ChildGuard::new(
-        Command::new(sm_bin())
-            .args([
-                "hub",
-                "run",
-                "--listen",
-                &hub_addr,
-                "--data-dir",
-                hub_data.to_str().unwrap(),
-                "--token-file",
-                token_file.to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn sm hub run"),
-    );
-    wait_tcp_ready(&hub_addr, Duration::from_secs(5));
 
     let home_a = dir.path().join("node-a");
+    let ks_a = dir.path().join("ks-a");
     let home_c = dir.path().join("node-c-foreign");
-    let _guard_a = DaemonGuard::new(&home_a);
-    let _guard_c = DaemonGuard::new(&home_c);
+    let ks_c = dir.path().join("ks-c");
+    let _guard_a = DaemonGuard::new(&home_a, &ks_a);
+    let _guard_c = DaemonGuard::new(&home_c, &ks_c);
 
     let cluster_key_file = dir.path().join("cluster.key");
 
     // Node A initializes its own vault and cluster, adds a secret, and pushes to Hub.
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .env("SM_PASSWORD", "node-a-pass")
-        .arg("init")
+    let _rec_a = init_node_with_optional_hub(&home_a, &ks_a, "node-a", "node-a-pass", Some(&hub));
+    sm_cmd(&home_a, &ks_a)
+        .args(["daemon", "start"])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .env("SM_PASSWORD", "node-a-pass")
-        .arg("unlock")
+    wait_socket(&home_a.join("runtime/smd.sock"), Duration::from_secs(8));
+    wait_daemon_unlocked(&home_a, &ks_a, Duration::from_secs(8));
+    sm_cmd(&home_a, &ks_a)
+        .args(["machine", "export-key", cluster_key_file.to_str().unwrap()])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .args([
-            "machine",
-            "init",
-            "node-a",
-            "--hub",
-            "--cluster-key-out",
-            cluster_key_file.to_str().unwrap(),
-        ])
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .args(["set", "hub/token", "--kind", "token"])
-        .write_stdin(hub_token.clone())
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    sm_cmd(&home_a, &ks_a)
         .args(["set", "prod/secret-a", "--kind", "token"])
         .write_stdin("NODE_A_MASTER_KEY_SECRET")
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    sm_cmd(&home_a, &ks_a)
         .args(["sync", "config", "auto", "off"])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .args([
-            "sync",
-            "config",
-            "hub",
-            "--enable",
-            "--url",
-            &hub_url,
-            "--token-secret",
-            "hub/token",
-        ])
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .arg("sync")
-        .assert()
-        .success();
+    sm_cmd(&home_a, &ks_a).arg("sync").assert().success();
 
     // Node C mistakenly runs an independent `sm init` (DIFFERENT master key!)
-    // yet copies Node A's cluster.key and hub token to join the same cluster and attempts to sync.
-    sm_cmd()
-        .env("SM_HOME", &home_c)
-        .env("SM_PASSWORD", "node-c-pass")
-        .arg("init")
+    // yet copies Node A's cluster.key and hub token into its capsule to attempt syncing.
+    let _rec_c = init_node_with_optional_hub(&home_c, &ks_c, "node-c-init", "node-c-pass", None);
+    {
+        // Inject Hub token/url into Node C's local capsule online_slot/emergency_slot without
+        // overwriting Node A's S_hub on the Hub, simulating a misconfigured foreign vault.
+        // Read K_keychain directly from ks_c to avoid mutating process-wide env vars.
+        let paths_c = sm_core::SmPaths::from_root(&home_c);
+        let capsule_c = sm_core::DeviceCapsule::load(&paths_c).unwrap();
+        let key_hex =
+            std::fs::read_to_string(ks_c.join(format!("{}.key", capsule_c.machine_id))).unwrap();
+        let mut raw = [0u8; 32];
+        let trimmed = key_hex.trim();
+        assert_eq!(trimmed.len(), 64);
+        for i in 0..32 {
+            raw[i] = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        let k_c = zeroize::Zeroizing::new(raw);
+        let (updated, _) = capsule_c
+            .with_updated_hub_binding("node-c-pass", &k_c, Some(&hub.url), Some(&hub_token))
+            .unwrap();
+        updated.save(&paths_c).unwrap();
+    }
+    sm_cmd(&home_c, &ks_c)
+        .args(["daemon", "start"])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_c)
-        .env("SM_PASSWORD", "node-c-pass")
-        .arg("unlock")
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_c)
+    wait_socket(&home_c.join("runtime/smd.sock"), Duration::from_secs(8));
+    let unlock_c = run_sm_in_pty(
+        &home_c,
+        &ks_c,
+        &["offline-unlock", "--ttl", "1h"],
+        &["node-c-pass"],
+    );
+    assert!(
+        unlock_c.status.success(),
+        "node-c offline-unlock failed: stdout={} stderr={}",
+        unlock_c.stdout,
+        unlock_c.stderr
+    );
+    // Simulate removing Node C's standalone machine identity and forcefully joining Node A's cluster.key.
+    std::fs::remove_file(home_c.join("machine.json")).unwrap();
+    sm_cmd(&home_c, &ks_c)
         .args([
             "machine",
             "join",
@@ -671,35 +561,17 @@ fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
         ])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_c)
-        .args(["set", "hub/token", "--kind", "token"])
-        .write_stdin(hub_token)
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_c)
+    sm_cmd(&home_c, &ks_c)
         .args(["sync", "config", "auto", "off"])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_c)
-        .args([
-            "sync",
-            "config",
-            "hub",
-            "--enable",
-            "--url",
-            &hub_url,
-            "--token-secret",
-            "hub/token",
-        ])
+    sm_cmd(&home_c, &ks_c)
+        .args(["sync", "config", "hub", "--enable", "--url", &hub.url])
         .assert()
         .success();
 
     // Sync on Node C must fail with `vault lineage mismatch`.
-    let sync_c = sm_cmd()
-        .env("SM_HOME", &home_c)
+    let sync_c = sm_cmd(&home_c, &ks_c)
         .args(["sync", "--json"])
         .output()
         .unwrap();
@@ -709,7 +581,14 @@ fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
         String::from_utf8_lossy(&sync_c.stdout),
         String::from_utf8_lossy(&sync_c.stderr)
     );
-    let sync_c_json: serde_json::Value = serde_json::from_slice(&sync_c.stdout).unwrap();
+    let sync_c_json: serde_json::Value =
+        serde_json::from_slice(&sync_c.stdout).unwrap_or_else(|e| {
+            panic!(
+                "failed to parse sync_c stdout as JSON ({e}): stdout={} stderr={}",
+                String::from_utf8_lossy(&sync_c.stdout),
+                String::from_utf8_lossy(&sync_c.stderr)
+            )
+        });
     assert_eq!(sync_c_json["ok"], false, "{sync_c_json}");
     let err_msg = sync_c_json["reports"][0]["error"].as_str().unwrap_or("");
     assert!(
@@ -717,9 +596,8 @@ fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
         "expected 'vault lineage mismatch' error, got: {sync_c_json}"
     );
 
-    // Node C's secret_list must remain clean (only its own `hub/token`, zero foreign entries imported).
-    let list_c = sm_cmd()
-        .env("SM_HOME", &home_c)
+    // Node C's secret_list must remain clean (zero foreign entries imported).
+    let list_c = sm_cmd(&home_c, &ks_c)
         .args(["list", "--json"])
         .output()
         .unwrap();
@@ -731,9 +609,8 @@ fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
         .iter()
         .filter_map(|e| e["name"].as_str())
         .collect();
-    assert_eq!(
-        names_c,
-        vec!["hub/token"],
+    assert!(
+        names_c.is_empty(),
         "Node C vault must not be polluted by foreign entries: {entries_c}"
     );
 }

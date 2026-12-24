@@ -201,6 +201,7 @@ impl RpcError {
             E::InvalidInput(m) => Self::invalid_params(m.clone()),
             E::Io(e) => Self::new(RpcErrorCode::Internal, format!("io: {e}")),
             E::Crypto(m) => Self::new(RpcErrorCode::Internal, format!("crypto: {m}")),
+            E::PolicyDenied(m) => Self::policy_denied(m.clone()),
             E::Internal(m) => Self::new(RpcErrorCode::Internal, m.clone()),
             E::Other(e) => Self::new(RpcErrorCode::Internal, e.to_string()),
             E::MigrationInProgress => Self::new(RpcErrorCode::MigrationInProgress, err.to_string()),

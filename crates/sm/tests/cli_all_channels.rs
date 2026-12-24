@@ -14,90 +14,22 @@
 
 #![cfg(unix)]
 
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
+use std::net::TcpListener as StdTcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use assert_cmd::cargo::cargo_bin_cmd;
+use common::{
+    extract_recovery_key, run_sm_in_pty, sm_bin, sm_cmd, wait_daemon_unlocked, wait_socket,
+    DaemonGuard, TestHub,
+};
 use sm_actions::sha256_hex;
 use tempfile::tempdir;
-
-fn sm_cmd() -> assert_cmd::Command {
-    cargo_bin_cmd!("sm")
-}
-
-fn sm_bin() -> PathBuf {
-    assert_cmd::cargo::cargo_bin!("sm").to_path_buf()
-}
-
-struct DaemonGuard {
-    home: PathBuf,
-}
-
-impl DaemonGuard {
-    fn new(home: &Path) -> Self {
-        Self {
-            home: home.to_path_buf(),
-        }
-    }
-}
-
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        let _ = Command::new(sm_bin())
-            .env("SM_HOME", &self.home)
-            .args(["daemon", "stop"])
-            .output();
-    }
-}
-
-struct ChildGuard {
-    child: Child,
-}
-
-impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self { child }
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn wait_socket(sock: &Path, timeout: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if sock.exists() && UnixStream::connect(sock).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("socket not ready: {}", sock.display());
-}
-
-fn wait_tcp_ready(addr: &str, timeout: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if StdTcpStream::connect(addr).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    panic!("TCP listener not ready at {addr}");
-}
-
-fn reserve_free_port() -> u16 {
-    let l = StdTcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
 
 fn write_executable(path: &Path, script: &str) {
     std::fs::write(path, script).unwrap();
@@ -164,9 +96,10 @@ struct McpSession {
 }
 
 impl McpSession {
-    fn spawn(home: &Path) -> Self {
+    fn spawn(home: &Path, ks: &Path) -> Self {
         let mut child = Command::new(sm_bin())
             .env("SM_HOME", home)
+            .env("SM_DEVICE_KEYSTORE_DIR", ks)
             .arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -255,103 +188,106 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Bootstrap two managed nodes sharing the same vault master key & cluster key
-/// via `sm init`, `sm machine init`, `sm migrate`, and `sm machine join`.
+/// via `sm init --hub`, `sm machine export`, and PTY `sm machine join`.
 fn bootstrap_two_cli_nodes(
     root: &Path,
     password: &str,
-    hub_enabled: bool,
-) -> (PathBuf, PathBuf, DaemonGuard, DaemonGuard) {
+    hub: &TestHub,
+) -> (PathBuf, PathBuf, PathBuf, PathBuf, DaemonGuard, DaemonGuard) {
     let home_a = root.join("node-a");
+    let ks_a = root.join("ks-a");
     let home_b = root.join("node-b");
+    let ks_b = root.join("ks-b");
     let mig_key = root.join("mig.key");
-    let seed_pkg = root.join("seed.smpkg");
-    let cluster_key = root.join("cluster.key");
+    let join_pkg = root.join("join.smpkg");
 
-    let guard_a = DaemonGuard::new(&home_a);
-    let guard_b = DaemonGuard::new(&home_b);
+    let guard_a = DaemonGuard::new(&home_a, &ks_a);
+    let guard_b = DaemonGuard::new(&home_b, &ks_b);
 
-    sm_cmd()
+    let mut init_child = Command::new(sm_bin())
         .env("SM_HOME", &home_a)
-        .env("SM_PASSWORD", password)
-        .arg("init")
+        .env("SM_DEVICE_KEYSTORE_DIR", &ks_a)
+        .args([
+            "init",
+            "--name",
+            "node-a",
+            "--hub",
+            &hub.url,
+            "--hub-token-file",
+            hub.token_file.to_str().unwrap(),
+            "--password-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sm init");
+    init_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{password}\n").as_bytes())
+        .unwrap();
+    let init_out = init_child.wait_with_output().unwrap();
+    assert!(
+        init_out.status.success(),
+        "sm init failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&init_out.stdout),
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let recovery_key = extract_recovery_key(&String::from_utf8_lossy(&init_out.stdout));
+
+    sm_cmd(&home_a, &ks_a)
+        .args(["daemon", "start"])
         .assert()
         .success();
+    wait_socket(&home_a.join("runtime/smd.sock"), Duration::from_secs(8));
+    wait_daemon_unlocked(&home_a, &ks_a, Duration::from_secs(8));
 
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    sm_cmd(&home_a, &ks_a)
         .args(["migrate", "keygen", mig_key.to_str().unwrap()])
         .assert()
         .success();
-
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    sm_cmd(&home_a, &ks_a)
         .args([
-            "migrate",
+            "machine",
             "export",
-            seed_pkg.to_str().unwrap(),
-            "--key-file",
+            join_pkg.to_str().unwrap(),
+            "-k",
             mig_key.to_str().unwrap(),
         ])
         .assert()
         .success();
 
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .args(["daemon", "start"])
-        .assert()
-        .success();
-    wait_socket(&home_a.join("runtime/smd.sock"), Duration::from_secs(8));
+    let join_out = run_sm_in_pty(
+        &home_b,
+        &ks_b,
+        &[
+            "machine",
+            "join",
+            "node-b",
+            join_pkg.to_str().unwrap(),
+            "--hub",
+            "-k",
+            mig_key.to_str().unwrap(),
+        ],
+        &[password, &recovery_key],
+    );
+    assert!(
+        join_out.status.success(),
+        "machine join failed: stdout={} stderr={}",
+        join_out.stdout,
+        join_out.stderr
+    );
 
-    let mut init_args = vec![
-        "machine",
-        "init",
-        "node-a",
-        "--cluster-key-out",
-        cluster_key.to_str().unwrap(),
-    ];
-    if hub_enabled {
-        init_args.push("--hub");
-    }
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .args(&init_args)
-        .assert()
-        .success();
-
-    let mut join_args = vec![
-        "machine",
-        "join",
-        "node-b",
-        seed_pkg.to_str().unwrap(),
-        "--cluster-key-file",
-        cluster_key.to_str().unwrap(),
-        "--key-file",
-        mig_key.to_str().unwrap(),
-    ];
-    if hub_enabled {
-        join_args.push("--hub");
-    }
-    sm_cmd()
-        .env("SM_HOME", &home_b)
-        .args(&join_args)
-        .assert()
-        .success();
-
-    sm_cmd()
-        .env("SM_HOME", &home_b)
+    sm_cmd(&home_b, &ks_b)
         .args(["daemon", "start"])
         .assert()
         .success();
     wait_socket(&home_b.join("runtime/smd.sock"), Duration::from_secs(8));
+    wait_daemon_unlocked(&home_b, &ks_b, Duration::from_secs(8));
 
-    sm_cmd()
-        .env("SM_HOME", &home_b)
-        .env("SM_PASSWORD", password)
-        .arg("unlock")
-        .assert()
-        .success();
-
-    (home_a, home_b, guard_a, guard_b)
+    (home_a, ks_a, home_b, ks_b, guard_a, guard_b)
 }
 
 // ---------------------------------------------------------------------------
@@ -363,12 +299,10 @@ fn cli_hub_zero_trust_nat_peers_sync_workspace_and_via_relay() {
     let dir = tempdir().unwrap();
     let password = "all-channels-hub-pass";
 
-    // 1. `sm hub keygen` creates 0600 smhub1_ token file and refuses to overwrite.
-    let token_file = dir.path().join("hub.token");
-    sm_cmd()
-        .args(["hub", "keygen", token_file.to_str().unwrap()])
-        .assert()
-        .success();
+    // 1. Start real `sm hub init` + `sm hub run` subprocess; verify token mode & no-overwrite keygen.
+    let hub = TestHub::start(dir.path(), "hub", password);
+    let hub_data = hub.data_dir.clone();
+    let token_file = hub.token_file.clone();
 
     let token_mode = std::fs::metadata(&token_file).unwrap().permissions().mode() & 0o777;
     assert_eq!(token_mode, 0o600);
@@ -376,37 +310,14 @@ fn cli_hub_zero_trust_nat_peers_sync_workspace_and_via_relay() {
     assert!(token_text.trim().starts_with("smhub1_"));
 
     // Second keygen on existing file must fail (no overwrite).
-    sm_cmd()
+    assert_cmd::cargo::cargo_bin_cmd!("sm")
         .args(["hub", "keygen", token_file.to_str().unwrap()])
         .assert()
         .failure();
 
-    // 2. Start real `sm hub run` subprocess.
-    let hub_port = reserve_free_port();
-    let hub_listen = format!("127.0.0.1:{hub_port}");
-    let hub_url = format!("smhub://{hub_listen}");
-    let hub_data = dir.path().join("hub-data");
-    let hub_child = Command::new(sm_bin())
-        .args([
-            "hub",
-            "run",
-            "--listen",
-            &hub_listen,
-            "--data-dir",
-            hub_data.to_str().unwrap(),
-            "--token-file",
-            token_file.to_str().unwrap(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn sm hub run");
-    let _hub_guard = ChildGuard::new(hub_child);
-    wait_tcp_ready(&hub_listen, Duration::from_secs(8));
-
-    // 3. Bootstrap two pure-NAT nodes (NO SSH endpoints) with hub_enabled=true.
-    let (home_a, home_b, _guard_a, _guard_b) = bootstrap_two_cli_nodes(dir.path(), password, true);
+    // 2. Bootstrap two pure-NAT nodes (NO SSH endpoints) with hub_enabled=true.
+    let (home_a, ks_a, home_b, ks_b, _guard_a, _guard_b) =
+        bootstrap_two_cli_nodes(dir.path(), password, &hub);
 
     // Prepare mock scp ONLY for Node B to test `use.transfer(via="node-b")` over Hub tunnel.
     let ext_target_root = dir.path().join("ext-target-fs");
@@ -447,50 +358,24 @@ esac
     );
 
     // Restart Node B's daemon with SM_SCP_BIN pointing to mock_scp (so Node B alone can reach ext-target).
-    sm_cmd()
-        .env("SM_HOME", &home_b)
+    sm_cmd(&home_b, &ks_b)
         .args(["daemon", "stop"])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_b)
+    sm_cmd(&home_b, &ks_b)
         .env("SM_SCP_BIN", &mock_scp)
         .args(["daemon", "start"])
         .assert()
         .success();
     wait_socket(&home_b.join("runtime/smd.sock"), Duration::from_secs(8));
-
-    // Store hub auth token in both vaults and enable Hub backend in sync.json.
-    for home in [&home_a, &home_b] {
-        sm_cmd()
-            .env("SM_HOME", home)
-            .args(["set", "hub/token", "--kind", "token"])
-            .write_stdin(token_text.trim())
-            .assert()
-            .success();
-        sm_cmd()
-            .env("SM_HOME", home)
-            .args([
-                "sync",
-                "config",
-                "hub",
-                "--enable",
-                "--url",
-                &hub_url,
-                "--token-secret",
-                "hub/token",
-            ])
-            .assert()
-            .success();
-    }
+    wait_daemon_unlocked(&home_b, &ks_b, Duration::from_secs(8));
 
     // Wait until `sm hub online --json` reports BOTH node-a and node-b connected.
-    let wait_online = |home: &Path, expected_names: &[&str]| -> serde_json::Value {
+    let wait_online = |home: &Path, ks: &Path, expected_names: &[&str]| -> serde_json::Value {
         let start = Instant::now();
         let mut last = serde_json::Value::Null;
         while start.elapsed() < Duration::from_secs(10) {
-            let out = sm_cmd()
-                .env("SM_HOME", home)
+            let out = sm_cmd(home, ks)
                 .args(["hub", "online", "--json"])
                 .output()
                 .unwrap();
@@ -514,14 +399,13 @@ esac
         panic!("timed out waiting for hub online {expected_names:?}; last={last}");
     };
 
-    let online_both = wait_online(&home_a, &["node-a", "node-b"]);
+    let online_both = wait_online(&home_a, &ks_a, &["node-a", "node-b"]);
     assert_eq!(online_both["hub_enabled"], true);
     assert_eq!(online_both["tunnel_connected"], true);
     assert!(!online_both.to_string().contains(token_text.trim()));
 
     // Verify human-readable `sm hub online` and `sm sync status` output.
-    let online_text = sm_cmd()
-        .env("SM_HOME", &home_a)
+    let online_text = sm_cmd(&home_a, &ks_a)
         .args(["hub", "online"])
         .output()
         .unwrap();
@@ -553,28 +437,18 @@ esac
     );
     assert!(!agent_hub_online.to_string().contains(token_text.trim()));
 
-    // Verify lock stops tunnel (node-b goes offline) and unlock auto-reconnects it!
-    sm_cmd()
-        .env("SM_HOME", &home_b)
-        .arg("lock")
-        .assert()
-        .success();
-    let _ = wait_online(&home_a, &["node-a"]);
-    sm_cmd()
-        .env("SM_HOME", &home_b)
-        .env("SM_PASSWORD", password)
-        .arg("unlock")
-        .assert()
-        .success();
-    let _ = wait_online(&home_a, &["node-a", "node-b"]);
+    // Verify lock stops tunnel (node-b goes offline) and online unlock auto-reconnects it!
+    sm_cmd(&home_b, &ks_b).arg("lock").assert().success();
+    let _ = wait_online(&home_a, &ks_a, &["node-a"]);
+    sm_cmd(&home_b, &ks_b).arg("unlock").assert().success();
+    let _ = wait_online(&home_a, &ks_a, &["node-a", "node-b"]);
 
     // 4. Bidirectional encrypted sync of secrets, descriptions, and external SSH profile via Hub.
     let secret_a_val = "HUB_SECRET_ALPHA_334455";
     let secret_b_val = "HUB_SECRET_BETA_987654321";
     let ext_ssh_pass = "EXT_SSH_PASS_HUB_RELAY_777";
 
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    sm_cmd(&home_a, &ks_a)
         .args([
             "set",
             "app/from-a",
@@ -586,14 +460,12 @@ esac
         .write_stdin(secret_a_val)
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    sm_cmd(&home_a, &ks_a)
         .args(["set", "ssh/ext-pass", "--kind", "password"])
         .write_stdin(ext_ssh_pass)
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    sm_cmd(&home_a, &ks_a)
         .args([
             "profile",
             "set",
@@ -614,8 +486,7 @@ esac
         .assert()
         .success();
 
-    sm_cmd()
-        .env("SM_HOME", &home_b)
+    sm_cmd(&home_b, &ks_b)
         .args([
             "set",
             "app/from-b",
@@ -629,12 +500,8 @@ esac
         .success();
 
     // Sync A -> Hub -> B -> Hub -> A.
-    for home in [&home_a, &home_b, &home_a] {
-        let sync_out = sm_cmd()
-            .env("SM_HOME", home)
-            .args(["sync", "--json"])
-            .output()
-            .unwrap();
+    for (home, ks) in [(&home_a, &ks_a), (&home_b, &ks_b), (&home_a, &ks_a)] {
+        let sync_out = sm_cmd(home, ks).args(["sync", "--json"]).output().unwrap();
         assert!(
             sync_out.status.success(),
             "hub sync failed: stdout={} stderr={}",
@@ -648,8 +515,7 @@ esac
     }
 
     // Confirm machine roster on A knows node-b with NO SSH endpoint and hub_enabled=true.
-    let mlist = sm_cmd()
-        .env("SM_HOME", &home_a)
+    let mlist = sm_cmd(&home_a, &ks_a)
         .args(["machine", "list", "--json"])
         .output()
         .unwrap();
@@ -663,23 +529,16 @@ esac
         .expect("node-b must be synced to node-a roster");
     assert_eq!(node_b_rec["hub_enabled"], true);
 
-    // Confirm both nodes converged secrets & profile.
-    let got_b = sm_cmd()
-        .env("SM_HOME", &home_a)
-        .args(["get", "app/from-b"])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&got_b.stdout), secret_b_val);
+    // Confirm both nodes converged secrets & profile via real PTY `sm get`.
+    let got_b = run_sm_in_pty(&home_a, &ks_a, &["get", "app/from-b"], &[password]);
+    assert!(got_b.status.success());
+    assert_eq!(got_b.clean_output().trim(), secret_b_val);
 
-    let got_a = sm_cmd()
-        .env("SM_HOME", &home_b)
-        .args(["get", "app/from-a"])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&got_a.stdout), secret_a_val);
+    let got_a = run_sm_in_pty(&home_b, &ks_b, &["get", "app/from-a"], &[password]);
+    assert!(got_a.status.success());
+    assert_eq!(got_a.clean_output().trim(), secret_a_val);
 
-    let prof_on_b = sm_cmd()
-        .env("SM_HOME", &home_b)
+    let prof_on_b = sm_cmd(&home_b, &ks_b)
         .args(["profile", "show", "ext-hub-target", "--json"])
         .output()
         .unwrap();
@@ -722,8 +581,7 @@ esac
     )
     .unwrap();
 
-    sm_cmd()
-        .env("SM_HOME", &home_b)
+    sm_cmd(&home_b, &ks_b)
         .args([
             "workspace",
             "add",
@@ -738,7 +596,7 @@ esac
         .assert()
         .success();
 
-    let mut mcp_a = McpSession::spawn(&home_a);
+    let mut mcp_a = McpSession::spawn(&home_a, &ks_a);
 
     // 5a. workspace_list(machine="node-b")
     let ws_list = mcp_a.call_tool("workspace_list", serde_json::json!({ "machine": "node-b" }));
@@ -824,8 +682,7 @@ esac
     // Create a secret ONLY on Node B (not synced to Node A) to prove the HTTP request
     // and secret expansion truly execute on Node B!
     let node_b_only_val = "ONLY_ON_NODE_B_INTERNAL_API_TOKEN_554433";
-    sm_cmd()
-        .env("SM_HOME", &home_b)
+    sm_cmd(&home_b, &ks_b)
         .args(["set", "internal/node-b-only", "--kind", "token"])
         .write_stdin(node_b_only_val)
         .assert()
@@ -887,8 +744,7 @@ esac
     std::fs::write(&upload_file, upload_payload).unwrap();
     let expected_put_sha = sha256_hex(upload_payload);
 
-    let put_out = sm_cmd()
-        .env("SM_HOME", &home_a)
+    let put_out = sm_cmd(&home_a, &ks_a)
         .args([
             "transfer",
             "put",
@@ -919,8 +775,7 @@ esac
     );
 
     let download_file = dir.path().join("downloaded-via-hub.txt");
-    let get_out = sm_cmd()
-        .env("SM_HOME", &home_a)
+    let get_out = sm_cmd(&home_a, &ks_a)
         .args([
             "transfer",
             "get",
@@ -956,8 +811,7 @@ esac
     let rec_dir = dir.path().join("rec-src");
     std::fs::create_dir_all(&rec_dir).unwrap();
     std::fs::write(rec_dir.join("a.txt"), "hi").unwrap();
-    let rec_out = sm_cmd()
-        .env("SM_HOME", &home_a)
+    let rec_out = sm_cmd(&home_a, &ks_a)
         .args([
             "transfer",
             "put",

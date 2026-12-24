@@ -2,27 +2,16 @@
 
 #![cfg(unix)]
 
-use assert_cmd::cargo::cargo_bin_cmd;
+mod common;
+
+use assert_cmd::Command;
 use predicates::prelude::*;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::{Duration, Instant};
-use tempfile::tempdir;
 
-fn sm_cmd() -> assert_cmd::Command {
-    cargo_bin_cmd!("sm")
-}
-
-fn wait_socket(sock: &Path, timeout: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if sock.exists() && UnixStream::connect(sock).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("socket not ready: {}", sock.display());
+fn sm_cmd_in(home: &Path, ks: &Path) -> Command {
+    common::sm_cmd(home, ks)
 }
 
 fn rpc_call(
@@ -61,46 +50,24 @@ fn rpc_call(
     serde_json::from_str(line.trim()).expect("parse response")
 }
 
-fn setup_unlocked(home: &Path) {
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_NO_DAEMON", "1")
-        .env("SM_PASSWORD", "p3-pass")
-        .arg("init")
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_NO_DAEMON", "1")
-        .args(["set", "ssh/prod", "--kind", "password"])
-        .write_stdin("p3-ssh-password-secret")
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_NO_DAEMON", "1")
-        .args(["set", "ssh/key", "--kind", "private-key"])
-        .write_stdin(
-            "-----BEGIN OPENSSH PRIVATE KEY-----\nFAKE_P3_KEY\n-----END OPENSSH PRIVATE KEY-----\n",
-        )
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "start"])
-        .assert()
-        .success();
-    wait_socket(&home.join("runtime/smd.sock"), Duration::from_secs(8));
+fn setup_env() -> common::TestHubAndVault {
+    let env = common::TestHubAndVault::new("p3-node", "p3-pass");
+    env.set_secret("ssh/prod", "password", "p3-ssh-password-secret");
+    env.set_secret(
+        "ssh/key",
+        "private-key",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nFAKE_P3_KEY\n-----END OPENSSH PRIVATE KEY-----\n",
+    );
+    env
 }
 
 #[test]
 fn profile_cli_crud_and_disk_no_plaintext() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    setup_unlocked(home);
+    let env = setup_env();
+    let home = &env.home;
+    let ks = &env.keystore_dir;
 
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd_in(home, ks)
         .args([
             "profile",
             "set",
@@ -119,8 +86,7 @@ fn profile_cli_crud_and_disk_no_plaintext() {
         .stdout(predicate::str::contains("prod"));
 
     // list
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd_in(home, ks)
         .args(["profile", "list"])
         .assert()
         .success()
@@ -128,8 +94,7 @@ fn profile_cli_crud_and_disk_no_plaintext() {
         .stdout(predicate::str::contains("10.0.0.5"));
 
     // show json has secret ref only
-    let assert = sm_cmd()
-        .env("SM_HOME", home)
+    let assert = sm_cmd_in(home, ks)
         .args(["profile", "show", "prod", "--json"])
         .assert()
         .success();
@@ -152,32 +117,27 @@ fn profile_cli_crud_and_disk_no_plaintext() {
     }
     assert!(found, "expected profile json on disk");
 
-    sm_cmd()
-        .env("SM_HOME", home)
-        .args(["profile", "rm", "prod"])
+    sm_cmd_in(home, ks)
+        .args(["profile", "rm", "prod", "--yes"])
         .assert()
         .success();
 
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd_in(home, ks)
         .args(["profile", "list"])
         .assert()
         .success()
         .stdout(
             predicate::str::contains("(no profiles)").or(predicate::str::contains("prod").not()),
         );
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
 fn agent_can_list_profile_but_not_set_or_get_secret() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    setup_unlocked(home);
+    let env = setup_env();
+    let home = &env.home;
+    let ks = &env.keystore_dir;
 
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd_in(home, ks)
         .args([
             "profile",
             "set",
@@ -241,15 +201,13 @@ fn agent_can_list_profile_but_not_set_or_get_secret() {
         serde_json::json!({ "name": "ssh/prod" }),
     );
     assert_eq!(get_secret["error"]["data"]["sm_code"], "permission_denied");
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
 fn use_ssh_accepts_jumps_schema_and_rejects_empty_command() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    setup_unlocked(home);
+    let env = setup_env();
+    let home = &env.home;
+    let ks = &env.keystore_dir;
 
     let profile_json = home.join("profile-with-jump.json");
     std::fs::write(
@@ -273,8 +231,7 @@ fn use_ssh_accepts_jumps_schema_and_rejects_empty_command() {
     )
     .unwrap();
 
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd_in(home, ks)
         .args(["profile", "set", "--file", profile_json.to_str().unwrap()])
         .assert()
         .success();
@@ -283,7 +240,6 @@ fn use_ssh_accepts_jumps_schema_and_rejects_empty_command() {
     let human_token = std::fs::read_to_string(home.join("runtime/human.token")).unwrap();
     let human_token = human_token.trim();
 
-    // P4: jumps are executed (will fail to connect to fake hosts) — must not hard-reject.
     let resp = rpc_call(
         &sock,
         "human",
@@ -316,22 +272,18 @@ fn use_ssh_accepts_jumps_schema_and_rejects_empty_command() {
         }),
     );
     assert_eq!(empty["error"]["data"]["sm_code"], "invalid_params");
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
 fn use_ssh_adhoc_invokes_ssh_without_password_in_audit() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    setup_unlocked(home);
+    let env = setup_env();
+    let home = &env.home;
 
     let secret = "p3-ssh-password-secret";
     let sock = home.join("runtime/smd.sock");
     let human_token = std::fs::read_to_string(home.join("runtime/human.token")).unwrap();
     let human_token = human_token.trim();
 
-    // Point at localhost with short timeout — connection may fail but path must not leak secret.
     let resp = rpc_call(
         &sock,
         "human",
@@ -346,11 +298,9 @@ fn use_ssh_adhoc_invokes_ssh_without_password_in_audit() {
             "timeout_ms": 3000
         }),
     );
-    // Either error (exec_failed) or result with non-zero exit — both OK.
     let body = resp.to_string();
     assert!(!body.contains(secret), "secret leaked in RPC: {body}");
 
-    // tmp cleaned
     let tmp = home.join("runtime/tmp");
     if tmp.is_dir() {
         let leftovers: Vec<_> = std::fs::read_dir(&tmp)
@@ -377,7 +327,6 @@ fn use_ssh_adhoc_invokes_ssh_without_password_in_audit() {
         );
     }
 
-    // agent can call use.ssh too (may fail connect) without get
     let agent_token = std::fs::read_to_string(home.join("runtime/agent.token")).unwrap();
     let agent_token = agent_token.trim();
     let agent_resp = rpc_call(
@@ -395,15 +344,12 @@ fn use_ssh_adhoc_invokes_ssh_without_password_in_audit() {
         }),
     );
     assert!(!agent_resp.to_string().contains(secret));
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
 fn use_ssh_private_key_path_no_pem_in_response() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    setup_unlocked(home);
+    let env = setup_env();
+    let home = &env.home;
 
     let sock = home.join("runtime/smd.sock");
     let human_token = std::fs::read_to_string(home.join("runtime/human.token")).unwrap();
@@ -426,15 +372,13 @@ fn use_ssh_private_key_path_no_pem_in_response() {
     let s = resp.to_string();
     assert!(!s.contains("FAKE_P3_KEY"), "{s}");
     assert!(!s.contains("BEGIN OPENSSH"), "{s}");
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
 fn cli_ssh_accepts_serialized_null_script() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    setup_unlocked(home);
+    let env = setup_env();
+    let home = &env.home;
+    let ks = &env.keystore_dir;
 
     let sock = home.join("runtime/smd.sock");
     let human_token = std::fs::read_to_string(home.join("runtime/human.token")).unwrap();
@@ -455,8 +399,7 @@ fn cli_ssh_accepts_serialized_null_script() {
     );
     assert_ne!(response["error"]["data"]["sm_code"], "invalid_params");
 
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd_in(home, ks)
         .args([
             "ssh",
             "--host",
@@ -479,6 +422,4 @@ fn cli_ssh_accepts_serialized_null_script() {
         .success()
         .stdout(predicate::str::contains("exit_code"))
         .stderr(predicate::str::contains("ssh requires a remote command").not());
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }

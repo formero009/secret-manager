@@ -21,7 +21,7 @@
 //!   strict AAD binding on `(request_id, from_machine, to_machine, direction)`
 //!   plus an encrypted UTC timestamp window and in-memory replay guard.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -33,7 +33,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context};
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
-use sm_core::crypto::{decrypt_entry, encrypt_entry, MasterKey, NONCE_LEN};
+use sm_core::crypto::{decrypt_entry, encrypt_entry, KdfParams, MasterKey, NONCE_LEN};
 use sm_core::hub_e2ee::{
     ct_eq, decode_base64, derive_cluster_id, encode_base64, generate_challenge_nonce, hmac_sha256,
     new_hub_request_id, now_rfc3339, now_unix_secs, open_e2ee_frame, open_e2ee_frame_with_ts,
@@ -52,6 +52,12 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time;
 use zeroize::Zeroizing;
+
+const HUB_STATE_FILENAME: &str = "hub_state.json";
+const HUB_STATE_FORMAT_VERSION: u32 = 1;
+const ROOT_AUTH_MAX_FAILURES: u32 = 5;
+const ROOT_AUTH_LOCK_SECS: i64 = 60;
+const MASTER_SHARE_LEN: usize = 32;
 
 /// Wire protocol version spoken by `sm hub`.
 pub const HUB_PROTOCOL_VERSION: u32 = 2;
@@ -153,6 +159,7 @@ pub fn parse_hub_addr(raw: &str) -> anyhow::Result<String> {
 #[serde(rename_all = "snake_case")]
 pub enum HubErrorCode {
     AuthFailed,
+    MachineRevoked,
     InvalidRequest,
     TargetOffline,
     RelayTimeout,
@@ -164,6 +171,7 @@ pub enum HubErrorCode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HubClientError {
     AuthFailed(String),
+    MachineRevoked(String),
     TargetOffline(String),
     RelayTimeout(String),
     PayloadTooLarge(String),
@@ -175,6 +183,7 @@ impl std::fmt::Display for HubClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::AuthFailed(msg) => write!(f, "hub auth_failed: {msg}"),
+            Self::MachineRevoked(msg) => write!(f, "hub machine_revoked: {msg}"),
             Self::TargetOffline(msg) => write!(f, "hub target_offline: {msg}"),
             Self::RelayTimeout(msg) => write!(f, "hub relay_timeout: {msg}"),
             Self::PayloadTooLarge(msg) => write!(f, "hub payload_too_large: {msg}"),
@@ -190,6 +199,7 @@ impl HubClientError {
     fn from_wire(code: HubErrorCode, message: String) -> Self {
         match code {
             HubErrorCode::AuthFailed => Self::AuthFailed(message),
+            HubErrorCode::MachineRevoked => Self::MachineRevoked(message),
             HubErrorCode::TargetOffline => Self::TargetOffline(message),
             HubErrorCode::RelayTimeout => Self::RelayTimeout(message),
             HubErrorCode::PayloadTooLarge => Self::PayloadTooLarge(message),
@@ -305,6 +315,22 @@ pub enum HubRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
     },
+    RegisterClusterShare {
+        cluster_id: String,
+        root_password: String,
+        s_hub_b64: String,
+    },
+    FetchOnlineShare {
+        cluster_id: String,
+        machine_id: String,
+    },
+    RevokeMachines {
+        cluster_id: String,
+        machine_ids: Vec<String>,
+    },
+    VerifyRootPassword {
+        root_password: String,
+    },
     Ping,
 }
 
@@ -323,6 +349,12 @@ pub enum HubResponse {
     SyncPruneAck {
         pruned_machine_ids: Vec<String>,
     },
+    OnlineShare {
+        s_hub_b64: String,
+    },
+    RevokeAck {
+        revoked_machine_ids: Vec<String>,
+    },
     Error {
         code: HubErrorCode,
         message: String,
@@ -338,6 +370,9 @@ pub enum HubToTunnelFrame {
         from_machine_id: String,
         to_machine_id: String,
         e2ee_frame: String,
+    },
+    Revoked {
+        reason: String,
     },
     Ping {
         ts: i64,
@@ -949,6 +984,159 @@ impl HubEncryptedTransport<TcpStream> {
     }
 }
 
+/// Per-cluster online key share and machine revocation list stored on `sm hub`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HubClusterState {
+    pub s_hub_b64: String,
+    #[serde(default)]
+    pub revoked_machines: BTreeSet<String>,
+}
+
+/// Persisted root trust anchor (`<data_dir>/hub_state.json`, mode `0600`).
+/// Never stores plaintext root password.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubPersistedState {
+    pub format_version: u32,
+    pub root_kdf: KdfParams,
+    pub root_hash_b64: String,
+    #[serde(default)]
+    pub clusters: BTreeMap<String, HubClusterState>,
+}
+
+fn hub_state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(HUB_STATE_FILENAME)
+}
+
+fn derive_root_verifier_hash(
+    kdf: &KdfParams,
+    root_password: &str,
+) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    sm_core::crypto::derive_wrapping_key(root_password.as_bytes(), kdf)
+        .map_err(|e| anyhow!("argon2 derive failed: {e}"))
+}
+
+fn verify_root_password_hash(state: &HubPersistedState, root_password: &str) -> bool {
+    if root_password.is_empty() {
+        return false;
+    }
+    let Ok(expected) = decode_base64(&state.root_hash_b64) else {
+        return false;
+    };
+    if expected.len() != 32 {
+        return false;
+    }
+    let Ok(actual) = derive_root_verifier_hash(&state.root_kdf, root_password) else {
+        return false;
+    };
+    ct_eq(&actual[..], &expected)
+}
+
+fn save_hub_state(data_dir: &Path, state: &HubPersistedState) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec_pretty(state).context("encode hub_state.json")?;
+    private_fs()
+        .atomic_write_private(&hub_state_path(data_dir), &bytes)
+        .context("write hub_state.json")?;
+    Ok(())
+}
+
+fn load_hub_state_optional(data_dir: &Path) -> anyhow::Result<Option<HubPersistedState>> {
+    let path = hub_state_path(data_dir);
+    if fs::symlink_metadata(&path).is_err() {
+        return Ok(None);
+    }
+    private_fs()
+        .validate_private_regular_file(&path)
+        .with_context(|| format!("validate {}", path.display()))?;
+    let bytes = fs::read(&path)?;
+    let state: HubPersistedState =
+        serde_json::from_slice(&bytes).context("decode hub_state.json")?;
+    if state.format_version != HUB_STATE_FORMAT_VERSION {
+        bail!(
+            "unsupported hub_state.json format_version {}",
+            state.format_version
+        );
+    }
+    Ok(Some(state))
+}
+
+/// Initialize `<data_dir>/hub_state.json` (`0600`) and `<token_file>` (`0600`).
+/// Refuses to overwrite an existing `hub_state.json`.
+pub fn init_hub_state(
+    data_dir: &Path,
+    token_file: &Path,
+    root_password: &str,
+) -> anyhow::Result<bool> {
+    if root_password.is_empty() {
+        bail!("root password must not be empty");
+    }
+    private_fs()
+        .ensure_private_dir(data_dir)
+        .with_context(|| format!("prepare hub data_dir {}", data_dir.display()))?;
+    private_fs()
+        .ensure_private_dir(&data_dir.join("bundles"))
+        .with_context(|| format!("prepare hub bundles dir {}", data_dir.display()))?;
+    let state_path = hub_state_path(data_dir);
+    if fs::symlink_metadata(&state_path).is_ok() {
+        bail!(
+            "hub_state.json already exists at {}; refusing to overwrite",
+            state_path.display()
+        );
+    }
+    let root_kdf = KdfParams::new_random();
+    let root_hash = derive_root_verifier_hash(&root_kdf, root_password)?;
+    let state = HubPersistedState {
+        format_version: HUB_STATE_FORMAT_VERSION,
+        root_kdf,
+        root_hash_b64: encode_base64(&*root_hash),
+        clusters: BTreeMap::new(),
+    };
+    save_hub_state(data_dir, &state)?;
+
+    if let Some(parent) = token_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let (_token, created) = HubAuthToken::load_or_generate_file(token_file)
+        .with_context(|| format!("load or create hub token {}", token_file.display()))?;
+    Ok(created)
+}
+
+#[derive(Default)]
+struct RootAuthRateLimiter {
+    failed_attempts: u32,
+    locked_until_unix_secs: i64,
+}
+
+impl RootAuthRateLimiter {
+    fn check_allowed(&mut self, now_secs: i64) -> Result<(), (HubErrorCode, String)> {
+        if self.locked_until_unix_secs > now_secs {
+            let retry = self.locked_until_unix_secs - now_secs;
+            return Err((
+                HubErrorCode::AuthFailed,
+                format!(
+                    "root password temporarily locked due to too many failed attempts; retry in {retry}s"
+                ),
+            ));
+        }
+        if self.locked_until_unix_secs > 0 && self.locked_until_unix_secs <= now_secs {
+            self.failed_attempts = 0;
+            self.locked_until_unix_secs = 0;
+        }
+        Ok(())
+    }
+
+    fn record_failure(&mut self, now_secs: i64) {
+        self.failed_attempts = self.failed_attempts.saturating_add(1);
+        if self.failed_attempts >= ROOT_AUTH_MAX_FAILURES {
+            self.locked_until_unix_secs = now_secs + ROOT_AUTH_LOCK_SECS;
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.failed_attempts = 0;
+        self.locked_until_unix_secs = 0;
+    }
+}
+
 /// Configuration for running an embedded [`HubServer`].
 #[derive(Debug, Clone)]
 pub struct HubServerConfig {
@@ -1111,9 +1299,26 @@ impl TunnelRegistry {
         };
         cluster.peers_by_id.keys().cloned().collect()
     }
+
+    fn revoke_peer(
+        &mut self,
+        cluster_id: &str,
+        machine_id: &str,
+    ) -> Option<(mpsc::Sender<HubToTunnelFrame>, watch::Sender<bool>)> {
+        let cluster = self.by_cluster.get_mut(cluster_id)?;
+        let removed = cluster.peers_by_id.remove(machine_id)?;
+        if cluster.id_by_name.get(&removed.machine_name) == Some(&removed.machine_id) {
+            cluster.id_by_name.remove(&removed.machine_name);
+        }
+        if cluster.peers_by_id.is_empty() {
+            self.by_cluster.remove(cluster_id);
+        }
+        Some((removed.tx, removed.cancel_tx))
+    }
 }
 
 struct HubState {
+    data_dir: PathBuf,
     bundles_dir: PathBuf,
     token: HubAuthToken,
     keepalive_interval: Duration,
@@ -1124,6 +1329,8 @@ struct HubState {
     next_conn_id: AtomicU64,
     registry: Mutex<TunnelRegistry>,
     storage_lock: Mutex<()>,
+    persisted: Mutex<Option<HubPersistedState>>,
+    root_limiter: Mutex<RootAuthRateLimiter>,
 }
 
 impl HubState {
@@ -1135,7 +1342,9 @@ impl HubState {
         private_fs()
             .ensure_private_dir(&bundles_dir)
             .with_context(|| format!("prepare hub bundles dir {}", bundles_dir.display()))?;
+        let persisted = load_hub_state_optional(&config.data_dir)?;
         Ok(Self {
+            data_dir: config.data_dir,
             bundles_dir,
             token: config.token,
             keepalive_interval: config.keepalive_interval,
@@ -1146,7 +1355,210 @@ impl HubState {
             next_conn_id: AtomicU64::new(1),
             registry: Mutex::new(TunnelRegistry::default()),
             storage_lock: Mutex::new(()),
+            persisted: Mutex::new(persisted),
+            root_limiter: Mutex::new(RootAuthRateLimiter::default()),
         })
+    }
+
+    async fn is_machine_revoked(&self, cluster_id: &str, machine_id: &str) -> bool {
+        let guard = self.persisted.lock().await;
+        guard
+            .as_ref()
+            .and_then(|st| st.clusters.get(cluster_id))
+            .is_some_and(|c| c.revoked_machines.contains(machine_id))
+    }
+
+    async fn verify_root_password(
+        &self,
+        root_password: &str,
+    ) -> Result<(), (HubErrorCode, String)> {
+        let (root_kdf, root_hash_b64) = {
+            let guard = self.persisted.lock().await;
+            let Some(st) = guard.as_ref() else {
+                return Err((
+                    HubErrorCode::InvalidRequest,
+                    "hub state not initialized; run 'sm hub init' first".into(),
+                ));
+            };
+            (st.root_kdf.clone(), st.root_hash_b64.clone())
+        };
+
+        let now = now_unix_secs();
+        {
+            let mut limiter = self.root_limiter.lock().await;
+            limiter.check_allowed(now)?;
+        }
+
+        let candidate = Zeroizing::new(root_password.to_string());
+        let ok = tokio::task::spawn_blocking(move || {
+            let tmp = HubPersistedState {
+                format_version: HUB_STATE_FORMAT_VERSION,
+                root_kdf,
+                root_hash_b64,
+                clusters: BTreeMap::new(),
+            };
+            verify_root_password_hash(&tmp, &candidate)
+        })
+        .await
+        .map_err(|e| {
+            (
+                HubErrorCode::Internal,
+                format!("root verify task failed: {e}"),
+            )
+        })?;
+
+        let mut limiter = self.root_limiter.lock().await;
+        if ok {
+            limiter.record_success();
+            Ok(())
+        } else {
+            limiter.record_failure(now_unix_secs());
+            Err((HubErrorCode::AuthFailed, "invalid root password".into()))
+        }
+    }
+
+    async fn register_cluster_share(
+        &self,
+        cluster_id: &str,
+        root_password: &str,
+        s_hub_b64: &str,
+    ) -> Result<(), (HubErrorCode, String)> {
+        let decoded = decode_base64(s_hub_b64).map_err(|_| {
+            (
+                HubErrorCode::InvalidRequest,
+                "invalid s_hub_b64 encoding".into(),
+            )
+        })?;
+        if decoded.len() != MASTER_SHARE_LEN {
+            return Err((
+                HubErrorCode::InvalidRequest,
+                format!("s_hub must decode to {MASTER_SHARE_LEN} bytes"),
+            ));
+        }
+        self.verify_root_password(root_password).await?;
+
+        let mut guard = self.persisted.lock().await;
+        let Some(st) = guard.as_mut() else {
+            return Err((
+                HubErrorCode::InvalidRequest,
+                "hub state not initialized; run 'sm hub init' first".into(),
+            ));
+        };
+        let entry = st.clusters.entry(cluster_id.to_string()).or_default();
+        entry.s_hub_b64 = s_hub_b64.to_string();
+        let snapshot = st.clone();
+        let data_dir = self.data_dir.clone();
+        tokio::task::spawn_blocking(move || save_hub_state(&data_dir, &snapshot))
+            .await
+            .map_err(|e| {
+                (
+                    HubErrorCode::Internal,
+                    format!("state save task failed: {e}"),
+                )
+            })?
+            .map_err(|e| (HubErrorCode::Internal, format!("save hub_state.json: {e}")))?;
+        Ok(())
+    }
+
+    async fn fetch_online_share(
+        &self,
+        cluster_id: &str,
+        machine_id: &str,
+    ) -> Result<String, (HubErrorCode, String)> {
+        let guard = self.persisted.lock().await;
+        let Some(st) = guard.as_ref() else {
+            return Err((
+                HubErrorCode::InvalidRequest,
+                "hub state not initialized; run 'sm hub init' first".into(),
+            ));
+        };
+        let Some(cluster) = st.clusters.get(cluster_id) else {
+            return Err((
+                HubErrorCode::InvalidRequest,
+                "cluster share not registered on this hub".into(),
+            ));
+        };
+        if cluster.revoked_machines.contains(machine_id) {
+            return Err((
+                HubErrorCode::MachineRevoked,
+                format!("machine '{machine_id}' has been revoked"),
+            ));
+        }
+        if cluster.s_hub_b64.is_empty() {
+            return Err((
+                HubErrorCode::InvalidRequest,
+                "cluster share not registered on this hub".into(),
+            ));
+        }
+        Ok(cluster.s_hub_b64.clone())
+    }
+
+    async fn revoke_machines(
+        &self,
+        cluster_id: &str,
+        machine_ids: &[String],
+    ) -> Result<Vec<String>, (HubErrorCode, String)> {
+        if machine_ids.len() > MAX_HUB_PRUNE_BATCH {
+            return Err((
+                HubErrorCode::InvalidRequest,
+                format!("revoke_machines accepts at most {MAX_HUB_PRUNE_BATCH} machine_ids"),
+            ));
+        }
+        let mut valid_ids = BTreeSet::new();
+        for id in machine_ids {
+            if validate_machine_id(id).is_err() {
+                return Err((HubErrorCode::InvalidRequest, "invalid machine_id".into()));
+            }
+            valid_ids.insert(id.clone());
+        }
+        if valid_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let revoked_list: Vec<String> = valid_ids.into_iter().collect();
+        {
+            let mut guard = self.persisted.lock().await;
+            let Some(st) = guard.as_mut() else {
+                return Err((
+                    HubErrorCode::InvalidRequest,
+                    "hub state not initialized; run 'sm hub init' first".into(),
+                ));
+            };
+            let entry = st.clusters.entry(cluster_id.to_string()).or_default();
+            for id in &revoked_list {
+                entry.revoked_machines.insert(id.clone());
+            }
+            let snapshot = st.clone();
+            let data_dir = self.data_dir.clone();
+            tokio::task::spawn_blocking(move || save_hub_state(&data_dir, &snapshot))
+                .await
+                .map_err(|e| {
+                    (
+                        HubErrorCode::Internal,
+                        format!("state save task failed: {e}"),
+                    )
+                })?
+                .map_err(|e| (HubErrorCode::Internal, format!("save hub_state.json: {e}")))?;
+        }
+
+        // Immediately notify and disconnect active reverse tunnels for revoked machines.
+        let mut to_disconnect = Vec::new();
+        {
+            let mut reg = self.registry.lock().await;
+            for id in &revoked_list {
+                if let Some(peer) = reg.revoke_peer(cluster_id, id) {
+                    to_disconnect.push((id.clone(), peer));
+                }
+            }
+        }
+        for (id, (tx, cancel_tx)) in to_disconnect {
+            let _ = tx.try_send(HubToTunnelFrame::Revoked {
+                reason: format!("machine '{id}' has been revoked by cluster administrator"),
+            });
+            let _ = cancel_tx.send(true);
+        }
+
+        Ok(revoked_list)
     }
 
     fn next_conn_id(&self) -> u64 {
@@ -1452,6 +1864,12 @@ pub async fn run_hub_server(
             "generated new 0600 hub auth token file"
         );
     }
+    if fs::symlink_metadata(hub_state_path(data_dir)).is_err() {
+        tracing::warn!(
+            data_dir = %data_dir.display(),
+            "hub_state.json missing; run `sm hub init --data-dir <dir>` to enable root trust anchor and key sharding"
+        );
+    }
     let server = HubServer::bind(HubServerConfig::new(listen_addr, data_dir, token)).await?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
@@ -1610,6 +2028,24 @@ async fn handle_hub_connection(
             .await;
             return Ok(());
         }
+    }
+
+    if state
+        .is_machine_revoked(&cluster_namespace, &auth.machine_id)
+        .await
+    {
+        let _ = write_frame(
+            &mut stream,
+            &HubAuthResultFrame {
+                ok: false,
+                error_code: Some(HubErrorCode::MachineRevoked),
+                error: Some(format!("machine '{}' has been revoked", auth.machine_id)),
+                server_mac_b64: None,
+            },
+            MAX_AUTH_FRAME_BYTES,
+        )
+        .await;
+        return Ok(());
     }
 
     // 3. Compute server mutual-auth MAC and derive session AEAD keys.
@@ -1800,6 +2236,74 @@ async fn handle_client_session(
                     timeout_ms,
                 )
                 .await
+            }
+            HubRequest::RegisterClusterShare {
+                cluster_id: req_cluster_id,
+                root_password,
+                s_hub_b64,
+            } => {
+                if req_cluster_id != cluster_id {
+                    HubResponse::Error {
+                        code: HubErrorCode::AuthFailed,
+                        message: "cluster_id must match authenticated cluster namespace".into(),
+                    }
+                } else {
+                    match state
+                        .register_cluster_share(&cluster_id, &root_password, &s_hub_b64)
+                        .await
+                    {
+                        Ok(()) => HubResponse::Ok {
+                            bundles: None,
+                            peers: None,
+                            relay: None,
+                        },
+                        Err((code, message)) => HubResponse::Error { code, message },
+                    }
+                }
+            }
+            HubRequest::FetchOnlineShare {
+                cluster_id: req_cluster_id,
+                machine_id,
+            } => {
+                if req_cluster_id != cluster_id || machine_id != auth_machine_id {
+                    HubResponse::Error {
+                        code: HubErrorCode::AuthFailed,
+                        message: "fetch_online_share identity mismatch".into(),
+                    }
+                } else {
+                    match state.fetch_online_share(&cluster_id, &machine_id).await {
+                        Ok(s_hub_b64) => HubResponse::OnlineShare { s_hub_b64 },
+                        Err((code, message)) => HubResponse::Error { code, message },
+                    }
+                }
+            }
+            HubRequest::RevokeMachines {
+                cluster_id: req_cluster_id,
+                machine_ids,
+            } => {
+                if req_cluster_id != cluster_id {
+                    HubResponse::Error {
+                        code: HubErrorCode::AuthFailed,
+                        message: "cluster_id must match authenticated cluster namespace".into(),
+                    }
+                } else {
+                    match state.revoke_machines(&cluster_id, &machine_ids).await {
+                        Ok(revoked_machine_ids) => HubResponse::RevokeAck {
+                            revoked_machine_ids,
+                        },
+                        Err((code, message)) => HubResponse::Error { code, message },
+                    }
+                }
+            }
+            HubRequest::VerifyRootPassword { root_password } => {
+                match state.verify_root_password(&root_password).await {
+                    Ok(()) => HubResponse::Ok {
+                        bundles: None,
+                        peers: None,
+                        relay: None,
+                    },
+                    Err((code, message)) => HubResponse::Error { code, message },
+                }
             }
         };
 
@@ -2276,9 +2780,11 @@ pub async fn sync_via_hub(
         HubResponse::Error { code, message } => {
             return Err(HubClientError::from_wire(code, message).into());
         }
-        HubResponse::SyncPruneAck { .. } => {
+        HubResponse::SyncPruneAck { .. }
+        | HubResponse::OnlineShare { .. }
+        | HubResponse::RevokeAck { .. } => {
             return Err(HubClientError::Protocol(
-                "unexpected sync_prune_ack response to sync_pull_all".into(),
+                "unexpected response variant to sync_pull_all".into(),
             )
             .into());
         }
@@ -2324,11 +2830,12 @@ pub async fn sync_via_hub(
         HubResponse::Error { code, message } => {
             return Err(HubClientError::from_wire(code, message).into());
         }
-        HubResponse::SyncPruneAck { .. } => {
-            return Err(HubClientError::Protocol(
-                "unexpected sync_prune_ack response to sync_put".into(),
-            )
-            .into());
+        HubResponse::SyncPruneAck { .. }
+        | HubResponse::OnlineShare { .. }
+        | HubResponse::RevokeAck { .. } => {
+            return Err(
+                HubClientError::Protocol("unexpected response variant to sync_put".into()).into(),
+            );
         }
     }
 
@@ -2375,9 +2882,11 @@ pub async fn sync_via_hub(
                 HubResponse::Error { code, message } => {
                     return Err(HubClientError::from_wire(code, message).into());
                 }
-                HubResponse::Ok { .. } => {
+                HubResponse::Ok { .. }
+                | HubResponse::OnlineShare { .. }
+                | HubResponse::RevokeAck { .. } => {
                     return Err(HubClientError::Protocol(
-                        "unexpected hub ok response to sync_prune".into(),
+                        "unexpected hub response variant to sync_prune".into(),
                     )
                     .into());
                 }
@@ -2417,8 +2926,10 @@ pub async fn hub_list_online(
         HubResponse::Error { code, message } => {
             Err(HubClientError::from_wire(code, message).into())
         }
-        HubResponse::SyncPruneAck { .. } => Err(HubClientError::Protocol(
-            "unexpected sync_prune_ack response to list_online".into(),
+        HubResponse::SyncPruneAck { .. }
+        | HubResponse::OnlineShare { .. }
+        | HubResponse::RevokeAck { .. } => Err(HubClientError::Protocol(
+            "unexpected hub response variant to list_online".into(),
         )
         .into()),
     }
@@ -2509,9 +3020,11 @@ pub async fn call_peer_via_hub(
         HubResponse::Error { code, message } => {
             return Err(HubClientError::from_wire(code, message).into());
         }
-        HubResponse::SyncPruneAck { .. } => {
+        HubResponse::SyncPruneAck { .. }
+        | HubResponse::OnlineShare { .. }
+        | HubResponse::RevokeAck { .. } => {
             return Err(HubClientError::Protocol(
-                "unexpected sync_prune_ack response to relay_rpc".into(),
+                "unexpected hub response variant to relay_rpc".into(),
             )
             .into());
         }
@@ -2616,6 +3129,177 @@ impl HubTunnelHandle {
     }
 }
 
+/// Register (or rebuild) a cluster's online share `S_hub` on an initialized Hub.
+pub async fn hub_register_cluster_share(
+    hub_addr: &str,
+    hub_token: &HubAuthToken,
+    machine_id: &str,
+    cluster_id: &str,
+    root_password: &str,
+    s_hub: &[u8; MASTER_SHARE_LEN],
+) -> anyhow::Result<()> {
+    let mut transport = connect_and_authenticate(
+        hub_addr,
+        hub_token,
+        HubClientRole::Client,
+        machine_id,
+        None,
+        None,
+        Some(cluster_id),
+    )
+    .await?;
+    let resp = send_client_request(
+        &mut transport,
+        &HubRequest::RegisterClusterShare {
+            cluster_id: cluster_id.to_string(),
+            root_password: root_password.to_string(),
+            s_hub_b64: encode_base64(s_hub),
+        },
+        Duration::from_secs(15),
+    )
+    .await?;
+    match resp {
+        HubResponse::Ok { .. } => Ok(()),
+        HubResponse::Error { code, message } => {
+            Err(HubClientError::from_wire(code, message).into())
+        }
+        _ => Err(HubClientError::Protocol(
+            "unexpected hub response to register_cluster_share".into(),
+        )
+        .into()),
+    }
+}
+
+/// Fetch the cluster's online share `S_hub` from the Hub.
+/// Returns `HubClientError::MachineRevoked` if this machine has been revoked.
+pub async fn hub_fetch_online_share(
+    hub_addr: &str,
+    hub_token: &HubAuthToken,
+    machine_id: &str,
+    cluster_id: &str,
+) -> anyhow::Result<Zeroizing<[u8; MASTER_SHARE_LEN]>> {
+    let mut transport = connect_and_authenticate(
+        hub_addr,
+        hub_token,
+        HubClientRole::Client,
+        machine_id,
+        None,
+        None,
+        Some(cluster_id),
+    )
+    .await?;
+    let resp = send_client_request(
+        &mut transport,
+        &HubRequest::FetchOnlineShare {
+            cluster_id: cluster_id.to_string(),
+            machine_id: machine_id.to_string(),
+        },
+        Duration::from_secs(15),
+    )
+    .await?;
+    match resp {
+        HubResponse::OnlineShare { s_hub_b64 } => {
+            let decoded = Zeroizing::new(
+                decode_base64(&s_hub_b64)
+                    .map_err(|_| HubClientError::Protocol("invalid s_hub_b64".into()))?,
+            );
+            if decoded.len() != MASTER_SHARE_LEN {
+                return Err(HubClientError::Protocol("invalid s_hub byte length".into()).into());
+            }
+            let mut out = Zeroizing::new([0u8; MASTER_SHARE_LEN]);
+            out.copy_from_slice(&decoded);
+            Ok(out)
+        }
+        HubResponse::Error { code, message } => {
+            Err(HubClientError::from_wire(code, message).into())
+        }
+        _ => Err(
+            HubClientError::Protocol("unexpected hub response to fetch_online_share".into()).into(),
+        ),
+    }
+}
+
+/// Revoke retired/deleted machine IDs on the Hub so their tunnels and share fetches are blocked.
+pub async fn hub_revoke_machines(
+    hub_addr: &str,
+    hub_token: &HubAuthToken,
+    machine_id: &str,
+    cluster_id: &str,
+    machine_ids: Vec<String>,
+) -> anyhow::Result<Vec<String>> {
+    if machine_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut transport = connect_and_authenticate(
+        hub_addr,
+        hub_token,
+        HubClientRole::Client,
+        machine_id,
+        None,
+        None,
+        Some(cluster_id),
+    )
+    .await?;
+    let resp = send_client_request(
+        &mut transport,
+        &HubRequest::RevokeMachines {
+            cluster_id: cluster_id.to_string(),
+            machine_ids,
+        },
+        Duration::from_secs(15),
+    )
+    .await?;
+    match resp {
+        HubResponse::RevokeAck {
+            revoked_machine_ids,
+        } => Ok(revoked_machine_ids),
+        HubResponse::Error { code, message } => {
+            Err(HubClientError::from_wire(code, message).into())
+        }
+        _ => Err(
+            HubClientError::Protocol("unexpected hub response to revoke_machines".into()).into(),
+        ),
+    }
+}
+
+/// Authoritatively verify the root password against the Hub (enforces server-side brute-force lockout).
+pub async fn hub_verify_root_password(
+    hub_addr: &str,
+    hub_token: &HubAuthToken,
+    machine_id: &str,
+    cluster_id: &str,
+    root_password: &str,
+) -> anyhow::Result<()> {
+    let mut transport = connect_and_authenticate(
+        hub_addr,
+        hub_token,
+        HubClientRole::Client,
+        machine_id,
+        None,
+        None,
+        Some(cluster_id),
+    )
+    .await?;
+    let resp = send_client_request(
+        &mut transport,
+        &HubRequest::VerifyRootPassword {
+            root_password: root_password.to_string(),
+        },
+        Duration::from_secs(15),
+    )
+    .await?;
+    match resp {
+        HubResponse::Ok { .. } => Ok(()),
+        HubResponse::Error { code, message } => {
+            Err(HubClientError::from_wire(code, message).into())
+        }
+        _ => Err(HubClientError::Protocol(
+            "unexpected hub response to verify_root_password".into(),
+        )
+        .into()),
+    }
+}
+
 /// Spawn a background worker that maintains an outbound reverse tunnel to the
 /// Hub (requiring zero inbound listening ports), automatically reconnects with
 /// exponential backoff, authenticates incoming E2EE frames, enforces replay
@@ -2626,6 +3310,21 @@ pub fn spawn_hub_tunnel_worker(
     local_identity: LocalMachineIdentity,
     handler: HubTunnelHandler,
 ) -> HubTunnelHandle {
+    spawn_hub_tunnel_worker_with_callbacks(hub_addr, hub_token, local_identity, handler, None, None)
+}
+
+/// Callback invoked when the reverse tunnel connects or when the Hub signals revocation.
+pub type HubTunnelCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Variant of [`spawn_hub_tunnel_worker`] accepting optional `on_connected` and `on_revoked` hooks.
+pub fn spawn_hub_tunnel_worker_with_callbacks(
+    hub_addr: String,
+    hub_token: HubAuthToken,
+    local_identity: LocalMachineIdentity,
+    handler: HubTunnelHandler,
+    on_connected: Option<HubTunnelCallback>,
+    on_revoked: Option<HubTunnelCallback>,
+) -> HubTunnelHandle {
     let (state_tx, state_rx) = watch::channel((false, 0u64));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -2635,6 +3334,8 @@ pub fn spawn_hub_tunnel_worker(
             hub_token,
             local_identity,
             handler,
+            on_connected,
+            on_revoked,
             state_tx,
             shutdown_rx,
         )
@@ -2648,11 +3349,14 @@ pub fn spawn_hub_tunnel_worker(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_tunnel_worker_loop(
     hub_addr: String,
     hub_token: HubAuthToken,
     local_identity: LocalMachineIdentity,
     handler: HubTunnelHandler,
+    on_connected: Option<HubTunnelCallback>,
+    on_revoked: Option<HubTunnelCallback>,
     state_tx: watch::Sender<(bool, u64)>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -2696,12 +3400,15 @@ async fn run_tunnel_worker_loop(
                 backoff = TUNNEL_BACKOFF_INITIAL;
                 connect_count = connect_count.saturating_add(1);
                 let _ = state_tx.send((true, connect_count));
+                if let Some(cb) = &on_connected {
+                    cb();
+                }
                 tracing::info!(
                     machine_id = %local_identity.machine_id,
                     connect_count,
                     "hub reverse tunnel connected"
                 );
-                let _ = run_single_tunnel_connection(
+                let was_revoked = run_single_tunnel_connection(
                     stream,
                     &local_identity,
                     Arc::clone(&cluster_key),
@@ -2709,11 +3416,35 @@ async fn run_tunnel_worker_loop(
                     Arc::clone(&handler),
                     &mut shutdown_rx,
                 )
-                .await;
+                .await
+                .unwrap_or(false);
                 let _ = state_tx.send((false, connect_count));
+                if was_revoked {
+                    tracing::warn!(
+                        machine_id = %local_identity.machine_id,
+                        "hub reported this machine is revoked; stopping tunnel"
+                    );
+                    if let Some(cb) = &on_revoked {
+                        cb();
+                    }
+                    break;
+                }
             }
             Err(err) => {
                 let _ = state_tx.send((false, connect_count));
+                if matches!(
+                    err.downcast_ref::<HubClientError>(),
+                    Some(HubClientError::MachineRevoked(_))
+                ) {
+                    tracing::warn!(
+                        machine_id = %local_identity.machine_id,
+                        "hub rejected tunnel handshake: machine revoked"
+                    );
+                    if let Some(cb) = &on_revoked {
+                        cb();
+                    }
+                    break;
+                }
                 tracing::debug!(
                     "hub tunnel connect failed (retrying in {:?}): {err:#}",
                     backoff
@@ -2746,7 +3477,8 @@ async fn run_single_tunnel_connection(
     replay_guard: Arc<Mutex<E2eeReplayGuard>>,
     handler: HubTunnelHandler,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
+    let mut was_revoked = false;
     let (mut reader, mut writer) = transport.into_split();
     let (out_tx, mut out_rx) = mpsc::channel::<TunnelToHubFrame>(TUNNEL_CHANNEL_CAPACITY);
     let (conn_cancel_tx, mut conn_cancel_rx) = watch::channel(false);
@@ -2810,6 +3542,11 @@ async fn run_single_tunnel_connection(
         };
 
         match frame {
+            HubToTunnelFrame::Revoked { reason } => {
+                tracing::warn!(reason = %reason, "received revocation frame from hub");
+                was_revoked = true;
+                break;
+            }
             HubToTunnelFrame::Ping { ts } => {
                 if out_tx.send(TunnelToHubFrame::Pong { ts }).await.is_err() {
                     break;
@@ -2935,7 +3672,7 @@ async fn run_single_tunnel_connection(
     let _ = conn_cancel_tx.send(true);
     drop(out_tx);
     let _ = writer_task.await;
-    Ok(())
+    Ok(was_revoked)
 }
 
 #[cfg(test)]

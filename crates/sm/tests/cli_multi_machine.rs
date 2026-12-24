@@ -3,54 +3,14 @@
 
 #![cfg(unix)]
 
-use assert_cmd::cargo::cargo_bin_cmd;
+mod common;
+
+use common::{sm_bin, sm_cmd, TestHubAndVault};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 use tempfile::tempdir;
-
-fn sm_cmd() -> assert_cmd::Command {
-    cargo_bin_cmd!("sm")
-}
-
-fn sm_bin() -> PathBuf {
-    assert_cmd::cargo::cargo_bin!("sm").to_path_buf()
-}
-
-/// Guard that stops a test daemon on drop even if assertions panic.
-struct DaemonGuard {
-    home: PathBuf,
-}
-
-impl DaemonGuard {
-    fn new(home: &Path) -> Self {
-        Self {
-            home: home.to_path_buf(),
-        }
-    }
-}
-
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        let _ = Command::new(sm_bin())
-            .env("SM_HOME", &self.home)
-            .args(["daemon", "stop"])
-            .output();
-    }
-}
-
-fn wait_socket(sock: &Path, timeout: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if sock.exists() && UnixStream::connect(sock).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("socket not ready: {}", sock.display());
-}
 
 fn rpc_call(
     sock: &Path,
@@ -110,9 +70,10 @@ struct McpSession {
 }
 
 impl McpSession {
-    fn spawn(home: &Path, extra_envs: &[(&str, &str)]) -> Self {
+    fn spawn(home: &Path, keystore_dir: &Path, extra_envs: &[(&str, &str)]) -> Self {
         let mut cmd = Command::new(sm_bin());
         cmd.env("SM_HOME", home)
+            .env("SM_DEVICE_KEYSTORE_DIR", keystore_dir)
             .arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -185,35 +146,13 @@ impl Drop for McpSession {
 
 #[test]
 fn description_and_via_metadata_in_cli_and_mcp() {
-    let dir = tempdir().unwrap();
-    let home = dir.path().join("home");
-    let _guard = DaemonGuard::new(&home);
-
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .env("SM_PASSWORD", "mm-desc-pass")
-        .arg("init")
-        .assert()
-        .success();
-
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .args(["daemon", "start"])
-        .assert()
-        .success();
-    wait_socket(&home.join("runtime/smd.sock"), Duration::from_secs(8));
-
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .env("SM_PASSWORD", "mm-desc-pass")
-        .arg("unlock")
-        .assert()
-        .success();
+    let env = TestHubAndVault::new("mm-desc-node", "mm-desc-pass");
+    let home = &env.home;
+    let ks = &env.keystore_dir;
 
     // 1. Secret with description, and second update without --desc preserves description.
     let secret_val = "tok_mm_super_secret_987654";
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(home, ks)
         .args([
             "set",
             "api/prod",
@@ -227,16 +166,14 @@ fn description_and_via_metadata_in_cli_and_mcp() {
         .success();
 
     // Update value without passing --desc: description must be preserved and revision incremented.
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(home, ks)
         .args(["set", "api/prod", "--kind", "token"])
         .write_stdin(secret_val)
         .assert()
         .success();
 
     // Accidental plaintext inside a description must be redacted when returning metadata.
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(home, ks)
         .args([
             "set",
             "api/leaky-note",
@@ -250,8 +187,7 @@ fn description_and_via_metadata_in_cli_and_mcp() {
         .success();
 
     // SSH profile with --desc and --via
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(home, ks)
         .args([
             "profile",
             "set",
@@ -266,8 +202,7 @@ fn description_and_via_metadata_in_cli_and_mcp() {
         .assert()
         .failure(); // invalid auth-type rejected
 
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(home, ks)
         .args([
             "profile",
             "set",
@@ -289,11 +224,7 @@ fn description_and_via_metadata_in_cli_and_mcp() {
         .success();
 
     // Verify CLI list & profile show expose metadata and redact leaked plaintext.
-    let list_out = sm_cmd()
-        .env("SM_HOME", &home)
-        .args(["list", "--json"])
-        .output()
-        .unwrap();
+    let list_out = sm_cmd(home, ks).args(["list", "--json"]).output().unwrap();
     assert!(list_out.status.success());
     let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
     let prod = list_json
@@ -316,8 +247,7 @@ fn description_and_via_metadata_in_cli_and_mcp() {
         .unwrap()
         .contains("***REDACTED***"));
 
-    let show_out = sm_cmd()
-        .env("SM_HOME", &home)
+    let show_out = sm_cmd(home, ks)
         .args(["profile", "show", "ext-staging"])
         .output()
         .unwrap();
@@ -330,7 +260,7 @@ fn description_and_via_metadata_in_cli_and_mcp() {
     );
 
     // Verify MCP sees description & via_machine and filters profile_list by both.
-    let mut mcp = McpSession::spawn(&home, &[]);
+    let mut mcp = McpSession::spawn(home, ks, &[]);
     let listed = mcp.request("tools/list", serde_json::json!({}));
     let names: Vec<&str> = listed["result"]["tools"]
         .as_array()
@@ -383,8 +313,10 @@ fn description_and_via_metadata_in_cli_and_mcp() {
 
 #[test]
 fn local_workspace_agent_mcp_and_rpc_full_cycle() {
+    let env = TestHubAndVault::new("ws-node", "ws-pass");
+    let home = &env.home;
+    let ks = &env.keystore_dir;
     let dir = tempdir().unwrap();
-    let home = dir.path().join("home");
     let repo = dir.path().join("demo-repo");
     let outside = dir.path().join("outside.txt");
     std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -401,42 +333,20 @@ fn local_workspace_agent_mcp_and_rpc_full_cycle() {
     std::fs::write(repo.join(".env"), "DB_PASS=never_expose_env\n").unwrap();
     std::os::unix::fs::symlink(&outside, repo.join("escape_link")).unwrap();
 
-    let _guard = DaemonGuard::new(&home);
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .env("SM_PASSWORD", "ws-pass")
-        .arg("init")
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .args(["daemon", "start"])
-        .assert()
-        .success();
-    wait_socket(&home.join("runtime/smd.sock"), Duration::from_secs(8));
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .env("SM_PASSWORD", "ws-pass")
-        .arg("unlock")
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(home, ks)
         .args(["set", "app/token", "--kind", "token"])
         .write_stdin(secret_token)
         .assert()
         .success();
 
     // Human cannot register $SM_HOME as a workspace.
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(home, ks)
         .args(["workspace", "add", home.to_str().unwrap(), "-n", "bad-sm"])
         .assert()
         .failure();
 
     // Human registers demo workspace.
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(home, ks)
         .args([
             "workspace",
             "add",
@@ -490,7 +400,7 @@ fn local_workspace_agent_mcp_and_rpc_full_cycle() {
     assert_eq!(sync_status["result"]["auto_sync_on_change"], true);
 
     // Agent uses MCP for full workspace_list/ls/search/read/edit/write/exec cycle.
-    let mut mcp = McpSession::spawn(&home, &[]);
+    let mut mcp = McpSession::spawn(home, ks, &[]);
 
     let ws_list = mcp.call_tool("workspace_list", serde_json::json!({}));
     assert_eq!(ws_list["isError"], false, "{ws_list}");

@@ -24,7 +24,6 @@ use crate::machine::{
 };
 use crate::paths::SmPaths;
 use crate::platform::private_fs::{private_fs, PrivateLock};
-use crate::session::Session;
 use crate::sync::SyncConfig;
 use crate::tombstone::{SyncItemKind, TombstoneStore};
 use crate::types::normalize_description;
@@ -42,11 +41,14 @@ pub struct ClusterJoinBootstrap {
     pub cluster_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_template: Option<SyncConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_token: Option<String>,
 }
 
 impl Drop for ClusterJoinBootstrap {
     fn drop(&mut self) {
         self.cluster_key.zeroize();
+        self.hub_token.zeroize();
     }
 }
 
@@ -56,6 +58,7 @@ impl std::fmt::Debug for ClusterJoinBootstrap {
             .field("format_version", &self.format_version)
             .field("cluster_key", &"[REDACTED]")
             .field("sync_template", &self.sync_template)
+            .field("hub_token", &self.hub_token.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -65,8 +68,8 @@ impl ClusterJoinBootstrap {
     /// local identity (`machine.json`) and sync configuration (`sync.json`).
     ///
     /// Preserves portable sync settings (`lan_enabled`, `hub`, and
-    /// `auto_sync_on_change`).
-    pub fn from_source_paths(paths: &SmPaths) -> Result<Self> {
+    /// `auto_sync_on_change`). Never includes `device_capsule.json` or `K_keychain`.
+    pub fn from_source_paths(paths: &SmPaths, hub_token: Option<String>) -> Result<Self> {
         let identity = LocalMachineIdentity::load(paths).map_err(|err| match err {
             Error::NotFound(_) => Error::NotFound(
                 "local machine identity not initialized; run `sm machine init` first".into(),
@@ -80,6 +83,7 @@ impl ClusterJoinBootstrap {
             format_version: CLUSTER_JOIN_FORMAT_VERSION,
             cluster_key: identity.cluster_key.clone(),
             sync_template: Some(sync_template),
+            hub_token,
         })
     }
 
@@ -133,9 +137,6 @@ pub fn export_package(
     if !paths.is_initialized() {
         return Err(Error::NotInitialized);
     }
-    if !Session::is_unlocked(paths) {
-        return Err(Error::Locked);
-    }
     let parent = validate_export_destination(paths, dest)?;
 
     // The snapshot is formed while every mutation path holds this lock. The
@@ -160,16 +161,26 @@ pub fn export_join_package(
     key: &MigrationKey,
     options: ExportOptions,
 ) -> Result<ExportSummary> {
+    export_join_package_with_hub_token(paths, dest, key, options, None)
+}
+
+/// Export a single-file encrypted cluster join package (`.smpkg`) carrying an optional
+/// Hub auth token (which is wiped immediately during staging on import and sealed into
+/// the new machine's own `device_capsule.json`).
+pub fn export_join_package_with_hub_token(
+    paths: &SmPaths,
+    dest: &Path,
+    key: &MigrationKey,
+    options: ExportOptions,
+    hub_token: Option<String>,
+) -> Result<ExportSummary> {
     if !paths.is_initialized() {
         return Err(Error::NotInitialized);
-    }
-    if !Session::is_unlocked(paths) {
-        return Err(Error::Locked);
     }
     let parent = validate_export_destination(paths, dest)?;
 
     let _mutation_lock = acquire_mutation_lock(paths)?;
-    let bootstrap = ClusterJoinBootstrap::from_source_paths(paths)?;
+    let bootstrap = ClusterJoinBootstrap::from_source_paths(paths, hub_token)?;
     bootstrap.validate()?;
     let bootstrap_bytes = Zeroizing::new(
         serde_json::to_vec_pretty(&bootstrap)
@@ -201,6 +212,28 @@ pub fn import_join_package(
     hub_enabled: bool,
     description: Option<String>,
 ) -> Result<(ImportSummary, MachineRecord)> {
+    let (summary, record, _hub_token) = import_join_package_with_hub_token(
+        src,
+        target,
+        key,
+        machine_name,
+        hub_enabled,
+        description,
+    )?;
+    Ok((summary, record))
+}
+
+/// Variant of [`import_join_package`] that also returns the ephemeral `hub_token`
+/// (if bundled in `.cluster_join.json`) so the caller can seal it into the new
+/// machine's `device_capsule.json` without writing it to disk in plaintext.
+pub fn import_join_package_with_hub_token(
+    src: &Path,
+    target: &SmPaths,
+    key: &MigrationKey,
+    machine_name: &str,
+    hub_enabled: bool,
+    description: Option<String>,
+) -> Result<(ImportSummary, MachineRecord, Option<Zeroizing<String>>)> {
     validate_machine_name(machine_name)?;
     let normalized_description = normalize_description(description)?;
 
@@ -292,12 +325,17 @@ pub fn import_join_package(
     install::remove_payload_metadata(stage.path())?;
     install::publish_stage(stage.path(), target)?;
 
+    let hub_token = bootstrap
+        .hub_token
+        .as_deref()
+        .map(|s| Zeroizing::new(s.to_string()));
     Ok((
         ImportSummary {
             source_platform: header.source_platform,
             warnings,
         },
         record,
+        hub_token,
     ))
 }
 
@@ -505,13 +543,22 @@ mod tests {
     ) {
         let source_dir = tempdir().unwrap();
         let output_dir = tempdir().unwrap();
+        let _ks_guard = crate::keystore::test_keystore_guard(&source_dir.path().join("keystore"));
         private_fs().ensure_private_dir(source_dir.path()).unwrap();
         private_fs().ensure_private_dir(output_dir.path()).unwrap();
         let source = SmPaths::from_root(source_dir.path().join("source"));
         let vault = Vault::new(source.clone());
-        vault.init("migration-test-password").unwrap();
+        let outcome = vault
+            .init_sharded("migration-test-password", "src-node", None, None)
+            .unwrap();
+        let mk = outcome.master_key.clone();
         vault
-            .set("fixture/token", SecretKind::Token, "fixture-value".into())
+            .set_with_master(
+                &mk,
+                "fixture/token",
+                SecretKind::Token,
+                "fixture-value".into(),
+            )
             .unwrap();
         if include_audit {
             let mut audit = vec![0u8; 1_300_000];
@@ -537,10 +584,19 @@ mod tests {
         private_fs().ensure_private_dir(target_dir.path()).unwrap();
         let source = SmPaths::from_root(source_dir.path().join("source"));
         let target = SmPaths::from_root(target_dir.path().join("target"));
+        let _ks_guard = crate::keystore::test_keystore_guard(&source_dir.path().join("keystore"));
         let vault = Vault::new(source.clone());
-        vault.init("migration-test-password").unwrap();
+        let outcome = vault
+            .init_sharded("migration-test-password", "src-node", None, None)
+            .unwrap();
+        let mk = outcome.master_key.clone();
         vault
-            .set("fixture/token", SecretKind::Token, "fixture-value".into())
+            .set_with_master(
+                &mk,
+                "fixture/token",
+                SecretKind::Token,
+                "fixture-value".into(),
+            )
             .unwrap();
         let key = MigrationKey::generate();
         let package = output_dir.path().join("fixture.smpkg");
@@ -570,10 +626,16 @@ mod tests {
             .unwrap();
         let source = SmPaths::from_root(source_dir.path().join("source"));
         let target = SmPaths::from_root(target_parent.path().join("target"));
+        let _ks_guard = crate::keystore::test_keystore_guard(&source_dir.path().join("keystore"));
         let vault = Vault::new(source.clone());
-        let recovery = vault.init("profile-roundtrip-password").unwrap();
+        let outcome = vault
+            .init_sharded("profile-roundtrip-password", "src-node", None, None)
+            .unwrap();
+        let mk = outcome.master_key.clone();
+        let recovery = crate::crypto::RecoveryKey::from_base32(&outcome.recovery_key).unwrap();
         vault
-            .set(
+            .set_with_master(
+                &mk,
                 "ssh/private-key",
                 SecretKind::PrivateKey,
                 "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture-key\n-----END OPENSSH PRIVATE KEY-----\n"
@@ -581,10 +643,15 @@ mod tests {
             )
             .unwrap();
         vault
-            .set("ssh/password", SecretKind::Password, "jump-password".into())
+            .set_with_master(
+                &mk,
+                "ssh/password",
+                SecretKind::Password,
+                "jump-password".into(),
+            )
             .unwrap();
         vault
-            .set("api/token", SecretKind::Token, "profile-token".into())
+            .set_with_master(&mk, "api/token", SecretKind::Token, "profile-token".into())
             .unwrap();
         let profiles = ProfileStore::new(source.clone());
         profiles
@@ -639,17 +706,34 @@ mod tests {
 
         import_package(&package, &target, &key).unwrap();
         let imported = Vault::new(target.clone());
-        assert!(!imported.is_unlocked());
-        imported.unlock(&recovery).unwrap();
+        let imported_wrap: crate::crypto::MasterWrap =
+            serde_json::from_slice(&fs::read(target.master_wrap()).unwrap()).unwrap();
+        let imported_mk = imported_wrap
+            .unlock_disaster("profile-roundtrip-password", &recovery)
+            .unwrap()
+            .master_key()
+            .unwrap();
         assert_eq!(
-            imported.get("ssh/private-key").unwrap().value(),
+            imported
+                .get_with_master(&imported_mk, "ssh/private-key")
+                .unwrap()
+                .value(),
             "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture-key\n-----END OPENSSH PRIVATE KEY-----\n"
         );
         assert_eq!(
-            imported.get("ssh/password").unwrap().value(),
+            imported
+                .get_with_master(&imported_mk, "ssh/password")
+                .unwrap()
+                .value(),
             "jump-password"
         );
-        assert_eq!(imported.get("api/token").unwrap().value(), "profile-token");
+        assert_eq!(
+            imported
+                .get_with_master(&imported_mk, "api/token")
+                .unwrap()
+                .value(),
+            "profile-token"
+        );
         assert_eq!(fs::read(target.policy_json()).unwrap(), source_policy);
         assert_eq!(fs::read(target.config_toml()).unwrap(), source_config);
 
@@ -887,8 +971,10 @@ mod tests {
 
         let initialized_parent = tempdir().unwrap();
         let initialized = SmPaths::from_root(initialized_parent.path().join("target"));
+        let _ks_guard =
+            crate::keystore::test_keystore_guard(&initialized_parent.path().join("keystore"));
         Vault::new(initialized.clone())
-            .init("already-there")
+            .init_sharded("already-there", "node", None, None)
             .unwrap();
         assert!(matches!(
             import_package(&package, &initialized, &key),
@@ -928,17 +1014,20 @@ mod tests {
             acquire_mutation_lock(&source),
             Err(Error::MigrationInProgress)
         ));
+        let _ks_guard = crate::keystore::test_keystore_guard(&source.root().join("../ks-lock"));
         let vault = Vault::new(source.clone());
+        let mk = crate::crypto::MasterKey::generate();
+        let rec = crate::crypto::RecoveryKey::generate();
         assert!(matches!(
-            vault.set("blocked", SecretKind::Token, "value".into()),
+            vault.set_with_master(&mk, "blocked", SecretKind::Token, "value".into()),
             Err(Error::MigrationInProgress)
         ));
         assert!(matches!(
-            vault.rm("fixture/token"),
+            vault.rm_with_master(&mk, "fixture/token"),
             Err(Error::MigrationInProgress)
         ));
         assert!(matches!(
-            vault.change_password("migration-test-password", "new-password"),
+            vault.change_password_v2("migration-test-password", &rec, "new-password"),
             Err(Error::MigrationInProgress)
         ));
         let profiles = ProfileStore::new(source.clone());
@@ -978,11 +1067,16 @@ mod tests {
         let source = SmPaths::from_root(source_dir.path().join("source"));
         let target = SmPaths::from_root(target_parent.path().join("target"));
 
+        let _ks_guard = crate::keystore::test_keystore_guard(&source_dir.path().join("keystore"));
         let vault = Vault::new(source.clone());
-        let recovery = vault.init("migrate-multi-machine-pw").unwrap();
+        let outcome = vault
+            .init_sharded("migrate-multi-machine-pw", "source-mac", None, None)
+            .unwrap();
+        let mk = outcome.master_key.clone();
+        let recovery = crate::crypto::RecoveryKey::from_base32(&outcome.recovery_key).unwrap();
 
         // Populate local-only files (must NEVER be migrated).
-        let local_id = LocalMachineIdentity::init_cluster(&source, "source-mac").unwrap();
+        let local_id = LocalMachineIdentity::load(&source).unwrap();
         WorkspaceStore::new(source.clone())
             .add(
                 "my-repo",
@@ -999,7 +1093,8 @@ mod tests {
 
         // Populate shared vault state: secrets, profiles, machines, and deletions (tombstones).
         vault
-            .set_with_description(
+            .set_with_description_and_master(
+                &mk,
                 "keep/secret",
                 SecretKind::Token,
                 "keep-val".into(),
@@ -1007,9 +1102,14 @@ mod tests {
             )
             .unwrap();
         vault
-            .set("delete/secret", SecretKind::Password, "gone-val".into())
+            .set_with_master(
+                &mk,
+                "delete/secret",
+                SecretKind::Password,
+                "gone-val".into(),
+            )
             .unwrap();
-        vault.rm("delete/secret").unwrap();
+        vault.rm_with_master(&mk, "delete/secret").unwrap();
 
         let profiles = ProfileStore::new(source.clone());
         profiles
@@ -1060,15 +1160,24 @@ mod tests {
 
         // Shared state (entries with description, profiles with via_machine, machines, tombstones) preserved.
         let imported_vault = Vault::new(target.clone());
-        imported_vault.unlock(&recovery).unwrap();
+        let imported_wrap: crate::crypto::MasterWrap =
+            serde_json::from_slice(&fs::read(target.master_wrap()).unwrap()).unwrap();
+        let imported_mk = imported_wrap
+            .unlock_disaster("migrate-multi-machine-pw", &recovery)
+            .unwrap()
+            .master_key()
+            .unwrap();
         assert_eq!(
-            imported_vault.get("keep/secret").unwrap().value(),
+            imported_vault
+                .get_with_master(&imported_mk, "keep/secret")
+                .unwrap()
+                .value(),
             "keep-val"
         );
         let meta = imported_vault.describe("keep/secret").unwrap();
         assert_eq!(meta.description.as_deref(), Some("Surviving token"));
         assert!(matches!(
-            imported_vault.get("delete/secret"),
+            imported_vault.get_with_master(&imported_mk, "delete/secret"),
             Err(Error::NotFound(_))
         ));
 
@@ -1112,11 +1221,17 @@ mod tests {
         let source = SmPaths::from_root(source_dir.path().join("source"));
         let target = SmPaths::from_root(target_parent.path().join("target"));
 
+        let _ks_guard = crate::keystore::test_keystore_guard(&source_dir.path().join("keystore"));
         let source_vault = Vault::new(source.clone());
         let password = "cluster-join-master-pw";
-        source_vault.init(password).unwrap();
+        let outcome = source_vault
+            .init_sharded(password, "office-mac", None, None)
+            .unwrap();
+        let mk = outcome.master_key.clone();
+        let recovery = crate::crypto::RecoveryKey::from_base32(&outcome.recovery_key).unwrap();
         source_vault
-            .set_with_description(
+            .set_with_description_and_master(
+                &mk,
                 "prod/db",
                 SecretKind::Password,
                 "prod-db-secret-value".into(),
@@ -1127,7 +1242,9 @@ mod tests {
         let key = MigrationKey::generate();
         let join_pkg = output_dir.path().join("join.smpkg");
 
-        // Exporting a join package before `machine init` fails with clear guidance.
+        // Remove machine.json temporarily to verify exporting before `machine init` fails cleanly.
+        let machine_backup = fs::read(source.machine_file()).unwrap();
+        fs::remove_file(source.machine_file()).unwrap();
         let err_no_machine =
             export_join_package(&source, &join_pkg, &key, ExportOptions::default()).unwrap_err();
         assert!(
@@ -1135,9 +1252,12 @@ mod tests {
             "unexpected error: {err_no_machine:?}"
         );
         assert!(!join_pkg.exists());
+        fs::write(source.machine_file(), machine_backup).unwrap();
+        private_fs()
+            .ensure_private_file(&source.machine_file())
+            .unwrap();
 
-        // Initialize cluster identity, machine record, and portable + local sync config on source.
-        let source_id = LocalMachineIdentity::init_cluster(&source, "office-mac").unwrap();
+        let source_id = LocalMachineIdentity::load(&source).unwrap();
         let source_machines = MachineStore::new(source.clone());
         source_machines
             .upsert(
@@ -1167,7 +1287,7 @@ mod tests {
         source_sync_cfg.save(&source).unwrap();
 
         // Debug representation of ClusterJoinBootstrap redacts cluster_key.
-        let preview_bootstrap = ClusterJoinBootstrap::from_source_paths(&source).unwrap();
+        let preview_bootstrap = ClusterJoinBootstrap::from_source_paths(&source, None).unwrap();
         let debug_str = format!("{preview_bootstrap:?}");
         assert!(!debug_str.contains(&source_id.cluster_key));
         assert!(debug_str.contains("[REDACTED]"));
@@ -1231,21 +1351,35 @@ mod tests {
             Some("hub.example.com:8443")
         );
 
-        // Target vault unlocks with original master password and reads all secrets.
+        // Target vault reads all secrets via disaster_slot master key (device_capsule never exported).
+        assert!(!target.device_capsule_file().exists());
         let target_vault = Vault::new(target.clone());
-        assert!(!target_vault.is_unlocked());
-        target_vault.unlock(password).unwrap();
+        let target_wrap: crate::crypto::MasterWrap =
+            serde_json::from_slice(&fs::read(target.master_wrap()).unwrap()).unwrap();
+        let target_mk = target_wrap
+            .unlock_disaster(password, &recovery)
+            .unwrap()
+            .master_key()
+            .unwrap();
         assert_eq!(
-            target_vault.get("prod/db").unwrap().value(),
+            target_vault
+                .get_with_master(&target_mk, "prod/db")
+                .unwrap()
+                .value(),
             "prod-db-secret-value"
         );
 
         // Bidirectional sealed sync between source and newly joined target works out of the box!
         source_vault
-            .set("from/source", SecretKind::Token, "src-token".into())
+            .set_with_master(&mk, "from/source", SecretKind::Token, "src-token".into())
             .unwrap();
         target_vault
-            .set("from/target", SecretKind::Token, "dst-token".into())
+            .set_with_master(
+                &target_mk,
+                "from/target",
+                SecretKind::Token,
+                "dst-token".into(),
+            )
             .unwrap();
 
         let cluster_key = source_id.cluster_key_bytes().unwrap();
@@ -1266,11 +1400,17 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            target_vault.get("from/source").unwrap().value(),
+            target_vault
+                .get_with_master(&target_mk, "from/source")
+                .unwrap()
+                .value(),
             "src-token"
         );
         assert_eq!(
-            source_vault.get("from/target").unwrap().value(),
+            source_vault
+                .get_with_master(&mk, "from/target")
+                .unwrap()
+                .value(),
             "dst-token"
         );
         assert_eq!(

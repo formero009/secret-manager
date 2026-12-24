@@ -7,82 +7,24 @@
 
 #![cfg(unix)]
 
+mod common;
+
 use std::io::{Read, Write};
-use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::net::TcpListener as StdTcpListener;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use assert_cmd::cargo::cargo_bin_cmd;
+use common::{
+    extract_recovery_key, run_sm_in_pty, sm_bin, sm_cmd, wait_daemon_unlocked, wait_socket,
+    DaemonGuard, TestHub, TestHubAndVault,
+};
 use tempfile::tempdir;
 
-fn sm_cmd() -> assert_cmd::Command {
-    cargo_bin_cmd!("sm")
-}
-
-fn sm_bin() -> PathBuf {
-    assert_cmd::cargo::cargo_bin!("sm").to_path_buf()
-}
-
-struct DaemonGuard {
-    home: PathBuf,
-}
-
-impl DaemonGuard {
-    fn new(home: &Path) -> Self {
-        Self {
-            home: home.to_path_buf(),
-        }
-    }
-}
-
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        let _ = Command::new(sm_bin())
-            .env("SM_HOME", &self.home)
-            .args(["daemon", "stop"])
-            .output();
-    }
-}
-
-struct ChildGuard {
-    child: Child,
-}
-
-impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self { child }
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn reserve_free_port() -> u16 {
-    let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().unwrap().port()
-}
-
-fn wait_tcp_ready(addr: &str, timeout: Duration) {
+fn wait_hub_online(home: &Path, ks: &Path, expected_names: &[&str], timeout: Duration) {
     let start = Instant::now();
     while start.elapsed() < timeout {
-        if StdTcpStream::connect(addr).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    panic!("TCP listener not ready at {addr}");
-}
-
-fn wait_hub_online(home: &Path, expected_names: &[&str], timeout: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        let out = sm_cmd()
-            .env("SM_HOME", home)
+        let out = sm_cmd(home, ks)
             .args(["hub", "online", "--json"])
             .output()
             .expect("sm hub online");
@@ -119,46 +61,55 @@ fn spawn_local_echo_http() -> (u16, std::thread::JoinHandle<()>) {
 
 #[test]
 fn cli_ttl_expiry_blocks_get_describe_run_http_and_profile_show() {
-    let dir = tempdir().unwrap();
-    let home = dir.path().join("home");
-    let _daemon = DaemonGuard::new(&home);
+    let env = TestHubAndVault::new("ttl-node", "ttl-test-pw");
+    let home = &env.home;
+    let ks = &env.keystore_dir;
 
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .env("SM_PASSWORD", "ttl-test-pw")
-        .args(["init"])
+    // Disable background auto-sync so `sweep_expired_locked` does not remove expired
+    // entries before this test asserts the real-time `expired` error responses.
+    sm_cmd(home, ks)
+        .args(["sync", "config", "auto", "off"])
         .assert()
         .success();
 
+    // Authorize `echo` (non-forbidden binary) via signed policy so `sm run` reaches TTL check.
+    let allow_out = run_sm_in_pty(
+        home,
+        ks,
+        &["policy", "allow-run", "echo"],
+        &[&env.root_password],
+    );
+    assert!(
+        allow_out.status.success(),
+        "policy allow-run echo failed: stdout={} stderr={}",
+        allow_out.stdout,
+        allow_out.stderr
+    );
+
     // Mutually exclusive flags are rejected by CLI parser.
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(home, ks)
         .args(["set", "bad/ttl", "-k", "token", "--ttl", "10s", "--persist"])
         .assert()
         .failure();
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(home, ks)
         .args(["set", "bad/scope", "-k", "token", "--local", "--sync"])
         .assert()
         .failure();
 
     // Create a local permanent secret, a synced 1h secret, and a synced 1h profile to verify table output.
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(home, ks)
         .args(["set", "perm/key", "-k", "token", "--local"])
         .write_stdin("perm-val\n")
         .assert()
         .success();
 
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(home, ks)
         .args(["set", "live/ttl", "-k", "token", "--ttl", "1h"])
         .write_stdin("live-val\n")
         .assert()
         .success();
 
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(home, ks)
         .args([
             "profile",
             "set",
@@ -174,7 +125,7 @@ fn cli_ttl_expiry_blocks_get_describe_run_http_and_profile_show() {
         .success();
 
     // Table shows SCOPE and TTL columns while items are still live.
-    let ls_out = sm_cmd().env("SM_HOME", &home).arg("ls").output().unwrap();
+    let ls_out = sm_cmd(home, ks).arg("ls").output().unwrap();
     assert!(ls_out.status.success());
     let ls_text = String::from_utf8(ls_out.stdout).unwrap();
     assert!(ls_text.contains("SCOPE"), "ls missing SCOPE: {ls_text}");
@@ -190,11 +141,7 @@ fn cli_ttl_expiry_blocks_get_describe_run_http_and_profile_show() {
         "ls columns not aligned: {ls_text}"
     );
 
-    let pls_out = sm_cmd()
-        .env("SM_HOME", &home)
-        .args(["profile", "ls"])
-        .output()
-        .unwrap();
+    let pls_out = sm_cmd(home, ks).args(["profile", "ls"]).output().unwrap();
     assert!(pls_out.status.success());
     let pls_text = String::from_utf8(pls_out.stdout).unwrap();
     assert!(
@@ -211,15 +158,13 @@ fn cli_ttl_expiry_blocks_get_describe_run_http_and_profile_show() {
     );
 
     // Create short-lived 1s TTL secret and profile to verify expiry interception.
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(home, ks)
         .args(["set", "temp/key", "-k", "token", "--ttl", "1s"])
         .write_stdin("temp-val\n")
         .assert()
         .success();
 
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(home, ks)
         .args([
             "profile",
             "set",
@@ -237,21 +182,16 @@ fn cli_ttl_expiry_blocks_get_describe_run_http_and_profile_show() {
     // Wait for 1s TTL to elapse.
     std::thread::sleep(Duration::from_millis(1200));
 
-    // `sm get`, `sm describe`, `sm run`, `sm http`, and `sm profile show` must fail as expired.
-    let get_out = sm_cmd()
-        .env("SM_HOME", &home)
-        .args(["get", "temp/key"])
-        .output()
-        .unwrap();
+    // `sm get` (via real PTY), `sm describe`, `sm run`, `sm http`, and `sm profile show` must fail as expired.
+    let get_out = run_sm_in_pty(home, ks, &["get", "temp/key"], &[&env.root_password]);
     assert!(!get_out.status.success());
     assert!(
-        String::from_utf8_lossy(&get_out.stderr).contains("expired"),
+        get_out.stderr.contains("expired"),
         "expected expired stderr on get, got: {}",
-        String::from_utf8_lossy(&get_out.stderr)
+        get_out.stderr
     );
 
-    let desc_out = sm_cmd()
-        .env("SM_HOME", &home)
+    let desc_out = sm_cmd(home, ks)
         .args(["describe", "temp/key"])
         .output()
         .unwrap();
@@ -262,8 +202,7 @@ fn cli_ttl_expiry_blocks_get_describe_run_http_and_profile_show() {
         String::from_utf8_lossy(&desc_out.stderr)
     );
 
-    let run_out = sm_cmd()
-        .env("SM_HOME", &home)
+    let run_out = sm_cmd(home, ks)
         .args(["run", "--with", "temp/key=MY_KEY", "--", "echo", "hi"])
         .output()
         .unwrap();
@@ -275,8 +214,7 @@ fn cli_ttl_expiry_blocks_get_describe_run_http_and_profile_show() {
     );
 
     let (port, _srv) = spawn_local_echo_http();
-    let http_out = sm_cmd()
-        .env("SM_HOME", &home)
+    let http_out = sm_cmd(home, ks)
         .args([
             "http",
             &format!("http://127.0.0.1:{port}/test"),
@@ -292,8 +230,7 @@ fn cli_ttl_expiry_blocks_get_describe_run_http_and_profile_show() {
         String::from_utf8_lossy(&http_out.stderr)
     );
 
-    let pshow_out = sm_cmd()
-        .env("SM_HOME", &home)
+    let pshow_out = sm_cmd(home, ks)
         .args(["profile", "show", "temp-cfg"])
         .output()
         .unwrap();
@@ -305,21 +242,12 @@ fn cli_ttl_expiry_blocks_get_describe_run_http_and_profile_show() {
     );
 
     // `sm ls` and `sm profile ls` filter expired items out.
-    let ls_after = String::from_utf8(
-        sm_cmd()
-            .env("SM_HOME", &home)
-            .arg("ls")
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
+    let ls_after = String::from_utf8(sm_cmd(home, ks).arg("ls").output().unwrap().stdout).unwrap();
     assert!(!ls_after.contains("temp/key"));
     assert!(ls_after.contains("perm/key"));
 
     let pls_after = String::from_utf8(
-        sm_cmd()
-            .env("SM_HOME", &home)
+        sm_cmd(home, ks)
             .args(["profile", "ls"])
             .output()
             .unwrap()
@@ -329,15 +257,13 @@ fn cli_ttl_expiry_blocks_get_describe_run_http_and_profile_show() {
     assert!(!pls_after.contains("temp-cfg"));
 
     // Setting --ttl 1h then --persist clears expiration to permanent.
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(home, ks)
         .args(["set", "renew/key", "-k", "token", "--ttl", "1h"])
         .write_stdin("v1\n")
         .assert()
         .success();
     let desc1: serde_json::Value = serde_json::from_slice(
-        &sm_cmd()
-            .env("SM_HOME", &home)
+        &sm_cmd(home, ks)
             .args(["describe", "renew/key", "--json"])
             .output()
             .unwrap()
@@ -346,15 +272,13 @@ fn cli_ttl_expiry_blocks_get_describe_run_http_and_profile_show() {
     .unwrap();
     assert!(desc1["expires_at"].is_string());
 
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(home, ks)
         .args(["set", "renew/key", "-k", "token", "--persist"])
         .write_stdin("v2\n")
         .assert()
         .success();
     let desc2: serde_json::Value = serde_json::from_slice(
-        &sm_cmd()
-            .env("SM_HOME", &home)
+        &sm_cmd(home, ks)
             .args(["describe", "renew/key", "--json"])
             .output()
             .unwrap()
@@ -368,100 +292,68 @@ fn cli_ttl_expiry_blocks_get_describe_run_http_and_profile_show() {
 fn cli_two_machine_local_scope_isolation_via_hub() {
     let dir = tempdir().unwrap();
     let password = "scope-isolation-pass-2026";
-
-    let token_file = dir.path().join("hub.token");
-    sm_cmd()
-        .args(["hub", "keygen", token_file.to_str().unwrap()])
-        .assert()
-        .success();
-    let hub_token = std::fs::read_to_string(&token_file)
-        .unwrap()
-        .trim()
-        .to_string();
-
-    let hub_port = reserve_free_port();
-    let hub_addr = format!("127.0.0.1:{hub_port}");
-    let hub_url = format!("smhub://{hub_addr}");
-    let hub_data = dir.path().join("hub-data");
-    let _hub = ChildGuard::new(
-        Command::new(sm_bin())
-            .args([
-                "hub",
-                "run",
-                "--listen",
-                &hub_addr,
-                "--data-dir",
-                hub_data.to_str().unwrap(),
-                "--token-file",
-                token_file.to_str().unwrap(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn hub"),
-    );
-    wait_tcp_ready(&hub_addr, Duration::from_secs(5));
+    let hub = TestHub::start(dir.path(), "hub", password);
 
     let home_a = dir.path().join("node-a");
+    let ks_a = dir.path().join("ks-a");
     let home_b = dir.path().join("node-b");
-    let _daemon_a = DaemonGuard::new(&home_a);
-    let _daemon_b = DaemonGuard::new(&home_b);
+    let ks_b = dir.path().join("ks-b");
+    let _daemon_a = DaemonGuard::new(&home_a, &ks_a);
+    let _daemon_b = DaemonGuard::new(&home_b, &ks_b);
 
-    // Initialize node A and configure Hub.
-    sm_cmd()
+    // Initialize node A with Hub sharded root anchor.
+    let mut init_child = Command::new(sm_bin())
         .env("SM_HOME", &home_a)
-        .env("SM_PASSWORD", password)
-        .args(["init"])
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .env("SM_PASSWORD", password)
-        .args(["unlock"])
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .args(["machine", "init", "node-a", "--hub"])
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .args(["set", "hub/token", "-k", "token", "--local"])
-        .write_stdin(format!("{hub_token}\n"))
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+        .env("SM_DEVICE_KEYSTORE_DIR", &ks_a)
         .args([
-            "sync",
-            "config",
-            "hub",
-            "--enable",
-            "--url",
-            &hub_url,
-            "--token-secret",
-            "hub/token",
+            "init",
+            "--name",
+            "node-a",
+            "--hub",
+            &hub.url,
+            "--hub-token-file",
+            hub.token_file.to_str().unwrap(),
+            "--password-stdin",
         ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sm init");
+    init_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{password}\n").as_bytes())
+        .unwrap();
+    let init_out = init_child.wait_with_output().unwrap();
+    assert!(
+        init_out.status.success(),
+        "sm init failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&init_out.stdout),
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let recovery_key = extract_recovery_key(&String::from_utf8_lossy(&init_out.stdout));
+
+    sm_cmd(&home_a, &ks_a)
+        .args(["daemon", "start"])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    wait_socket(&home_a.join("runtime/smd.sock"), Duration::from_secs(8));
+    wait_daemon_unlocked(&home_a, &ks_a, Duration::from_secs(8));
+    sm_cmd(&home_a, &ks_a)
         .args(["sync", "config", "auto", "off"])
         .assert()
         .success();
 
-    // Export join package and onboard node B.
+    // Export join package (seals hub_token inside encrypted bootstrap) and onboard node B via PTY.
     let key_file = dir.path().join("join.key");
     let join_pkg = dir.path().join("join.smpkg");
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    sm_cmd(&home_a, &ks_a)
         .args(["migrate", "keygen", key_file.to_str().unwrap()])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    sm_cmd(&home_a, &ks_a)
         .args([
             "machine",
             "export",
@@ -471,9 +363,10 @@ fn cli_two_machine_local_scope_isolation_via_hub() {
         ])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_b)
-        .args([
+    let join_out = run_sm_in_pty(
+        &home_b,
+        &ks_b,
+        &[
             "machine",
             "join",
             "node-b",
@@ -481,53 +374,46 @@ fn cli_two_machine_local_scope_isolation_via_hub() {
             "--hub",
             "-k",
             key_file.to_str().unwrap(),
-        ])
+        ],
+        &[password, &recovery_key],
+    );
+    assert!(
+        join_out.status.success(),
+        "machine join failed: stdout={} stderr={}",
+        join_out.stdout,
+        join_out.stderr
+    );
+    sm_cmd(&home_b, &ks_b)
+        .args(["daemon", "start"])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_b)
-        .env("SM_PASSWORD", password)
-        .args(["unlock"])
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_b)
-        .args(["set", "hub/token", "-k", "token", "--local"])
-        .write_stdin(format!("{hub_token}\n"))
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_b)
-        .args([
-            "sync",
-            "config",
-            "hub",
-            "--enable",
-            "--url",
-            &hub_url,
-            "--token-secret",
-            "hub/token",
-        ])
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_b)
+    wait_socket(&home_b.join("runtime/smd.sock"), Duration::from_secs(8));
+    wait_daemon_unlocked(&home_b, &ks_b, Duration::from_secs(8));
+    sm_cmd(&home_b, &ks_b)
         .args(["sync", "config", "auto", "off"])
         .assert()
         .success();
 
-    wait_hub_online(&home_a, &["node-a", "node-b"], Duration::from_secs(10));
-    wait_hub_online(&home_b, &["node-a", "node-b"], Duration::from_secs(10));
+    wait_hub_online(
+        &home_a,
+        &ks_a,
+        &["node-a", "node-b"],
+        Duration::from_secs(10),
+    );
+    wait_hub_online(
+        &home_b,
+        &ks_b,
+        &["node-a", "node-b"],
+        Duration::from_secs(10),
+    );
 
     // Node A creates a local-only secret & profile, plus a synced secret.
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    sm_cmd(&home_a, &ks_a)
         .args(["set", "only/a", "-k", "token", "--local"])
         .write_stdin("a-local-value\n")
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    sm_cmd(&home_a, &ks_a)
         .args([
             "profile",
             "set",
@@ -540,55 +426,37 @@ fn cli_two_machine_local_scope_isolation_via_hub() {
         ])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
+    sm_cmd(&home_a, &ks_a)
         .args(["set", "shared/sync", "-k", "token", "--sync"])
         .write_stdin("shared-sync-value\n")
         .assert()
         .success();
 
     // Sync A -> Hub -> B.
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .args(["sync"])
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_b)
-        .args(["sync"])
-        .assert()
-        .success();
+    sm_cmd(&home_a, &ks_a).args(["sync"]).assert().success();
+    sm_cmd(&home_b, &ks_b).args(["sync"]).assert().success();
 
-    let got_shared = String::from_utf8(
-        sm_cmd()
-            .env("SM_HOME", &home_b)
-            .args(["get", "shared/sync"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
-    assert_eq!(got_shared.trim(), "shared-sync-value");
-    sm_cmd()
-        .env("SM_HOME", &home_b)
-        .args(["get", "only/a"])
-        .assert()
-        .failure();
-    sm_cmd()
-        .env("SM_HOME", &home_b)
+    let got_shared = run_sm_in_pty(&home_b, &ks_b, &["get", "shared/sync"], &[password]);
+    assert!(
+        got_shared.status.success(),
+        "get shared/sync failed: {}",
+        got_shared.stderr
+    );
+    assert_eq!(got_shared.clean_output().trim(), "shared-sync-value");
+    let denied_only_a = run_sm_in_pty(&home_b, &ks_b, &["get", "only/a"], &[password]);
+    assert!(!denied_only_a.status.success());
+    sm_cmd(&home_b, &ks_b)
         .args(["profile", "show", "local-prof"])
         .assert()
         .failure();
 
     // Node B creates synced items with the SAME names, syncs to Hub -> A.
-    sm_cmd()
-        .env("SM_HOME", &home_b)
+    sm_cmd(&home_b, &ks_b)
         .args(["set", "only/a", "-k", "token", "--sync"])
         .write_stdin("b-sync-overwrite\n")
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_b)
+    sm_cmd(&home_b, &ks_b)
         .args([
             "profile",
             "set",
@@ -601,34 +469,15 @@ fn cli_two_machine_local_scope_isolation_via_hub() {
         ])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_b)
-        .args(["sync"])
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .args(["sync"])
-        .assert()
-        .success();
+    sm_cmd(&home_b, &ks_b).args(["sync"]).assert().success();
+    sm_cmd(&home_a, &ks_a).args(["sync"]).assert().success();
 
     // Node A's local items must NOT be overwritten.
-    assert_eq!(
-        String::from_utf8(
-            sm_cmd()
-                .env("SM_HOME", &home_a)
-                .args(["get", "only/a"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap()
-        .trim(),
-        "a-local-value"
-    );
+    let got_a = run_sm_in_pty(&home_a, &ks_a, &["get", "only/a"], &[password]);
+    assert!(got_a.status.success());
+    assert_eq!(got_a.clean_output().trim(), "a-local-value");
     let prof_a: serde_json::Value = serde_json::from_slice(
-        &sm_cmd()
-            .env("SM_HOME", &home_a)
+        &sm_cmd(&home_a, &ks_a)
             .args(["profile", "show", "local-prof", "--json"])
             .output()
             .unwrap()
@@ -638,44 +487,23 @@ fn cli_two_machine_local_scope_isolation_via_hub() {
     assert_eq!(prof_a["data"]["side"], "a-local");
 
     // Node B deletes both same-name synced items (emitting tombstones) and syncs to Hub -> A.
-    sm_cmd()
-        .env("SM_HOME", &home_b)
+    sm_cmd(&home_b, &ks_b)
         .args(["rm", "only/a", "-y"])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_b)
+    sm_cmd(&home_b, &ks_b)
         .args(["profile", "rm", "local-prof", "-y"])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home_b)
-        .args(["sync"])
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home_a)
-        .args(["sync"])
-        .assert()
-        .success();
+    sm_cmd(&home_b, &ks_b).args(["sync"]).assert().success();
+    sm_cmd(&home_a, &ks_a).args(["sync"]).assert().success();
 
     // Node A's local items must survive B's tombstones untouched.
-    assert_eq!(
-        String::from_utf8(
-            sm_cmd()
-                .env("SM_HOME", &home_a)
-                .args(["get", "only/a"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap()
-        .trim(),
-        "a-local-value"
-    );
+    let got_a_after = run_sm_in_pty(&home_a, &ks_a, &["get", "only/a"], &[password]);
+    assert!(got_a_after.status.success());
+    assert_eq!(got_a_after.clean_output().trim(), "a-local-value");
     let prof_a_after: serde_json::Value = serde_json::from_slice(
-        &sm_cmd()
-            .env("SM_HOME", &home_a)
+        &sm_cmd(&home_a, &ks_a)
             .args(["profile", "show", "local-prof", "--json"])
             .output()
             .unwrap()

@@ -13,6 +13,7 @@ pub enum ErrorCode {
     InvalidInput,
     Io,
     Crypto,
+    PolicyDenied,
     Internal,
     MigrationKeyInvalid,
     MigrationKeyRequired,
@@ -37,6 +38,7 @@ impl ErrorCode {
             Self::InvalidInput => "invalid_input",
             Self::Io => "io",
             Self::Crypto => "crypto",
+            Self::PolicyDenied => "policy_denied",
             Self::Internal => "internal",
             Self::MigrationKeyInvalid => "migration_key_invalid",
             Self::MigrationKeyRequired => "migration_key_required",
@@ -72,6 +74,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("crypto error: {0}")]
     Crypto(String),
+    #[error("policy denied: {0}")]
+    PolicyDenied(String),
     #[error("internal error: {0}")]
     Internal(String),
     #[error("migration key is invalid")]
@@ -107,6 +111,7 @@ impl Error {
             Self::InvalidInput(_) => ErrorCode::InvalidInput,
             Self::Io(_) => ErrorCode::Io,
             Self::Crypto(_) => ErrorCode::Crypto,
+            Self::PolicyDenied(_) => ErrorCode::PolicyDenied,
             Self::Internal(_) | Self::Other(_) => ErrorCode::Internal,
             Self::MigrationKeyInvalid => ErrorCode::MigrationKeyInvalid,
             Self::MigrationKeyRequired => ErrorCode::MigrationKeyRequired,

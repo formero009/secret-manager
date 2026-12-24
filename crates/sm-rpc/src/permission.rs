@@ -65,10 +65,12 @@ pub fn allowed(principal: Principal, method: Method) -> bool {
         | Method::SyncRun
         | Method::SyncStatus
         | Method::HubOnline => true,
-        Method::SessionUnlock | Method::SessionLock => principal == Principal::Human,
-        Method::SecretGet | Method::SecretSet | Method::SecretDelete => {
+        Method::SessionUnlock | Method::SessionOfflineUnlock | Method::SessionLock => {
             principal == Principal::Human
         }
+        // Plaintext secret retrieval over daemon RPC is unconditionally disabled.
+        Method::SecretGet => false,
+        Method::SecretSet | Method::SecretDelete => principal == Principal::Human,
         Method::ProfileSet | Method::ProfileClone | Method::ProfileDelete => {
             principal == Principal::Human
         }
@@ -102,9 +104,11 @@ mod tests {
     #[test]
     fn agent_cannot_get_or_mutate() {
         assert!(!allowed(Principal::Agent, Method::SecretGet));
+        assert!(!allowed(Principal::Human, Method::SecretGet));
         assert!(!allowed(Principal::Agent, Method::SecretSet));
         assert!(!allowed(Principal::Agent, Method::SecretDelete));
         assert!(!allowed(Principal::Agent, Method::SessionUnlock));
+        assert!(!allowed(Principal::Agent, Method::SessionOfflineUnlock));
         assert!(!allowed(Principal::Agent, Method::SessionLock));
         assert!(!allowed(Principal::Agent, Method::ProfileSet));
         assert!(!allowed(Principal::Agent, Method::ProfileClone));
@@ -145,11 +149,11 @@ mod tests {
     fn human_full_access() {
         for m in [
             Method::SessionUnlock,
+            Method::SessionOfflineUnlock,
             Method::SessionLock,
             Method::SessionStatus,
             Method::SecretList,
             Method::SecretDescribe,
-            Method::SecretGet,
             Method::SecretSet,
             Method::SecretDelete,
             Method::ProfileList,
@@ -185,6 +189,8 @@ mod tests {
     #[test]
     fn check_returns_permission_denied() {
         let err = check(Principal::Agent, Method::SecretGet).unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::PermissionDenied);
+        let err = check(Principal::Human, Method::SecretGet).unwrap_err();
         assert_eq!(err.code, RpcErrorCode::PermissionDenied);
         let err = check(Principal::Agent, Method::ProfileSet).unwrap_err();
         assert_eq!(err.code, RpcErrorCode::PermissionDenied);

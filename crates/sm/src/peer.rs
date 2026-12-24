@@ -724,56 +724,65 @@ pub fn handle_sync_exchange_local(
 
 // --- Initiator-side Hub PeerClient ---
 
-/// Resolve Hub client URL, authenticated token from unlocked vault, and local cluster identity.
+/// Resolve Hub client URL, authenticated token from `device_capsule.json -> online_slot`
+/// (never requiring the vault master key, avoiding bootstrap deadlocks), and local cluster identity.
 ///
 /// Returns `Ok(None)` when `sync.json` has `hub.enabled == false`.
-/// Returns `Err(RpcError::locked())` when `hub.enabled == true` but vault is locked.
 pub fn resolve_hub_client_context(
     paths: &SmPaths,
-    vault: &Vault,
+    _vault: &Vault,
 ) -> Result<Option<HubClientContext>, RpcError> {
     let sync_cfg = SyncConfig::load(paths).map_err(|e| RpcError::from_core(&e))?;
     if !sync_cfg.hub.enabled {
         return Ok(None);
     }
+    let local_identity = LocalMachineIdentity::load(paths).map_err(|e| match e {
+        sm_core::Error::NotFound(_) => RpcError::new(
+            RpcErrorCode::NotInitialized,
+            "local machine identity not initialized; run `sm init` first",
+        ),
+        other => RpcError::from_core(&other),
+    })?;
+    let capsule = sm_core::DeviceCapsule::load(paths).map_err(|e| {
+        RpcError::new(
+            RpcErrorCode::Locked,
+            format!("device_capsule.json unavailable for hub auth: {e}"),
+        )
+    })?;
+    let k_keychain = sm_core::DeviceKeystore::get(&capsule.machine_id).map_err(|e| {
+        RpcError::new(
+            RpcErrorCode::Locked,
+            format!("device key unavailable in local keystore: {e}"),
+        )
+    })?;
+    let online = capsule.unlock_online(&k_keychain).map_err(|e| {
+        RpcError::new(
+            RpcErrorCode::Locked,
+            format!("failed to decrypt device_capsule online_slot: {e}"),
+        )
+    })?;
     let hub_url = sync_cfg
         .hub
         .url
         .as_deref()
+        .or(online.hub_url.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            RpcError::invalid_params("hub backend enabled but sync.json hub.url is empty")
-        })?
+        .ok_or_else(|| RpcError::invalid_params("hub backend enabled but hub.url is empty"))?
         .to_string();
-    let token_secret = sync_cfg
-        .hub
-        .auth_token_secret
+    let token_raw = online
+        .hub_token
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            RpcError::invalid_params(
-                "hub backend enabled but sync.json hub.auth_token_secret is not configured",
+            RpcError::new(
+                RpcErrorCode::Locked,
+                "hub_token missing in device_capsule online_slot",
             )
         })?;
-    let local_identity = LocalMachineIdentity::load(paths).map_err(|e| match e {
-        sm_core::Error::NotFound(_) => RpcError::new(
-            RpcErrorCode::NotInitialized,
-            "local machine identity not initialized; run `sm machine init` or `sm machine join-init` first",
-        ),
-        other => RpcError::from_core(&other),
-    })?;
-    if !vault.is_unlocked() {
-        return Err(RpcError::locked());
-    }
-    let payload = vault
-        .get(token_secret)
-        .map_err(|e| RpcError::from_core(&e))?;
-    let hub_token = HubAuthToken::parse(payload.value()).map_err(|e| {
-        RpcError::invalid_params(format!(
-            "secret '{token_secret}' is not a valid smhub1_ hub auth token: {e}"
-        ))
+    let hub_token = HubAuthToken::parse(token_raw).map_err(|e| {
+        RpcError::invalid_params(format!("invalid smhub1_ hub auth token in capsule: {e}"))
     })?;
     Ok(Some(HubClientContext {
         hub_url,
@@ -787,6 +796,7 @@ pub fn map_hub_error(err: anyhow::Error) -> RpcError {
     if let Some(hub_err) = err.downcast_ref::<crate::hub::HubClientError>() {
         return match hub_err {
             crate::hub::HubClientError::AuthFailed(m) => RpcError::sync_auth_failed(m.clone()),
+            crate::hub::HubClientError::MachineRevoked(m) => RpcError::permission_denied(m.clone()),
             crate::hub::HubClientError::TargetOffline(m)
             | crate::hub::HubClientError::RelayTimeout(m) => RpcError::peer_unreachable(m.clone()),
             crate::hub::HubClientError::PayloadTooLarge(m) => RpcError::policy_denied(m.clone()),
@@ -1285,6 +1295,8 @@ mod tests {
         let dir_a = tempdir().unwrap();
         let dir_b = tempdir().unwrap();
         let dir_c = tempdir().unwrap();
+        let ks_dir = tempdir().unwrap();
+        std::env::set_var(sm_core::DEVICE_KEYSTORE_ENV, ks_dir.path());
         let pkg_dir = tempdir().unwrap();
         let paths_a = SmPaths::from_root(dir_a.path().join("home-a"));
         let paths_b = SmPaths::from_root(dir_b.path().join("home-b"));
@@ -1292,14 +1304,15 @@ mod tests {
 
         let vault_a = Vault::new(paths_a.clone());
         let vault_c = Vault::new(paths_c.clone());
-        vault_a.init("pass-shared").unwrap();
-        vault_c.init("pass-c").unwrap();
-
-        let id_a = LocalMachineIdentity::init_cluster(&paths_a, "node-a").unwrap();
-        let rec_a = id_a.to_machine_record(None, false).unwrap();
-        sm_core::MachineStore::new(paths_a.clone())
-            .upsert(rec_a)
+        let out_a = vault_a
+            .init_sharded("pass-shared", "node-a", None, None)
             .unwrap();
+        let mk_a = out_a.master_key.clone();
+        let _out_c = vault_c
+            .init_sharded("pass-c", "rogue-c", None, None)
+            .unwrap();
+
+        let id_a = LocalMachineIdentity::load(&paths_a).unwrap();
 
         // Onboard node-b from node-a's single-file join package so both share the
         // same vault master key lineage and cluster_key.
@@ -1317,10 +1330,10 @@ mod tests {
                 .unwrap();
 
         let vault_b = Vault::new(paths_b.clone());
-        vault_b.unlock("pass-shared").unwrap();
 
         vault_a
-            .set_with_description(
+            .set_with_description_and_master(
+                &mk_a,
                 "api/from-a",
                 SecretKind::Token,
                 "secret-a".into(),
@@ -1328,7 +1341,8 @@ mod tests {
             )
             .unwrap();
         vault_b
-            .set_with_description(
+            .set_with_description_and_master(
+                &mk_a,
                 "api/from-b",
                 SecretKind::Token,
                 "secret-b".into(),
@@ -1336,13 +1350,11 @@ mod tests {
             )
             .unwrap();
 
-        // Lock both vaults to prove sync_exchange works with zero decryption.
-        vault_a.lock().unwrap();
-        vault_b.lock().unwrap();
-        assert!(!vault_a.is_unlocked());
-        assert!(!vault_b.is_unlocked());
+        // Sync exchange works with zero disk session file and zero decryption.
+        assert!(!paths_a.session_file().exists());
+        assert!(!paths_b.session_file().exists());
 
-        let id_c = LocalMachineIdentity::init_cluster(&paths_c, "rogue-c").unwrap();
+        let id_c = LocalMachineIdentity::load(&paths_c).unwrap();
 
         // Rogue node C with different cluster_key is rejected by B without mutating B.
         let bundle_c = export_sync_bundle(&paths_c).unwrap();

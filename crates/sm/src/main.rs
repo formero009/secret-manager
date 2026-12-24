@@ -10,6 +10,7 @@ mod migration_cli;
 mod peer;
 mod platform;
 mod rpc_client;
+mod tty_prompt;
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -18,21 +19,23 @@ use std::process::ExitCode;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use sm_core::platform::private_fs;
 use sm_core::{
-    audit_tail, convert_legacy_v1, decode_cluster_key, export_join_package, export_package,
-    format_ttl_remaining, format_ttl_remaining_rfc3339, generate_cluster_key, import_join_package,
-    import_package, resolve_expires_at_patch, Error, ExportOptions, HubAuthToken, JumpHop,
-    LocalMachineIdentity, MachineStore, Profile, ProfileAuth, SecretKind, SmPaths, SyncConfig,
-    SyncScope, Vault, WorkspaceMode, WorkspaceStore,
+    audit_tail, convert_legacy_v1, decode_cluster_key, derive_cluster_id,
+    export_join_package_with_hub_token, export_package, format_ttl_remaining,
+    format_ttl_remaining_rfc3339, generate_cluster_key, import_join_package_with_hub_token,
+    import_package, split_master_key, CapsuleCreateParams, DeviceCapsule, DeviceKeystore, Error,
+    ExportOptions, HubAuthToken, JumpHop, LocalBackoff, LocalMachineIdentity, MachineStore,
+    MasterKey, MasterWrap, Policy, Profile, ProfileAuth, RecoveryKey, SecretKind, SmPaths,
+    SyncConfig, SyncScope, Vault, WorkspaceMode, WorkspaceStore,
 };
 use sm_rpc::{
     HubOnlineResult, MachineDeleteParams, MachineInitParams, MachineInitResult, MachineListResult,
-    MachineSetParams, MachineSetResult, NameParams, OkResult, Principal, ProfileCloneParams,
-    ProfileGetResult, ProfileListResult, ProfileSetParams, ProfileSetResult, SecretDescribeResult,
-    SecretEnvBinding, SecretGetResult, SecretListResult, SecretSetParams, SecretSetResult,
+    MachineSetParams, MachineSetResult, NameParams, OfflineUnlockParams, OkResult, Principal,
+    ProfileCloneParams, ProfileGetResult, ProfileListResult, ProfileSetParams, ProfileSetResult,
+    SecretDescribeResult, SecretEnvBinding, SecretListResult, SecretSetParams, SecretSetResult,
     SessionStatusResult, SyncRunParams, SyncRunResult, SyncStatusResult, TransferDirection,
-    UnlockParams, UseHttpParams, UseHttpResult, UseRunParams, UseRunResult, UseSshAuth,
-    UseSshParams, UseSshResult, UseTransferParams, UseTransferResult, WorkspaceAddParams,
-    WorkspaceAddResult, WorkspaceListParams, WorkspaceListResult, WorkspaceRemoveParams,
+    UseHttpParams, UseHttpResult, UseRunParams, UseRunResult, UseSshAuth, UseSshParams,
+    UseSshResult, UseTransferParams, UseTransferResult, WorkspaceAddParams, WorkspaceAddResult,
+    WorkspaceListParams, WorkspaceListResult, WorkspaceRemoveParams,
 };
 use zeroize::Zeroizing;
 
@@ -50,20 +53,59 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Initialize a new vault under $SM_HOME or ~/.sm
+    /// Initialize a new sharded vault under $SM_HOME or ~/.sm
     Init {
-        /// Read vault password from stdin (first line)
+        /// Human-friendly name for this machine (defaults to sanitized hostname)
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional zero-trust Hub URL (e.g. smhub://127.0.0.1:8443)
+        #[arg(long)]
+        hub: Option<String>,
+        /// Path to private 0600 Hub auth token file (required when --hub is set)
+        #[arg(long = "hub-token-file", short = 'k')]
+        hub_token_file: Option<PathBuf>,
+        /// Read root password from stdin (first line; allowed ONLY for `init`)
         #[arg(long)]
         password_stdin: bool,
     },
-    /// Unlock vault with password or recovery key
-    Unlock {
-        /// Read vault password or recovery key from stdin (first line)
-        #[arg(long)]
-        password_stdin: bool,
+    /// Resume online Hub unlock (offline emergency access requires `sm offline-unlock`)
+    Unlock,
+    /// Temporarily unlock the daemon in memory for offline emergency access (requires TTY)
+    OfflineUnlock {
+        /// Duration (default 1h, max 24h; e.g. 30s, 15m, 2h)
+        #[arg(
+            long = "ttl",
+            value_name = "DURATION",
+            default_value = "1h",
+            value_parser = parse_duration_ms
+        )]
+        ttl_ms: u64,
     },
-    /// Lock vault (clear session)
+    /// Lock vault (zeroize in-memory keys in daemon and stop Hub tunnel)
     Lock,
+    /// Recover vault onto a brand-new machine using root password + RecoveryKey (requires TTY)
+    DisasterRecover {
+        /// Path to vault/ backup directory, $SM_HOME backup directory, or .smpkg v2 archive
+        #[arg(long)]
+        backup: PathBuf,
+        /// Human-friendly name for this recovered machine
+        #[arg(long)]
+        name: String,
+        /// Private 0600 migration key file (required when --backup is a .smpkg archive)
+        #[arg(long = "key-file", short = 'k')]
+        key_file: Option<PathBuf>,
+        /// Optional new Hub URL to re-register S_hub on
+        #[arg(long)]
+        hub: Option<String>,
+        /// Path to private 0600 Hub auth token file (required when --hub is set)
+        #[arg(long = "hub-token-file")]
+        hub_token_file: Option<PathBuf>,
+    },
+    /// Inspect or update signed vault policy (mutations require TTY root password)
+    Policy {
+        #[command(subcommand)]
+        cmd: PolicyCmd,
+    },
     /// Show vault status
     Status {
         #[arg(long)]
@@ -776,11 +818,65 @@ enum SyncCmd {
 }
 
 #[derive(Subcommand, Debug)]
+enum PolicyCmd {
+    /// Display current vault policy (read-only)
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Allow a binary for `sm run` (requires TTY root password and re-signs policy.sig)
+    AllowRun {
+        binary: String,
+        #[arg(long)]
+        agent: bool,
+    },
+    /// Remove a binary from `sm run` allowlist (requires TTY root password and re-signs policy.sig)
+    DenyRun {
+        binary: String,
+        #[arg(long)]
+        agent: bool,
+    },
+    /// Allow a host for `sm http` (requires TTY root password and re-signs policy.sig)
+    AllowHost {
+        host: String,
+        #[arg(long)]
+        agent: bool,
+    },
+    /// Remove a host from `sm http` allowlist (requires TTY root password and re-signs policy.sig)
+    DenyHost {
+        host: String,
+        #[arg(long)]
+        agent: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum HubCmd {
     /// Generate a 0600 smhub1_ authentication token file (never overwrites)
     Keygen {
         /// Destination token file path
         token_file: PathBuf,
+    },
+    /// Initialize Hub root trust anchor (hub_state.json + 0600 token file)
+    Init {
+        /// Directory for Hub state and opaque encrypted sync bundles
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// Optional path to private 0600 Hub auth token file (defaults to <data_dir>/hub.token)
+        #[arg(short = 'k', long = "token-file")]
+        token_file: Option<PathBuf>,
+        /// Read root password from stdin (first line; allowed ONLY for `hub init`)
+        #[arg(long)]
+        root_password_stdin: bool,
+    },
+    /// Rebuild/bind this cluster's S_hub share on a freshly initialized Hub (requires TTY)
+    Rebuild {
+        /// New Hub URL (e.g. smhub://127.0.0.1:8443)
+        #[arg(long)]
+        hub: String,
+        /// Path to private 0600 Hub auth token file for the new Hub
+        #[arg(long = "hub-token-file", short = 'k')]
+        hub_token_file: PathBuf,
     },
     /// Run the zero-trust central Hub server in foreground
     Run {
@@ -1001,19 +1097,41 @@ fn run() -> anyhow::Result<()> {
         Commands::Completions { .. } => unreachable!(),
         Commands::Daemon { cmd } => return run_daemon_cmd(paths, cmd),
         Commands::Mcp => return run_mcp(paths),
-        Commands::Init { password_stdin } => {
-            let password = resolve_vault_password(password_stdin, "New vault password: ", true)?;
-            let vault = Vault::new(paths.clone());
-            let recovery = vault.init(&password)?;
-            auth_tokens::ensure_tokens(&paths)?;
-            println!("Vault initialized at {}", vault.paths().root().display());
-            println!();
-            println!("=== RECOVERY KEY (save offline; shown only once) ===");
-            println!("{recovery}");
-            println!("====================================================");
-            println!();
-            println!("Vault is unlocked for this session.");
-            return Ok(());
+        Commands::Init {
+            name,
+            hub,
+            hub_token_file,
+            password_stdin,
+        } => {
+            return run_init(paths, name, hub, hub_token_file.as_deref(), password_stdin);
+        }
+        Commands::Get(SecretGetArgs { name })
+        | Commands::Secret {
+            cmd: SecretCmd::Get(SecretGetArgs { name }),
+        } => {
+            return run_get_interactive(&paths, &name);
+        }
+        Commands::OfflineUnlock { ttl_ms } => {
+            return run_offline_unlock(&paths, ttl_ms);
+        }
+        Commands::DisasterRecover {
+            backup,
+            name,
+            key_file,
+            hub,
+            hub_token_file,
+        } => {
+            return run_disaster_recover(
+                &paths,
+                &backup,
+                &name,
+                key_file.as_deref(),
+                hub.as_deref(),
+                hub_token_file.as_deref(),
+            );
+        }
+        Commands::Policy { cmd } => {
+            return run_policy_cmd(&paths, cmd);
         }
         Commands::Migrate { cmd } => return run_migrate(paths, cmd),
         Commands::Passwd { password_stdin } => return run_passwd(paths, password_stdin),
@@ -1067,6 +1185,25 @@ fn run() -> anyhow::Result<()> {
             cmd: HubCmd::Keygen { token_file },
         } => {
             return run_hub_keygen(&token_file);
+        }
+        Commands::Hub {
+            cmd:
+                HubCmd::Init {
+                    data_dir,
+                    token_file,
+                    root_password_stdin,
+                },
+        } => {
+            return run_hub_init(&data_dir, token_file.as_deref(), root_password_stdin);
+        }
+        Commands::Hub {
+            cmd:
+                HubCmd::Rebuild {
+                    hub,
+                    hub_token_file,
+                },
+        } => {
+            return run_hub_rebuild(&paths, &hub, &hub_token_file);
         }
         Commands::Hub {
             cmd:
@@ -1164,10 +1301,610 @@ fn print_migration_warnings(warnings: &[sm_core::MigrationWarning]) {
     }
 }
 
-fn run_passwd(paths: SmPaths, password_stdin: bool) -> anyhow::Result<()> {
+fn default_machine_name() -> String {
+    let raw = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .unwrap_or_else(|| "local".into());
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim_matches(['-', '_', '.']);
+    if trimmed.is_empty() {
+        "local".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn run_init(
+    paths: SmPaths,
+    name: Option<String>,
+    hub_url: Option<String>,
+    hub_token_file: Option<&Path>,
+    password_stdin: bool,
+) -> anyhow::Result<()> {
+    let machine_name = name.unwrap_or_else(default_machine_name);
+    let trimmed_hub_url = hub_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let hub_token = if let Some(ref url) = trimmed_hub_url {
+        let Some(token_path) = hub_token_file else {
+            anyhow::bail!(Error::InvalidInput(
+                "--hub-token-file <0600-path> is required when --hub is specified".into()
+            ));
+        };
+        let _ = hub::parse_hub_addr(url)?;
+        Some(HubAuthToken::read_from_file(token_path)?)
+    } else {
+        None
+    };
+
+    let password = Zeroizing::new(resolve_vault_password(
+        password_stdin,
+        "Root password: ",
+        true,
+    )?);
+
+    let vault = Vault::new(paths.clone());
+    if paths.has_core_files() {
+        anyhow::bail!(Error::AlreadyInitialized);
+    }
+
+    let master = MasterKey::generate();
+    let (s_hub, _s_device_vault) = split_master_key(&master);
+    let recovery = RecoveryKey::generate();
+    let identity = LocalMachineIdentity::new_cluster(&machine_name)?;
+
+    // When binding to a Hub during init, register S_hub and verify root password BEFORE publishing local files.
+    let hub_token_str =
+        if let (Some(url), Some(tok)) = (trimmed_hub_url.as_deref(), hub_token.as_ref()) {
+            let cluster_key = identity.cluster_key_bytes()?;
+            let cluster_id = derive_cluster_id(&cluster_key);
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(hub::hub_register_cluster_share(
+                url,
+                tok,
+                &identity.machine_id,
+                &cluster_id,
+                &password,
+                &s_hub,
+            ))?;
+            Some(tok.to_token_string())
+        } else {
+            None
+        };
+
+    let outcome = vault.init_sharded_with_precomputed(
+        master,
+        *s_hub,
+        recovery,
+        identity,
+        &password,
+        trimmed_hub_url.as_deref(),
+        hub_token_str.as_deref().map(String::as_str),
+    )?;
+    auth_tokens::ensure_tokens(&paths)?;
+
+    println!("Vault initialized at {}", vault.paths().root().display());
+    println!(
+        "Machine: {} (id={})",
+        outcome.machine_name, outcome.machine_id
+    );
+    if let Some(url) = trimmed_hub_url {
+        println!("Hub trust anchor registered at {url}");
+    } else {
+        println!("Local mode initialized (bind to a Hub later with `sm hub rebuild`).");
+    }
+    println!();
+    println!("=== RECOVERY KEY (save offline; shown only once) ===");
+    println!("{}", outcome.recovery_key);
+    println!("====================================================");
+    println!();
+    println!("No plaintext session file was written to disk.");
+    Ok(())
+}
+
+/// Verify root password against Hub (when enabled & reachable) for authoritative
+/// server-side rate-limiting; fall back to local backoff if Hub is unreachable.
+/// Then decrypt `device_capsule.json -> emergency_slot` using BOTH `root_password`
+/// and local keystore `K_keychain`.
+fn open_emergency_capsule_verified(
+    paths: &SmPaths,
+    root_password: &str,
+) -> anyhow::Result<(
+    sm_core::EmergencySlotPayload,
+    DeviceCapsule,
+    Zeroizing<[u8; 32]>,
+)> {
+    let capsule = DeviceCapsule::load(paths)?;
+    let k_keychain = DeviceKeystore::get(&capsule.machine_id)?;
+
+    let mut verified_online = false;
+    if let Ok(sync_cfg) = SyncConfig::load(paths) {
+        if sync_cfg.hub.enabled {
+            if let Ok(online) = capsule.unlock_online(&k_keychain) {
+                let hub_url = sync_cfg
+                    .hub
+                    .url
+                    .as_deref()
+                    .or(online.hub_url.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let token_opt = online
+                    .hub_token
+                    .as_deref()
+                    .and_then(|s| HubAuthToken::parse(s.trim()).ok());
+                if let (Some(url), Some(tok)) = (hub_url, token_opt) {
+                    if let Ok(identity) = LocalMachineIdentity::load(paths) {
+                        if let Ok(cluster_key) = identity.cluster_key_bytes() {
+                            let cluster_id = derive_cluster_id(&cluster_key);
+                            let rt = tokio::runtime::Runtime::new()?;
+                            match rt.block_on(hub::hub_verify_root_password(
+                                url,
+                                &tok,
+                                &identity.machine_id,
+                                &cluster_id,
+                                root_password,
+                            )) {
+                                Ok(()) => {
+                                    verified_online = true;
+                                }
+                                Err(err) => {
+                                    if matches!(
+                                        err.downcast_ref::<hub::HubClientError>(),
+                                        Some(
+                                            hub::HubClientError::AuthFailed(_)
+                                                | hub::HubClientError::MachineRevoked(_)
+                                        )
+                                    ) {
+                                        let _ = LocalBackoff::record_failure(paths);
+                                        anyhow::bail!(err);
+                                    }
+                                    // Hub unreachable -> fall back to local backoff check.
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !verified_online {
+        LocalBackoff::check_allowed(paths)?;
+    }
+
+    match capsule.unlock_emergency(root_password, &k_keychain) {
+        Ok(em) => {
+            let _ = LocalBackoff::record_success(paths);
+            Ok((em, capsule, k_keychain))
+        }
+        Err(_) => {
+            let _ = LocalBackoff::record_failure(paths);
+            anyhow::bail!(Error::UnlockFailed);
+        }
+    }
+}
+
+fn run_get_interactive(paths: &SmPaths, name: &str) -> anyhow::Result<()> {
+    // Strictly require a real interactive terminal (/dev/tty); zero env/stdin backdoors.
+    let root_password = tty_prompt::prompt_root_password_tty("Root password: ")?;
+    let (em, _capsule, _k_keychain) = open_emergency_capsule_verified(paths, &root_password)?;
+    let master = em.master_key()?;
+    let vault = Vault::new(paths.clone());
+    let payload = vault.get_with_master(&master, name)?;
+    print!("{}", payload.value());
+    if io::stdout().is_terminal() {
+        println!();
+    }
+    Ok(())
+}
+
+fn run_offline_unlock(paths: &SmPaths, ttl_ms: u64) -> anyhow::Result<()> {
+    const MAX_OFFLINE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+    if ttl_ms == 0 || ttl_ms > MAX_OFFLINE_TTL_MS {
+        anyhow::bail!(Error::InvalidInput(
+            "offline unlock --ttl must be between 1ms and 24h".into()
+        ));
+    }
+    let root_password = tty_prompt::prompt_root_password_tty("Root password: ")?;
+    daemon::ensure_daemon_running(paths)?;
+    let token = auth_tokens::read_human_token(paths)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        let mut client =
+            rpc_client::RpcClient::connect(&paths.socket_path(), Principal::Human, token.as_str())
+                .await?;
+        let _: OkResult = client
+            .call(
+                "session.offline_unlock",
+                serde_json::to_value(OfflineUnlockParams {
+                    root_password: root_password.to_string(),
+                    ttl_ms,
+                })?,
+            )
+            .await?;
+        Ok::<(), anyhow::Error>(())
+    })?;
+    println!(
+        "Offline emergency session unlocked in daemon memory for {}s (auto-zeroizes on expiry or `sm lock`).",
+        ttl_ms.div_ceil(1000)
+    );
+    Ok(())
+}
+
+fn run_hub_init(
+    data_dir: &Path,
+    token_file: Option<&Path>,
+    root_password_stdin: bool,
+) -> anyhow::Result<()> {
+    let resolved_token = token_file
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.join("hub.token"));
+    let root_password = if root_password_stdin {
+        let stdin = io::stdin();
+        let mut lock = stdin.lock();
+        let s = read_line_trimmed(&mut lock)?.unwrap_or_default();
+        if s.is_empty() {
+            anyhow::bail!(Error::InvalidInput(
+                "root password from stdin must not be empty".into()
+            ));
+        }
+        Zeroizing::new(s)
+    } else {
+        tty_prompt::prompt_confirmed_root_password_tty("Hub root password: ")?
+    };
+
+    let created = hub::init_hub_state(data_dir, &resolved_token, &root_password)?;
+    println!("Hub initialized at {}", data_dir.display());
+    if created {
+        println!(
+            "Generated 0600 auth token file at {}",
+            resolved_token.display()
+        );
+    } else {
+        println!(
+            "Reused existing auth token file at {}",
+            resolved_token.display()
+        );
+    }
+    Ok(())
+}
+
+fn run_hub_rebuild(paths: &SmPaths, hub_url: &str, hub_token_file: &Path) -> anyhow::Result<()> {
+    let _ = hub::parse_hub_addr(hub_url)?;
+    let new_token = HubAuthToken::read_from_file(hub_token_file)?;
+    let root_password = tty_prompt::prompt_root_password_tty("Root password: ")?;
+    let (em, capsule, k_keychain) = open_emergency_capsule_verified(paths, &root_password)?;
+    let s_hub = em.s_hub_bytes()?;
+    let cluster_key = decode_cluster_key(&em.cluster_key)?;
+    let cluster_id = derive_cluster_id(&cluster_key);
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(hub::hub_register_cluster_share(
+        hub_url,
+        &new_token,
+        &capsule.machine_id,
+        &cluster_id,
+        &root_password,
+        &s_hub,
+    ))?;
+
+    let token_str = new_token.to_token_string();
+    let (updated_capsule, _) = capsule.with_updated_hub_binding(
+        &root_password,
+        &k_keychain,
+        Some(hub_url),
+        Some(token_str.as_str()),
+    )?;
+    updated_capsule.save(paths)?;
+
+    let mut sync_cfg = SyncConfig::load(paths)?;
+    sync_cfg.hub.enabled = true;
+    sync_cfg.hub.url = Some(hub_url.to_string());
+    sync_cfg.hub.auth_token_secret = None;
+    sync_cfg.save(paths)?;
+
+    let mach_store = MachineStore::new(paths.clone());
+    if let Ok(mut rec) = mach_store.get_by_id(&capsule.machine_id) {
+        rec.hub_enabled = true;
+        let _ = mach_store.upsert(rec);
+    }
+
+    notify_running_daemon_refresh(paths);
+    println!("Hub trust anchor rebuilt and registered at {hub_url}");
+    Ok(())
+}
+
+fn copy_dir_recursive_private(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    private_fs().ensure_private_dir(dst)?;
+    for entry in fs_err::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let meta = fs_err::symlink_metadata(&from)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let to = dst.join(entry.file_name());
+        if meta.file_type().is_dir() {
+            copy_dir_recursive_private(&from, &to)?;
+        } else if meta.file_type().is_file() {
+            let bytes = fs_err::read(&from)?;
+            private_fs().atomic_write_private(&to, &bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_disaster_recover(
+    paths: &SmPaths,
+    backup: &Path,
+    machine_name: &str,
+    key_file: Option<&Path>,
+    hub_url: Option<&str>,
+    hub_token_file: Option<&Path>,
+) -> anyhow::Result<()> {
+    if paths.has_core_files() {
+        anyhow::bail!(Error::AlreadyInitialized);
+    }
+    let hub_token = if let Some(url) = hub_url {
+        let _ = hub::parse_hub_addr(url)?;
+        let Some(token_path) = hub_token_file else {
+            anyhow::bail!(Error::InvalidInput(
+                "--hub-token-file <0600-path> is required when --hub is specified".into()
+            ));
+        };
+        Some(HubAuthToken::read_from_file(token_path)?)
+    } else {
+        None
+    };
+
+    let root_password = tty_prompt::prompt_root_password_tty("Root password: ")?;
+    let recovery_raw = tty_prompt::prompt_recovery_key_tty("Recovery key: ")?;
+    let recovery = RecoveryKey::from_base32(&recovery_raw)?;
+
+    let is_pkg = backup.is_file()
+        || backup
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("smpkg"));
+
+    if is_pkg {
+        let mig_key = migration_cli::key_for_import(key_file)?;
+        import_package(backup, paths, &mig_key)?;
+    } else {
+        let vault_src = if backup.join("vault").join("master.wrap").is_file() {
+            backup.join("vault")
+        } else if backup.join("master.wrap").is_file() {
+            backup.to_path_buf()
+        } else {
+            anyhow::bail!(Error::InvalidInput(format!(
+                "backup path '{}' does not contain master.wrap or vault/master.wrap",
+                backup.display()
+            )));
+        };
+        private_fs().ensure_private_dir(paths.root())?;
+        copy_dir_recursive_private(&vault_src, &paths.vault_dir())?;
+        private_fs().ensure_private_dir(&paths.runtime_dir())?;
+        let config_src = backup.join("config.toml");
+        if config_src.is_file() {
+            let bytes = fs_err::read(&config_src)?;
+            private_fs().atomic_write_private(&paths.config_toml(), &bytes)?;
+        } else {
+            private_fs()
+                .atomic_write_private(&paths.config_toml(), b"format_version = 2\n# sm config\n")?;
+        }
+    }
+
+    let wrap_bytes = fs_err::read(paths.master_wrap())?;
+    let wrap: MasterWrap = serde_json::from_slice(&wrap_bytes)?;
+    let disaster = wrap.unlock_disaster(&root_password, &recovery)?;
+    let master = disaster.master_key()?;
+    let s_hub = disaster.s_hub_bytes()?;
+    let cluster_key = disaster
+        .cluster_key
+        .clone()
+        .unwrap_or_else(|| generate_cluster_key().to_string());
+    let mut s_device_vault = Zeroizing::new([0u8; 32]);
+    for i in 0..32 {
+        s_device_vault[i] = master.as_bytes()[i] ^ s_hub[i];
+    }
+
+    let identity = LocalMachineIdentity::for_cluster(machine_name, &cluster_key)?;
+
+    let hub_token_str = if let (Some(url), Some(tok)) = (hub_url, hub_token.as_ref()) {
+        let ck_bytes = identity.cluster_key_bytes()?;
+        let cluster_id = derive_cluster_id(&ck_bytes);
+        let rt = tokio::runtime::Runtime::new()?;
+        rt.block_on(hub::hub_register_cluster_share(
+            url,
+            tok,
+            &identity.machine_id,
+            &cluster_id,
+            &root_password,
+            &s_hub,
+        ))?;
+        Some(tok.to_token_string())
+    } else {
+        None
+    };
+
+    let k_keychain = DeviceKeystore::generate_and_store(&identity.machine_id)?;
+    let capsule = DeviceCapsule::create(CapsuleCreateParams {
+        machine_id: &identity.machine_id,
+        master: &master,
+        s_hub: &s_hub,
+        s_device_vault: &s_device_vault,
+        cluster_key: &identity.cluster_key,
+        root_password: &root_password,
+        k_keychain: &k_keychain,
+        hub_token: hub_token_str.as_deref().map(String::as_str),
+        hub_url,
+    })?;
+    capsule.save(paths)?;
+    identity.save(paths)?;
+    let hub_enabled = hub_url.is_some();
+    let rec = identity.to_machine_record(Some("Disaster recovered".into()), hub_enabled)?;
+    MachineStore::new(paths.clone()).upsert(rec)?;
+
+    let mut sync_cfg = SyncConfig::default();
+    if let Some(url) = hub_url {
+        sync_cfg.hub.enabled = true;
+        sync_cfg.hub.url = Some(url.to_string());
+        sync_cfg.hub.auth_token_secret = None;
+    }
+    sync_cfg.save(paths)?;
+
+    // Ensure policy.sig exists and matches the recovered master key if absent (never overwrite tampered sig).
+    if !paths.policy_sig().exists() && paths.policy_json().exists() {
+        let policy_bytes = fs_err::read(paths.policy_json())?;
+        Policy::write_raw_signed(paths, &master, &policy_bytes)?;
+    }
+    auth_tokens::ensure_tokens(paths)?;
+    println!(
+        "Disaster recovery complete at {} (machine='{}', id={})",
+        paths.root().display(),
+        identity.name,
+        identity.machine_id
+    );
+    Ok(())
+}
+
+fn run_policy_cmd(paths: &SmPaths, cmd: PolicyCmd) -> anyhow::Result<()> {
+    match cmd {
+        PolicyCmd::List { json } => {
+            let policy = Policy::load(paths)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&policy)?);
+            } else {
+                println!("run.human_allow_all:       {}", policy.run.human_allow_all);
+                println!(
+                    "run.human_allowed_binaries: {:?}",
+                    policy.run.human_allowed_binaries
+                );
+                println!(
+                    "run.agent_allowed_binaries: {:?}",
+                    policy.run.agent_allowed_binaries
+                );
+                println!("http.human_allow_all:      {}", policy.http.human_allow_all);
+                println!(
+                    "http.human_allowed_hosts:  {:?}",
+                    policy.http.human_allowed_hosts
+                );
+                println!(
+                    "http.agent_allow_localhost: {}",
+                    policy.http.agent_allow_localhost
+                );
+                println!(
+                    "http.agent_allowed_hosts:  {:?}",
+                    policy.http.agent_allowed_hosts
+                );
+            }
+            Ok(())
+        }
+        PolicyCmd::AllowRun { binary, agent } => {
+            mutate_signed_policy(paths, |policy| {
+                let target = if agent {
+                    &mut policy.run.agent_allowed_binaries
+                } else {
+                    &mut policy.run.human_allowed_binaries
+                };
+                if !target.iter().any(|b| b == &binary) {
+                    target.push(binary.clone());
+                }
+            })?;
+            println!(
+                "Allowed '{}' for {} `sm run` and re-signed policy.sig",
+                binary,
+                if agent { "agent" } else { "human" }
+            );
+            Ok(())
+        }
+        PolicyCmd::DenyRun { binary, agent } => {
+            mutate_signed_policy(paths, |policy| {
+                let target = if agent {
+                    &mut policy.run.agent_allowed_binaries
+                } else {
+                    &mut policy.run.human_allowed_binaries
+                };
+                target.retain(|b| b != &binary);
+            })?;
+            println!(
+                "Removed '{}' from {} `sm run` allowlist and re-signed policy.sig",
+                binary,
+                if agent { "agent" } else { "human" }
+            );
+            Ok(())
+        }
+        PolicyCmd::AllowHost { host, agent } => {
+            mutate_signed_policy(paths, |policy| {
+                let target = if agent {
+                    &mut policy.http.agent_allowed_hosts
+                } else {
+                    &mut policy.http.human_allowed_hosts
+                };
+                if !target.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+                    target.push(host.clone());
+                }
+            })?;
+            println!(
+                "Allowed host '{}' for {} `sm http` and re-signed policy.sig",
+                host,
+                if agent { "agent" } else { "human" }
+            );
+            Ok(())
+        }
+        PolicyCmd::DenyHost { host, agent } => {
+            mutate_signed_policy(paths, |policy| {
+                let target = if agent {
+                    &mut policy.http.agent_allowed_hosts
+                } else {
+                    &mut policy.http.human_allowed_hosts
+                };
+                target.retain(|h| !h.eq_ignore_ascii_case(&host));
+            })?;
+            println!(
+                "Removed host '{}' from {} `sm http` allowlist and re-signed policy.sig",
+                host,
+                if agent { "agent" } else { "human" }
+            );
+            Ok(())
+        }
+    }
+}
+
+fn mutate_signed_policy<F>(paths: &SmPaths, mutate: F) -> anyhow::Result<()>
+where
+    F: FnOnce(&mut Policy),
+{
+    let root_password = tty_prompt::prompt_root_password_tty("Root password: ")?;
+    let (em, _capsule, _k_keychain) = open_emergency_capsule_verified(paths, &root_password)?;
+    let master = em.master_key()?;
+    // Fail closed if existing policy.json was tampered with before mutation!
+    let mut policy = Policy::load_verified(paths, &master)?;
+    mutate(&mut policy);
+    Policy::write_signed(paths, &master, &policy)?;
+    Ok(())
+}
+
+fn run_passwd(paths: SmPaths, _password_stdin: bool) -> anyhow::Result<()> {
+    let current = tty_prompt::prompt_root_password_tty("Current root password: ")?;
+    let recovery_raw = tty_prompt::prompt_recovery_key_tty("Recovery key: ")?;
+    let recovery = RecoveryKey::from_base32(&recovery_raw)?;
+    let new_pw = tty_prompt::prompt_confirmed_root_password_tty("New root password: ")?;
     let vault = Vault::new(paths);
-    let (current, new_pw) = resolve_passwd_pair(password_stdin)?;
-    vault.change_password(&current, &new_pw)?;
+    vault.change_password_v2(&current, &recovery, &new_pw)?;
     println!("Password updated. Recovery key is unchanged.");
     Ok(())
 }
@@ -1357,10 +2094,26 @@ fn run_machine_export_join(
     include_audit: bool,
 ) -> anyhow::Result<()> {
     let (key, generated) = migration_cli::key_for_export(key_file)?;
-    let summary = export_join_package(paths, dest, &key, ExportOptions { include_audit })?;
+    // Extract hub_token from local online_slot (if present) so the encrypted join
+    // package lets the new machine seal it into its own device_capsule.json.
+    // Never exports device_capsule.json itself or K_keychain.
+    let hub_token = DeviceCapsule::load_optional(paths)
+        .ok()
+        .flatten()
+        .and_then(|cap| {
+            let k = DeviceKeystore::get(&cap.machine_id).ok()?;
+            cap.unlock_online(&k).ok()?.hub_token.clone()
+        });
+    let summary = export_join_package_with_hub_token(
+        paths,
+        dest,
+        &key,
+        ExportOptions { include_audit },
+        hub_token,
+    )?;
     println!("exported cluster join package {}", dest.display());
     println!(
-        "{} bytes written; runtime/session/tokens excluded",
+        "{} bytes written; runtime/session/tokens/device_capsule excluded",
         summary.bytes_written
     );
     print_migration_warnings(&summary.warnings);
@@ -1428,7 +2181,38 @@ fn run_machine_join(
         ));
     };
     let key = migration_cli::key_for_import(key_file)?;
-    let (summary, record) = import_join_package(pkg_path, paths, &key, &name, hub_enabled, desc)?;
+    // Require real TTY credentials to unwrap disaster_slot and bind a fresh local K_keychain + device_capsule.json.
+    let root_password = tty_prompt::prompt_root_password_tty("Root password: ")?;
+    let recovery_raw = tty_prompt::prompt_recovery_key_tty("Recovery key: ")?;
+    let recovery = RecoveryKey::from_base32(&recovery_raw)?;
+
+    let (summary, record, hub_token) =
+        import_join_package_with_hub_token(pkg_path, paths, &key, &name, hub_enabled, desc)?;
+
+    let wrap_bytes = fs_err::read(paths.master_wrap())?;
+    let wrap: MasterWrap = serde_json::from_slice(&wrap_bytes)?;
+    let disaster = wrap.unlock_disaster(&root_password, &recovery)?;
+    let master = disaster.master_key()?;
+    let s_hub = disaster.s_hub_bytes()?;
+    let mut s_device_vault = Zeroizing::new([0u8; 32]);
+    for i in 0..32 {
+        s_device_vault[i] = master.as_bytes()[i] ^ s_hub[i];
+    }
+    let identity = LocalMachineIdentity::load(paths)?;
+    let sync_cfg = SyncConfig::load(paths)?;
+    let k_keychain = DeviceKeystore::generate_and_store(&identity.machine_id)?;
+    let capsule = DeviceCapsule::create(CapsuleCreateParams {
+        machine_id: &identity.machine_id,
+        master: &master,
+        s_hub: &s_hub,
+        s_device_vault: &s_device_vault,
+        cluster_key: &identity.cluster_key,
+        root_password: &root_password,
+        k_keychain: &k_keychain,
+        hub_token: hub_token.as_deref().map(String::as_str),
+        hub_url: sync_cfg.hub.url.as_deref(),
+    })?;
+    capsule.save(paths)?;
     auth_tokens::ensure_tokens(paths)?;
     notify_running_daemon_refresh(paths);
     if json {
@@ -1450,9 +2234,7 @@ fn run_machine_join(
             "machine '{}' joined cluster (id={} platform={} hub_enabled={})",
             record.name, record.machine_id, record.platform, record.hub_enabled
         );
-        println!(
-            "Vault is locked. Run `sm unlock` with the original password or recovery key to start syncing and using secrets."
-        );
+        println!("Fresh device keystore binding created.");
     }
     Ok(())
 }
@@ -1711,15 +2493,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                             res.name, res.kind, res.scope, res.id
                         );
                     }
-                    SecretCmd::Get(SecretGetArgs { name }) => {
-                        let res: SecretGetResult = client
-                            .call("secret.get", serde_json::to_value(NameParams { name })?)
-                            .await?;
-                        print!("{}", res.value);
-                        if io::stdout().is_terminal() {
-                            println!();
-                        }
-                    }
+                    SecretCmd::Get(_) => unreachable!("sm get is handled interactively via TTY"),
                     SecretCmd::List(SecretListArgs { json }) => {
                         let res: SecretListResult =
                             client.call("secret.list", serde_json::json!({})).await?;
@@ -1772,19 +2546,9 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
         };
 
         match *command {
-            Commands::Unlock { password_stdin } => {
-                let secret =
-                    resolve_vault_password(password_stdin, "Password or recovery key: ", false)?;
-                let _: OkResult = client
-                    .call(
-                        "session.unlock",
-                        serde_json::to_value(UnlockParams {
-                            password: Some(secret),
-                            recovery_key: None,
-                        })?,
-                    )
-                    .await?;
-                println!("Unlocked.");
+            Commands::Unlock => {
+                let _: OkResult = client.call("session.unlock", serde_json::json!({})).await?;
+                println!("Online unlock resumed.");
             }
             Commands::Lock => {
                 let _: OkResult = client.call("session.lock", serde_json::json!({})).await?;
@@ -2790,9 +3554,12 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 }
             }
             Commands::Hub {
-                cmd: HubCmd::Keygen { .. } | HubCmd::Run { .. },
+                cmd: HubCmd::Keygen { .. } | HubCmd::Init { .. } | HubCmd::Rebuild { .. } | HubCmd::Run { .. },
             } => unreachable!(),
             Commands::Init { .. }
+            | Commands::OfflineUnlock { .. }
+            | Commands::DisasterRecover { .. }
+            | Commands::Policy { .. }
             | Commands::Completions { .. }
             | Commands::Daemon { .. }
             | Commands::Mcp
@@ -2815,39 +3582,12 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
     let command = match normalize_secret_cmd(command) {
         Ok(secret_cmd) => {
             match secret_cmd {
-                SecretCmd::Set(SecretSetArgs {
-                    name,
-                    kind,
-                    desc,
-                    ttl_ms,
-                    persist,
-                    local,
-                    sync,
-                }) => {
-                    let scope = resolve_scope_flag(local, sync);
-                    let expires_patch = resolve_expires_at_patch(ttl_ms, persist)?;
-                    let desc_patch = desc.map(Some);
-                    let mut value = read_secret_value(kind.into())?;
-                    let meta = vault.set_entry_with_options(
-                        &name,
-                        kind.into(),
-                        std::mem::take(&mut *value),
-                        desc_patch,
-                        scope,
-                        expires_patch,
-                    )?;
-                    println!(
-                        "stored {} ({}, {}) id={}",
-                        meta.name, meta.kind, meta.scope, meta.id
+                SecretCmd::Set(_) => {
+                    anyhow::bail!(
+                        "sm set requires the daemon in-memory session; unset SM_NO_DAEMON"
                     );
                 }
-                SecretCmd::Get(SecretGetArgs { name }) => {
-                    let payload = vault.get(&name)?;
-                    print!("{}", payload.value());
-                    if io::stdout().is_terminal() {
-                        println!();
-                    }
-                }
+                SecretCmd::Get(_) => unreachable!("sm get is handled interactively via TTY"),
                 SecretCmd::List(SecretListArgs { json }) => {
                     let entries = vault.list()?;
                     if json {
@@ -2878,11 +3618,10 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     let res = SecretDescribeResult::from(&meta);
                     print_secret_describe(&res, json)?;
                 }
-                SecretCmd::Rm(RemoveNameArgs { name, yes }) => {
-                    if confirm_remove("secret", &name, yes)? {
-                        vault.rm(&name)?;
-                        println!("removed {name}");
-                    }
+                SecretCmd::Rm(_) => {
+                    anyhow::bail!(
+                        "sm rm requires the daemon in-memory session; unset SM_NO_DAEMON"
+                    );
                 }
             }
             return Ok(());
@@ -2891,18 +3630,16 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
     };
 
     match *command {
-        Commands::Unlock { password_stdin } => {
-            let secret =
-                resolve_vault_password(password_stdin, "Password or recovery key: ", false)?;
-            vault.unlock(&secret)?;
-            println!("Unlocked.");
+        Commands::Unlock => {
+            anyhow::bail!(
+                "Online mode unlocks automatically via Hub. For offline emergency access, run `sm offline-unlock --ttl 2h`."
+            );
         }
         Commands::Lock => {
-            vault.lock()?;
-            println!("Locked.");
+            anyhow::bail!("sm lock requires the running daemon; unset SM_NO_DAEMON");
         }
         Commands::Status { json } => {
-            let st = vault.status();
+            let st = vault.status(false);
             if json {
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
@@ -3092,7 +3829,11 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
             );
         }
         Commands::Hub {
-            cmd: HubCmd::Keygen { .. } | HubCmd::Run { .. },
+            cmd:
+                HubCmd::Keygen { .. }
+                | HubCmd::Init { .. }
+                | HubCmd::Rebuild { .. }
+                | HubCmd::Run { .. },
         } => unreachable!(),
         Commands::Run { .. } => {
             anyhow::bail!("sm run requires the daemon; unset SM_NO_DAEMON or use default RPC path");
@@ -3106,6 +3847,9 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
             );
         }
         Commands::Init { .. }
+        | Commands::OfflineUnlock { .. }
+        | Commands::DisasterRecover { .. }
+        | Commands::Policy { .. }
         | Commands::Completions { .. }
         | Commands::Daemon { .. }
         | Commands::Mcp
@@ -3147,111 +3891,11 @@ fn resolve_vault_password(
         }
         return Ok(s);
     }
-    if let Ok(env_pw) = std::env::var("SM_PASSWORD") {
-        if !env_pw.is_empty() {
-            return Ok(env_pw);
-        }
-    }
-    if !io::stdin().is_terminal() {
-        let stdin = io::stdin();
-        let mut lock = stdin.lock();
-        let s = read_line_trimmed(&mut lock)?.unwrap_or_default();
-        if s.is_empty() {
-            anyhow::bail!(sm_core::Error::InvalidInput(
-                "password required (prompt, --password-stdin, or SM_PASSWORD)".into()
-            ));
-        }
-        return Ok(s);
-    }
-    let p1 = rpassword::prompt_password(prompt)?;
-    if p1.is_empty() {
-        anyhow::bail!(sm_core::Error::InvalidInput(
-            "password must not be empty".into()
-        ));
-    }
     if confirm {
-        let p2 = rpassword::prompt_password("Confirm password: ")?;
-        if p1 != p2 {
-            anyhow::bail!(sm_core::Error::InvalidInput(
-                "passwords do not match".into()
-            ));
-        }
+        Ok(tty_prompt::prompt_confirmed_root_password_tty(prompt)?.to_string())
+    } else {
+        Ok(tty_prompt::prompt_root_password_tty(prompt)?.to_string())
     }
-    Ok(p1)
-}
-
-fn resolve_passwd_pair(password_stdin: bool) -> anyhow::Result<(String, String)> {
-    if password_stdin {
-        let stdin = io::stdin();
-        let mut lock = stdin.lock();
-        let current = read_line_trimmed(&mut lock)?.unwrap_or_default();
-        let new_pw = read_line_trimmed(&mut lock)?.unwrap_or_default();
-        if current.is_empty() || new_pw.is_empty() {
-            anyhow::bail!(sm_core::Error::InvalidInput(
-                "passwd --password-stdin expects current password on line 1 and new password on line 2".into()
-            ));
-        }
-        return Ok((current, new_pw));
-    }
-
-    let env_cur = std::env::var("SM_PASSWORD").ok().filter(|s| !s.is_empty());
-    let env_new = std::env::var("SM_NEW_PASSWORD")
-        .ok()
-        .filter(|s| !s.is_empty());
-    if let (Some(c), Some(n)) = (env_cur.clone(), env_new.clone()) {
-        return Ok((c, n));
-    }
-
-    if !io::stdin().is_terminal() {
-        let stdin = io::stdin();
-        let mut lock = stdin.lock();
-        let current = match env_cur {
-            Some(c) => c,
-            None => read_line_trimmed(&mut lock)?.unwrap_or_default(),
-        };
-        let new_pw = match env_new {
-            Some(n) => n,
-            None => read_line_trimmed(&mut lock)?.unwrap_or_default(),
-        };
-        if current.is_empty() || new_pw.is_empty() {
-            anyhow::bail!(sm_core::Error::InvalidInput(
-                "passwd requires current and new password (TTY, --password-stdin, or SM_PASSWORD + SM_NEW_PASSWORD)".into()
-            ));
-        }
-        return Ok((current, new_pw));
-    }
-
-    let current = match env_cur {
-        Some(c) => c,
-        None => {
-            let p = rpassword::prompt_password("Current password: ")?;
-            if p.is_empty() {
-                anyhow::bail!(sm_core::Error::InvalidInput(
-                    "password must not be empty".into()
-                ));
-            }
-            p
-        }
-    };
-    let new_pw = match env_new {
-        Some(n) => n,
-        None => {
-            let p1 = rpassword::prompt_password("New password: ")?;
-            if p1.is_empty() {
-                anyhow::bail!(sm_core::Error::InvalidInput(
-                    "password must not be empty".into()
-                ));
-            }
-            let p2 = rpassword::prompt_password("Confirm password: ")?;
-            if p1 != p2 {
-                anyhow::bail!(sm_core::Error::InvalidInput(
-                    "passwords do not match".into()
-                ));
-            }
-            p1
-        }
-    };
-    Ok((current, new_pw))
 }
 
 fn read_secret_value(kind: SecretKind) -> anyhow::Result<Zeroizing<String>> {

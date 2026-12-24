@@ -1,139 +1,120 @@
-//! CLI integration tests for P0. Always uses a temporary SM_HOME.
+//! CLI integration tests for P0 adapted to Stage 3 sharding, keystore isolation, and TTY get.
 
-use assert_cmd::cargo::cargo_bin_cmd;
+#![cfg(unix)]
+
+mod common;
+
+use common::{
+    extract_recovery_key, run_sm_in_pty, sm_cmd, wait_daemon_locked, wait_socket, DaemonGuard,
+    TestHubAndVault,
+};
 use predicates::prelude::*;
 use std::fs;
-use std::process::Command;
 use tempfile::tempdir;
 
-fn sm() -> assert_cmd::Command {
-    // P0 tests use local vault session without daemon for speed/isolation.
-    let mut c = cargo_bin_cmd!("sm");
-    c.env("SM_NO_DAEMON", "1");
-    c
-}
-
 #[test]
-fn full_flow_password_and_recovery() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
+fn full_flow_tty_get_offline_unlock_and_no_disk_session() {
+    let env = TestHubAndVault::new("p0-node", "test-pass-xyz");
+    assert!(!env.recovery_key.is_empty());
+    assert!(!env.home.join("runtime/session").exists());
 
-    // init
-    let assert = sm()
-        .env("SM_HOME", home)
-        .env("SM_PASSWORD", "test-pass-xyz")
-        .arg("init")
-        .assert()
-        .success();
-    let out = String::from_utf8_lossy(&assert.get_output().stdout);
-    assert!(out.contains("RECOVERY KEY"));
-    // extract recovery key line after header
-    let recovery = out
-        .lines()
-        .map(str::trim)
-        .find(|l| {
-            !l.is_empty()
-                && !l.contains("RECOVERY")
-                && !l.contains("===")
-                && !l.contains("Vault")
-                && l.chars().all(|c| c.is_ascii_alphanumeric())
-                && l.len() > 20
-        })
-        .expect("recovery key in output")
-        .to_string();
-
-    // set via stdin
-    sm().env("SM_HOME", home)
+    // set via daemon + stdin
+    sm_cmd(&env.home, &env.keystore_dir)
         .args(["set", "ssh/prod", "--kind", "password"])
         .write_stdin("super-secret-password\n")
         .assert()
         .success();
 
-    sm().env("SM_HOME", home)
+    sm_cmd(&env.home, &env.keystore_dir)
         .args(["set", "api/tok", "--kind", "token"])
         .write_stdin("tok_12345")
         .assert()
         .success();
 
     // list
-    sm().env("SM_HOME", home)
+    sm_cmd(&env.home, &env.keystore_dir)
         .arg("list")
         .assert()
         .success()
         .stdout(predicate::str::contains("ssh/prod"))
         .stdout(predicate::str::contains("api/tok"));
 
-    // get
-    sm().env("SM_HOME", home)
+    // non-TTY get must fail
+    sm_cmd(&env.home, &env.keystore_dir)
         .args(["get", "ssh/prod"])
         .assert()
-        .success()
-        .stdout(predicate::eq("super-secret-password"));
+        .failure();
 
-    // status unlocked
-    sm().env("SM_HOME", home)
+    // real PTY get succeeds
+    let get_out = run_sm_in_pty(
+        &env.home,
+        &env.keystore_dir,
+        &["get", "ssh/prod"],
+        &[&env.root_password],
+    );
+    assert!(get_out.status.success(), "stderr={}", get_out.stderr);
+    assert_eq!(get_out.clean_output().trim(), "super-secret-password");
+
+    // status unlocked (in-memory only, no disk session)
+    sm_cmd(&env.home, &env.keystore_dir)
         .arg("status")
         .assert()
         .success()
         .stdout(predicate::str::contains("unlocked:    true"));
+    assert!(!env.home.join("runtime/session").exists());
 
-    // lock
-    sm().env("SM_HOME", home).arg("lock").assert().success();
-
-    sm().env("SM_HOME", home)
-        .args(["get", "ssh/prod"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("locked"));
-
-    // wrong password
-    sm().env("SM_HOME", home)
-        .env("SM_PASSWORD", "wrong-password")
-        .arg("unlock")
-        .assert()
-        .failure();
-
-    // unlock with recovery
-    sm().env("SM_HOME", home)
-        .env("SM_PASSWORD", &recovery)
-        .arg("unlock")
+    // lock clears in-memory master key
+    sm_cmd(&env.home, &env.keystore_dir)
+        .arg("lock")
         .assert()
         .success();
+    wait_daemon_locked(
+        &env.home,
+        &env.keystore_dir,
+        std::time::Duration::from_secs(5),
+    );
 
-    sm().env("SM_HOME", home)
-        .args(["get", "api/tok"])
-        .assert()
-        .success()
-        .stdout(predicate::eq("tok_12345"));
+    // wrong password offline-unlock fails
+    let bad = run_sm_in_pty(
+        &env.home,
+        &env.keystore_dir,
+        &["offline-unlock", "--ttl", "1m"],
+        &["wrong-password"],
+    );
+    assert!(!bad.status.success());
 
-    // lock + password unlock
-    sm().env("SM_HOME", home).arg("lock").assert().success();
-    sm().env("SM_HOME", home)
-        .env("SM_PASSWORD", "test-pass-xyz")
-        .arg("unlock")
+    // correct password offline-unlock succeeds
+    let ok = run_sm_in_pty(
+        &env.home,
+        &env.keystore_dir,
+        &["offline-unlock", "--ttl", "1m"],
+        &[&env.root_password],
+    );
+    assert!(ok.status.success(), "stderr={}", ok.stderr);
+
+    // get still works via TTY and removes entry cleanly
+    sm_cmd(&env.home, &env.keystore_dir)
+        .args(["rm", "ssh/prod", "--yes"])
         .assert()
         .success();
-
-    // rm
-    sm().env("SM_HOME", home)
-        .args(["rm", "ssh/prod"])
-        .assert()
-        .success();
-    sm().env("SM_HOME", home)
-        .args(["get", "ssh/prod"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("not found"));
+    let missing = run_sm_in_pty(
+        &env.home,
+        &env.keystore_dir,
+        &["get", "ssh/prod"],
+        &[&env.root_password],
+    );
+    assert!(!missing.status.success());
+    assert!(missing.stderr.contains("not found"));
 
     // no plaintext on disk
-    let entries = home.join("vault/entries");
+    let entries = env.home.join("vault/entries");
     for ent in fs::read_dir(&entries).unwrap() {
         let data = fs::read(ent.unwrap().path()).unwrap();
         let s = String::from_utf8_lossy(&data);
         assert!(!s.contains("super-secret-password"));
         assert!(!s.contains("tok_12345"));
     }
-    let manifest = fs::read_to_string(home.join("vault/manifest.json")).unwrap();
+    let manifest = fs::read_to_string(env.home.join("vault/manifest.json")).unwrap();
     assert!(!manifest.contains("super-secret-password"));
     assert!(manifest.contains("api/tok"));
 }
@@ -141,15 +122,18 @@ fn full_flow_password_and_recovery() {
 #[test]
 fn double_init_fails() {
     let dir = tempdir().unwrap();
-    let home = dir.path();
-    sm().env("SM_HOME", home)
-        .env("SM_PASSWORD", "pw")
-        .arg("init")
+    let home = dir.path().join("sm_home");
+    let ks = dir.path().join("keystore");
+    let out = sm_cmd(&home, &ks)
+        .args(["init", "--password-stdin"])
+        .write_stdin("pw\n")
         .assert()
         .success();
-    sm().env("SM_HOME", home)
-        .env("SM_PASSWORD", "pw")
-        .arg("init")
+    let _rk = extract_recovery_key(&String::from_utf8_lossy(&out.get_output().stdout));
+
+    sm_cmd(&home, &ks)
+        .args(["init", "--password-stdin"])
+        .write_stdin("pw\n")
         .assert()
         .failure()
         .stderr(predicate::str::contains("already"));
@@ -157,20 +141,26 @@ fn double_init_fails() {
 
 #[test]
 fn secret_not_in_argv() {
-    // Ensure we don't accept value as positional argv after name (would show in process list).
-    // clap should fail unknown args if someone tries `sm set name --kind password THESECRET`
     let dir = tempdir().unwrap();
-    let home = dir.path();
-    sm().env("SM_HOME", home)
-        .env("SM_PASSWORD", "pw")
-        .arg("init")
+    let home = dir.path().join("sm_home");
+    let ks = dir.path().join("keystore");
+    sm_cmd(&home, &ks)
+        .args(["init", "--password-stdin"])
+        .write_stdin("pw\n")
         .assert()
         .success();
-    // This invocation style must not silently take secret from argv:
-    let output = Command::new(assert_cmd::cargo::cargo_bin!("sm"))
-        .env("SM_HOME", home)
+    let _daemon = DaemonGuard::new(&home, &ks);
+    sm_cmd(&home, &ks)
+        .args(["daemon", "start"])
+        .assert()
+        .success();
+    wait_socket(
+        &home.join("runtime/smd.sock"),
+        std::time::Duration::from_secs(8),
+    );
+
+    sm_cmd(&home, &ks)
         .args(["set", "x", "--kind", "password", "SHOULD_NOT_BE_ACCEPTED"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
+        .assert()
+        .failure();
 }

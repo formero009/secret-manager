@@ -1,29 +1,18 @@
-//! P1: daemon RPC + principal (agent cannot get).
+//! P1: daemon RPC + principal (secret.get unconditionally disabled for both human and agent).
 
 #![cfg(unix)]
 
-use assert_cmd::cargo::cargo_bin_cmd;
+mod common;
+
+use common::{
+    run_sm_in_pty, sm_cmd, wait_daemon_locked, wait_socket, DaemonGuard, TestHubAndVault,
+};
 use predicates::prelude::*;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tempfile::tempdir;
-
-fn sm_cmd() -> assert_cmd::Command {
-    cargo_bin_cmd!("sm")
-}
-
-fn wait_socket(sock: &Path, timeout: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if sock.exists() && UnixStream::connect(sock).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("socket not ready: {}", sock.display());
-}
 
 fn rpc_call(
     sock: &Path,
@@ -33,7 +22,6 @@ fn rpc_call(
     params: serde_json::Value,
 ) -> serde_json::Value {
     let mut stream = UnixStream::connect(sock).expect("connect");
-    // hello
     let hello = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -63,38 +51,13 @@ fn rpc_call(
 }
 
 #[test]
-fn agent_cannot_get_human_can() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    let sock = home.join("runtime/smd.sock");
+fn rpc_secret_get_disabled_for_both_principals_and_tty_get_works() {
+    let env = TestHubAndVault::new("p1-node", "p1-secret-pass");
+    env.set_secret("ssh/prod", "password", "only-human-sees-this");
 
-    // init without daemon
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_NO_DAEMON", "1")
-        .env("SM_PASSWORD", "p1-secret-pass")
-        .arg("init")
-        .assert()
-        .success();
-
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_NO_DAEMON", "1")
-        .args(["set", "ssh/prod", "--kind", "password"])
-        .write_stdin("only-human-sees-this")
-        .assert()
-        .success();
-
-    // start daemon (auto via daemon start)
-    sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "start"])
-        .assert()
-        .success();
-    wait_socket(&sock, Duration::from_secs(8));
-
-    let human_token = std::fs::read_to_string(home.join("runtime/human.token")).unwrap();
-    let agent_token = std::fs::read_to_string(home.join("runtime/agent.token")).unwrap();
+    let sock = env.home.join("runtime/smd.sock");
+    let human_token = std::fs::read_to_string(env.home.join("runtime/human.token")).unwrap();
+    let agent_token = std::fs::read_to_string(env.home.join("runtime/agent.token")).unwrap();
     let human_token = human_token.trim();
     let agent_token = agent_token.trim();
 
@@ -110,109 +73,80 @@ fn agent_cannot_get_human_can() {
     let entries = list["result"]["entries"].as_array().unwrap();
     assert!(entries.iter().any(|e| e["name"] == "ssh/prod"));
 
-    // agent get denied
-    let get_agent = rpc_call(
-        &sock,
-        "agent",
-        agent_token,
-        "secret.get",
-        serde_json::json!({ "name": "ssh/prod" }),
-    );
-    assert!(get_agent.get("error").is_some(), "{get_agent}");
-    let sm_code = get_agent["error"]["data"]["sm_code"].as_str().unwrap();
-    assert_eq!(sm_code, "permission_denied");
-    let body = get_agent.to_string();
-    assert!(!body.contains("only-human-sees-this"));
+    // secret.get denied for BOTH agent and human over daemon RPC
+    for (p, tok) in [("agent", agent_token), ("human", human_token)] {
+        let resp = rpc_call(
+            &sock,
+            p,
+            tok,
+            "secret.get",
+            serde_json::json!({ "name": "ssh/prod" }),
+        );
+        assert!(resp.get("error").is_some(), "{resp}");
+        assert_eq!(resp["error"]["data"]["sm_code"], "permission_denied");
+        assert!(!resp.to_string().contains("only-human-sees-this"));
+    }
 
-    // human get ok
-    let get_human = rpc_call(
-        &sock,
-        "human",
-        human_token,
-        "secret.get",
-        serde_json::json!({ "name": "ssh/prod" }),
-    );
-    assert!(get_human.get("error").is_none(), "{get_human}");
-    assert_eq!(get_human["result"]["value"], "only-human-sees-this");
+    // agent unlock & offline_unlock denied
+    for method in ["session.unlock", "session.offline_unlock"] {
+        let denied = rpc_call(
+            &sock,
+            "agent",
+            agent_token,
+            method,
+            serde_json::json!({ "root_password": "p1-secret-pass", "ttl_ms": 60_000 }),
+        );
+        assert_eq!(denied["error"]["data"]["sm_code"], "permission_denied");
+    }
 
-    // agent unlock denied
-    let unlock_agent = rpc_call(
-        &sock,
-        "agent",
-        agent_token,
-        "session.unlock",
-        serde_json::json!({ "password": "p1-secret-pass" }),
+    // human TTY get works
+    let got = run_sm_in_pty(
+        &env.home,
+        &env.keystore_dir,
+        &["get", "ssh/prod"],
+        &[&env.root_password],
     );
-    assert_eq!(
-        unlock_agent["error"]["data"]["sm_code"],
-        "permission_denied"
-    );
+    assert!(got.status.success());
+    assert_eq!(got.clean_output().trim(), "only-human-sees-this");
 
-    // lock via human CLI (daemon path)
-    sm_cmd().env("SM_HOME", home).arg("lock").assert().success();
-
-    let get_locked = rpc_call(
-        &sock,
-        "human",
-        human_token,
-        "secret.get",
-        serde_json::json!({ "name": "ssh/prod" }),
-    );
-    assert_eq!(get_locked["error"]["data"]["sm_code"], "locked");
-
-    // cleanup
-    sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
+    // lock via human CLI clears in-memory session
+    sm_cmd(&env.home, &env.keystore_dir)
+        .arg("lock")
         .assert()
         .success();
+    wait_daemon_locked(&env.home, &env.keystore_dir, Duration::from_secs(5));
 }
 
 #[test]
 fn cli_through_daemon_roundtrip() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
+    let env = TestHubAndVault::new("p1-cli", "daemon-cli-pass");
+    env.set_secret("api/x", "token", "tok_daemon");
 
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_PASSWORD", "daemon-cli-pass")
-        .arg("init")
-        .assert()
-        .success();
+    let got = run_sm_in_pty(
+        &env.home,
+        &env.keystore_dir,
+        &["get", "api/x"],
+        &[&env.root_password],
+    );
+    assert!(got.status.success());
+    assert_eq!(got.clean_output().trim(), "tok_daemon");
 
-    // default path uses daemon
-    sm_cmd()
-        .env("SM_HOME", home)
-        .args(["set", "api/x", "--kind", "token"])
-        .write_stdin("tok_daemon")
-        .assert()
-        .success();
-
-    sm_cmd()
-        .env("SM_HOME", home)
-        .args(["get", "api/x"])
-        .assert()
-        .success()
-        .stdout(predicate::eq("tok_daemon"));
-
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd(&env.home, &env.keystore_dir)
         .arg("list")
         .assert()
         .success()
         .stdout(predicate::str::contains("api/x"));
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
 fn second_daemon_cannot_replace_live_socket() {
     let dir = tempdir().unwrap();
-    let home = dir.path();
+    let home = dir.path().join("sm_home");
+    let ks = dir.path().join("keystore");
     let sock = home.join("runtime/smd.sock");
+    let _daemon = DaemonGuard::new(&home, &ks);
 
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd(&home, &ks)
         .args(["daemon", "start"])
         .assert()
         .success();
@@ -239,8 +173,7 @@ fn second_daemon_cannot_replace_live_socket() {
         .as_str()
         .is_some_and(|value| value.starts_with("fnv1a64:")));
 
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd(&home, &ks)
         .args(["daemon", "run"])
         .assert()
         .failure()
@@ -266,10 +199,4 @@ fn second_daemon_cannot_replace_live_socket() {
         first_hello["result"]["build_id"],
         second_hello["result"]["build_id"]
     );
-
-    sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "stop"])
-        .assert()
-        .success();
 }

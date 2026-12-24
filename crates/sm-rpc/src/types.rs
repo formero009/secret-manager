@@ -61,6 +61,21 @@ impl UnlockParams {
     }
 }
 
+/// Parameters for `session.offline_unlock` (human-only; daemon verifies root password
+/// against `DeviceKeystore` + `device_capsule.json -> emergency_slot`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OfflineUnlockParams {
+    pub root_password: String,
+    /// Duration in milliseconds (default 1h, max 24h).
+    pub ttl_ms: u64,
+}
+
+impl Drop for OfflineUnlockParams {
+    fn drop(&mut self) {
+        self.root_password.zeroize();
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionStatusResult {
     pub unlocked: bool,

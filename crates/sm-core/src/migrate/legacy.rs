@@ -47,15 +47,19 @@ pub(crate) fn convert_v1(
         archive::validate_vault_snapshot(stage.path())?;
 
         // Verify every encrypted entry with the supplied original credential
-        // before locking the temporary vault again. No target vault is ever
-        // created by this path.
+        // in memory only (never writing runtime/session to disk).
+        let wrap_bytes = fs::read(stage.path().join("vault/master.wrap"))?;
+        let wrap: crate::crypto::MasterWrap =
+            serde_json::from_slice(&wrap_bytes).map_err(|_| Error::UnsafeMigrationArchive)?;
+        let master = wrap.unlock_auto(credential)?;
         let temporary = Vault::new(SmPaths::from_root(stage.path()));
-        temporary.unlock(credential)?;
         for entry in temporary.list()? {
-            temporary.get(&entry.name)?;
+            temporary.get_with_master(&master, &entry.name)?;
         }
-        temporary.lock()?;
-        private_fs().remove_private(&stage.path().join("runtime"))?;
+        let runtime_dir = stage.path().join("runtime");
+        if runtime_dir.exists() {
+            private_fs().remove_private(&runtime_dir)?;
+        }
 
         let snapshot = private_fs().create_private_dir(parent, "sm-convert-snapshot")?;
         archive::snapshot_vault(&SmPaths::from_root(stage.path()), snapshot.path(), options)?;
@@ -186,17 +190,36 @@ mod tests {
             .unwrap();
 
         let source = SmPaths::from_root(source_parent.path().join("source"));
+        let ks_dir = source_parent.path().join("keystore");
+        let _ks_guard = crate::keystore::test_keystore_guard(&ks_dir);
         let source_vault = Vault::new(source.clone());
-        let recovery = source_vault.init("legacy-password").unwrap();
+        let outcome = source_vault
+            .init_sharded("legacy-password", "legacy-node", None, None)
+            .unwrap();
+        let mk = outcome.master_key.clone();
+        let recovery = crate::crypto::RecoveryKey::from_base32(&outcome.recovery_key).unwrap();
+        // Rewrite master.wrap as legacy v1 format so convert_v1 exercises genuine v1 migration.
+        let legacy_wrap =
+            crate::crypto::MasterWrap::create(&mk, "legacy-password", &recovery).unwrap();
+        fs::write(
+            source.master_wrap(),
+            serde_json::to_vec_pretty(&legacy_wrap).unwrap(),
+        )
+        .unwrap();
+        private_fs()
+            .ensure_private_file(&source.master_wrap())
+            .unwrap();
         source_vault
-            .set(
+            .set_with_master(
+                &mk,
                 "ssh/prod",
                 SecretKind::Password,
                 "legacy-password-secret".into(),
             )
             .unwrap();
         source_vault
-            .set(
+            .set_with_master(
+                &mk,
                 "ssh/key",
                 SecretKind::PrivateKey,
                 "-----BEGIN OPENSSH PRIVATE KEY-----\nlegacy\n-----END OPENSSH PRIVATE KEY-----\n"
@@ -204,7 +227,7 @@ mod tests {
             )
             .unwrap();
         source_vault
-            .set("api/token", SecretKind::Token, "legacy-token".into())
+            .set_with_master(&mk, "api/token", SecretKind::Token, "legacy-token".into())
             .unwrap();
         let profiles = ProfileStore::new(source.clone());
         profiles
@@ -299,17 +322,30 @@ mod tests {
 
         crate::migrate::import_package(&destination, &target, &migration_key).unwrap();
         let imported = Vault::new(target.clone());
-        assert!(!imported.is_unlocked());
-        imported.unlock(&recovery).unwrap();
+        let imported_wrap: crate::crypto::MasterWrap =
+            serde_json::from_slice(&fs::read(target.master_wrap()).unwrap()).unwrap();
+        let imported_mk = imported_wrap.unlock_with_recovery(&recovery).unwrap();
         assert_eq!(
-            imported.get("ssh/prod").unwrap().value(),
+            imported
+                .get_with_master(&imported_mk, "ssh/prod")
+                .unwrap()
+                .value(),
             "legacy-password-secret"
         );
         assert_eq!(
-            imported.get("ssh/key").unwrap().value(),
+            imported
+                .get_with_master(&imported_mk, "ssh/key")
+                .unwrap()
+                .value(),
             "-----BEGIN OPENSSH PRIVATE KEY-----\nlegacy\n-----END OPENSSH PRIVATE KEY-----\n"
         );
-        assert_eq!(imported.get("api/token").unwrap().value(), "legacy-token");
+        assert_eq!(
+            imported
+                .get_with_master(&imported_mk, "api/token")
+                .unwrap()
+                .value(),
+            "legacy-token"
+        );
 
         let imported_profiles = ProfileStore::new(target);
         let ssh = imported_profiles.get_ssh("prod").unwrap();

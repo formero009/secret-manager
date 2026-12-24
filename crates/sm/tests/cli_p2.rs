@@ -1,29 +1,14 @@
-//! P2: use.run, redaction, agent allowlist, audit.
+//! P2: use.run with signed allowlist, interpreter blocklist, redaction, and audit.
 
 #![cfg(unix)]
 
-use assert_cmd::cargo::cargo_bin_cmd;
+mod common;
+
+use common::{compile_env_echo_helper, run_sm_in_pty, sm_cmd, TestHubAndVault};
 use predicates::prelude::*;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::{Duration, Instant};
-use tempfile::tempdir;
-
-fn sm_cmd() -> assert_cmd::Command {
-    cargo_bin_cmd!("sm")
-}
-
-fn wait_socket(sock: &Path, timeout: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if sock.exists() && UnixStream::connect(sock).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("socket not ready: {}", sock.display());
-}
 
 fn rpc_call(
     sock: &Path,
@@ -61,46 +46,30 @@ fn rpc_call(
     serde_json::from_str(line.trim()).expect("parse response")
 }
 
-fn setup_vault_with_secret(home: &Path, secret_value: &str) {
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_NO_DAEMON", "1")
-        .env("SM_PASSWORD", "p2-pass")
-        .arg("init")
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_NO_DAEMON", "1")
-        .args(["set", "api/github", "--kind", "token"])
-        .write_stdin(secret_value)
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "start"])
-        .assert()
-        .success();
-    wait_socket(&home.join("runtime/smd.sock"), Duration::from_secs(8));
-}
-
 #[test]
 fn run_injects_env_and_redacts_output() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
+    let env = TestHubAndVault::new("p2-node", "p2-pass");
     let secret = "super-secret-token-p2-xyz";
-    setup_vault_with_secret(home, secret);
+    env.set_secret("api/github", "token", secret);
+    let helper = compile_env_echo_helper(env._tmp.path(), "p2_env_echo");
 
-    // CLI run via daemon: printenv should inject, but stdout must be redacted
-    let assert = sm_cmd()
-        .env("SM_HOME", home)
+    // Authorize safe helper via signed policy (PTY).
+    let allow = run_sm_in_pty(
+        &env.home,
+        &env.keystore_dir,
+        &["policy", "allow-run", "p2_env_echo"],
+        &[&env.root_password],
+    );
+    assert!(allow.status.success(), "stderr={}", allow.stderr);
+
+    let assert = sm_cmd(&env.home, &env.keystore_dir)
         .args([
             "run",
             "--with",
             "api/github=GITHUB_TOKEN",
             "--json",
             "--",
-            "printenv",
+            helper.to_str().unwrap(),
             "GITHUB_TOKEN",
         ])
         .assert()
@@ -116,95 +85,63 @@ fn run_injects_env_and_redacts_output() {
     assert_eq!(v["redacted"], true);
     assert!(!v.to_string().contains(secret));
 
-    // audit log exists and has no plaintext
-    let audit = std::fs::read_to_string(home.join("vault/audit.log")).expect("audit.log");
+    let audit = std::fs::read_to_string(env.home.join("vault/audit.log")).expect("audit.log");
     assert!(audit.contains("use.run"), "{audit}");
     assert!(audit.contains("api/github"), "{audit}");
     assert!(!audit.contains(secret), "audit has plaintext: {audit}");
-    assert!(audit.contains("printenv"), "{audit}");
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
+    assert!(audit.contains("p2_env_echo"), "{audit}");
 }
 
 #[test]
-fn agent_not_on_allowlist_policy_denied() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
+fn agent_not_on_allowlist_and_forbidden_interpreter_policy_denied() {
+    let env = TestHubAndVault::new("p2-deny", "p2-pass");
     let secret = "agent-deny-secret-value";
-    setup_vault_with_secret(home, secret);
+    env.set_secret("api/github", "token", secret);
+    let helper = compile_env_echo_helper(env._tmp.path(), "p2_unlisted");
 
-    let sock = home.join("runtime/smd.sock");
-    let agent_token = std::fs::read_to_string(home.join("runtime/agent.token")).unwrap();
+    let sock = env.home.join("runtime/smd.sock");
+    let agent_token = std::fs::read_to_string(env.home.join("runtime/agent.token")).unwrap();
     let agent_token = agent_token.trim();
 
-    // printenv is not in default agent allowlist (gh, curl)
-    let resp = rpc_call(
-        &sock,
-        "agent",
-        agent_token,
-        "use.run",
-        serde_json::json!({
-            "with": [{ "secret": "api/github", "as_env": "GITHUB_TOKEN" }],
-            "argv": ["printenv", "GITHUB_TOKEN"],
-            "timeout_ms": 5000
-        }),
-    );
-    assert!(resp.get("error").is_some(), "{resp}");
-    assert_eq!(resp["error"]["data"]["sm_code"], "policy_denied");
-    assert!(!resp.to_string().contains(secret));
+    for bin in [helper.to_str().unwrap(), "printenv", "sh"] {
+        let resp = rpc_call(
+            &sock,
+            "agent",
+            agent_token,
+            "use.run",
+            serde_json::json!({
+                "with": [{ "secret": "api/github", "as_env": "GITHUB_TOKEN" }],
+                "argv": [bin, "GITHUB_TOKEN"],
+                "timeout_ms": 5000
+            }),
+        );
+        assert!(resp.get("error").is_some(), "{resp}");
+        assert_eq!(resp["error"]["data"]["sm_code"], "policy_denied");
+        assert!(!resp.to_string().contains(secret));
+    }
 
-    // audit should record policy_denied without plaintext
-    let audit = std::fs::read_to_string(home.join("vault/audit.log")).unwrap_or_default();
-    assert!(
-        audit.contains("policy_denied") || audit.contains("use.run"),
-        "{audit}"
-    );
+    let audit = std::fs::read_to_string(env.home.join("vault/audit.log")).unwrap_or_default();
+    assert!(audit.contains("policy_denied"), "{audit}");
     assert!(!audit.contains(secret));
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
 fn agent_allowlisted_binary_runs_redacted() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
+    let env = TestHubAndVault::new("p2-agent", "p2-pass");
     let secret = "agent-ok-secret-value-99";
-    setup_vault_with_secret(home, secret);
+    env.set_secret("api/github", "token", secret);
+    let helper = compile_env_echo_helper(env._tmp.path(), "p2_agent_ok");
 
-    // widen agent allowlist to include printenv for this test
-    std::fs::write(
-        home.join("vault/policy.json"),
-        r#"{
-  "version": 1,
-  "run": {
-    "human_allow_all": true,
-    "human_allowed_binaries": [],
-    "agent_allowed_binaries": ["printenv", "gh", "curl"]
-  }
-}
-"#,
-    )
-    .unwrap();
+    let allow = run_sm_in_pty(
+        &env.home,
+        &env.keystore_dir,
+        &["policy", "allow-run", "p2_agent_ok", "--agent"],
+        &[&env.root_password],
+    );
+    assert!(allow.status.success(), "stderr={}", allow.stderr);
 
-    // restart daemon to be safe (policy is read per call, but restart is fine)
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
-    sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "start"])
-        .assert()
-        .success();
-    let sock = home.join("runtime/smd.sock");
-    wait_socket(&sock, Duration::from_secs(8));
-
-    // re-unlock after daemon restart (session is in-process; restart locks)
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_PASSWORD", "p2-pass")
-        .arg("unlock")
-        .assert()
-        .success();
-
-    let agent_token = std::fs::read_to_string(home.join("runtime/agent.token")).unwrap();
+    let sock = env.home.join("runtime/smd.sock");
+    let agent_token = std::fs::read_to_string(env.home.join("runtime/agent.token")).unwrap();
     let agent_token = agent_token.trim();
 
     let resp = rpc_call(
@@ -214,7 +151,7 @@ fn agent_allowlisted_binary_runs_redacted() {
         "use.run",
         serde_json::json!({
             "with": [{ "secret": "api/github", "as_env": "GITHUB_TOKEN" }],
-            "argv": ["printenv", "GITHUB_TOKEN"],
+            "argv": [helper.to_str().unwrap(), "GITHUB_TOKEN"],
             "timeout_ms": 5000
         }),
     );
@@ -225,34 +162,36 @@ fn agent_allowlisted_binary_runs_redacted() {
     assert!(!result.to_string().contains(secret));
     assert!(result["stdout"].as_str().unwrap().contains("REDACTED"));
 
-    let audit = std::fs::read_to_string(home.join("vault/audit.log")).unwrap();
+    let audit = std::fs::read_to_string(env.home.join("vault/audit.log")).unwrap();
     assert!(!audit.contains(secret));
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
 fn human_cli_run_success_without_json() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
+    let env = TestHubAndVault::new("p2-plain", "p2-pass");
     let secret = "cli-plain-path-secret";
-    setup_vault_with_secret(home, secret);
+    env.set_secret("api/github", "token", secret);
+    let helper = compile_env_echo_helper(env._tmp.path(), "p2_plain_echo");
 
-    // Without --json, stdout is still redacted (no plaintext).
-    sm_cmd()
-        .env("SM_HOME", home)
+    let allow = run_sm_in_pty(
+        &env.home,
+        &env.keystore_dir,
+        &["policy", "allow-run", "p2_plain_echo"],
+        &[&env.root_password],
+    );
+    assert!(allow.status.success(), "stderr={}", allow.stderr);
+
+    sm_cmd(&env.home, &env.keystore_dir)
         .args([
             "run",
             "--with",
             "api/github=GITHUB_TOKEN",
             "--",
-            "printenv",
+            helper.to_str().unwrap(),
             "GITHUB_TOKEN",
         ])
         .assert()
         .success()
         .stdout(predicate::str::contains("REDACTED"))
         .stdout(predicate::str::contains(secret).not());
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }

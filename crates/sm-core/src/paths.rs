@@ -74,6 +74,12 @@ impl SmPaths {
         self.vault_dir().join("tombstones.json")
     }
 
+    /// Local-only dual-slot key capsule (`$SM_HOME/device_capsule.json`).
+    /// Never synced or exported in backups / cluster join packages.
+    pub fn device_capsule_file(&self) -> PathBuf {
+        self.root.join("device_capsule.json")
+    }
+
     /// Local-only managed machine identity (`$SM_HOME/machine.json`).
     /// Lives outside `vault/` so sync and migration never overwrite peer identity.
     pub fn machine_file(&self) -> PathBuf {
@@ -94,6 +100,14 @@ impl SmPaths {
 
     pub fn policy_json(&self) -> PathBuf {
         self.vault_dir().join("policy.json")
+    }
+
+    pub fn policy_sig(&self) -> PathBuf {
+        self.vault_dir().join("policy.sig")
+    }
+
+    pub fn get_backoff_file(&self) -> PathBuf {
+        self.runtime_dir().join("get_backoff.json")
     }
 
     pub fn audit_log(&self) -> PathBuf {

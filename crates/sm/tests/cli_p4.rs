@@ -2,27 +2,33 @@
 
 #![cfg(unix)]
 
-use assert_cmd::cargo::cargo_bin_cmd;
+mod common;
+
+use assert_cmd::Command;
 use predicates::prelude::*;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::{Duration, Instant};
-use tempfile::tempdir;
 
-fn sm_cmd() -> assert_cmd::Command {
-    cargo_bin_cmd!("sm")
+fn sm_cmd_in(home: &Path, ks: &Path) -> Command {
+    common::sm_cmd(home, ks)
 }
 
-fn wait_socket(sock: &Path, timeout: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if sock.exists() && UnixStream::connect(sock).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("socket not ready: {}", sock.display());
+fn setup_env() -> common::TestHubAndVault {
+    let env = common::TestHubAndVault::new("p4-node", "p4-pass");
+    env.set_secret("ssh/jump", "password", "p4-jump-password-SECRET");
+    env.set_secret(
+        "ssh/target",
+        "private-key",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nFAKE_P4_TARGET_KEY\n-----END OPENSSH PRIVATE KEY-----\n",
+    );
+    env.set_secret(
+        "ssh/jump-key",
+        "private-key",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nFAKE_P4_JUMP_KEY\n-----END OPENSSH PRIVATE KEY-----\n",
+    );
+    env.set_secret("ssh/target-pw", "password", "p4-target-password-SECRET");
+    env
 }
 
 fn rpc_call(
@@ -61,59 +67,11 @@ fn rpc_call(
     serde_json::from_str(line.trim()).expect("parse response")
 }
 
-fn setup_unlocked(home: &Path) {
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_NO_DAEMON", "1")
-        .env("SM_PASSWORD", "p4-pass")
-        .arg("init")
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_NO_DAEMON", "1")
-        .args(["set", "ssh/jump", "--kind", "password"])
-        .write_stdin("p4-jump-password-SECRET")
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_NO_DAEMON", "1")
-        .args(["set", "ssh/target", "--kind", "private-key"])
-        .write_stdin(
-            "-----BEGIN OPENSSH PRIVATE KEY-----\nFAKE_P4_TARGET_KEY\n-----END OPENSSH PRIVATE KEY-----\n",
-        )
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_NO_DAEMON", "1")
-        .args(["set", "ssh/jump-key", "--kind", "private-key"])
-        .write_stdin(
-            "-----BEGIN OPENSSH PRIVATE KEY-----\nFAKE_P4_JUMP_KEY\n-----END OPENSSH PRIVATE KEY-----\n",
-        )
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_NO_DAEMON", "1")
-        .args(["set", "ssh/target-pw", "--kind", "password"])
-        .write_stdin("p4-target-password-SECRET")
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "start"])
-        .assert()
-        .success();
-    wait_socket(&home.join("runtime/smd.sock"), Duration::from_secs(8));
-}
-
 #[test]
 fn profile_with_jumps_set_get_roundtrip() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    setup_unlocked(home);
+    let env = setup_env();
+    let home = &env.home;
+    let ks = &env.keystore_dir;
 
     let profile_json = home.join("with-jump.json");
     std::fs::write(
@@ -137,15 +95,13 @@ fn profile_with_jumps_set_get_roundtrip() {
     )
     .unwrap();
 
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd_in(home, ks)
         .args(["profile", "set", "--file", profile_json.to_str().unwrap()])
         .assert()
         .success()
         .stdout(predicate::str::contains("prod-jumper"));
 
-    let assert = sm_cmd()
-        .env("SM_HOME", home)
+    let assert = sm_cmd_in(home, ks)
         .args(["profile", "show", "prod-jumper", "--json"])
         .assert()
         .success();
@@ -156,7 +112,6 @@ fn profile_with_jumps_set_get_roundtrip() {
     assert!(!out.contains("p4-jump-password-SECRET"));
     assert!(!out.contains("FAKE_P4_TARGET_KEY"));
 
-    // disk
     let profiles = std::fs::read_dir(home.join("vault/profiles")).unwrap();
     let mut found = false;
     for e in profiles {
@@ -170,15 +125,13 @@ fn profile_with_jumps_set_get_roundtrip() {
         }
     }
     assert!(found);
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
 fn profile_clone_reuses_jump_topology_and_secret_refs_without_values() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    setup_unlocked(home);
+    let env = setup_env();
+    let home = &env.home;
+    let ks = &env.keystore_dir;
 
     let source_json = home.join("source.json");
     std::fs::write(
@@ -198,14 +151,12 @@ fn profile_clone_reuses_jump_topology_and_secret_refs_without_values() {
 }"#,
     )
     .unwrap();
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd_in(home, ks)
         .args(["profile", "set", "--file", source_json.to_str().unwrap()])
         .assert()
         .success();
 
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd_in(home, ks)
         .args([
             "profile",
             "clone",
@@ -218,8 +169,7 @@ fn profile_clone_reuses_jump_topology_and_secret_refs_without_values() {
         .success()
         .stdout(predicate::str::contains("smt_231"));
 
-    let shown = sm_cmd()
-        .env("SM_HOME", home)
+    let shown = sm_cmd_in(home, ks)
         .args(["profile", "show", "smt_231", "--json"])
         .output()
         .unwrap();
@@ -231,15 +181,13 @@ fn profile_clone_reuses_jump_topology_and_secret_refs_without_values() {
     assert!(text.contains("ssh/jump"));
     assert!(!text.contains("p4-target-password-SECRET"));
     assert!(!text.contains("p4-jump-password-SECRET"));
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
 fn use_ssh_with_jumps_executes_without_secret_in_response_or_argv_temps() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    setup_unlocked(home);
+    let env = setup_env();
+    let home = &env.home;
+    let ks = &env.keystore_dir;
 
     let profile_json = home.join("with-jump.json");
     std::fs::write(
@@ -263,8 +211,7 @@ fn use_ssh_with_jumps_executes_without_secret_in_response_or_argv_temps() {
     )
     .unwrap();
 
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd_in(home, ks)
         .args(["profile", "set", "--file", profile_json.to_str().unwrap()])
         .assert()
         .success();
@@ -291,7 +238,6 @@ fn use_ssh_with_jumps_executes_without_secret_in_response_or_argv_temps() {
             "timeout_ms": 4000
         }),
     );
-    // Must not hard-reject with "jump not implemented"
     let body = resp.to_string();
     assert!(
         !body.contains("jump not implemented"),
@@ -301,13 +247,11 @@ fn use_ssh_with_jumps_executes_without_secret_in_response_or_argv_temps() {
         assert!(!body.contains(s), "secret leaked in RPC: {body}");
     }
 
-    // Either result (failed connect OK) or exec_failed — both exercise path
     assert!(
         resp.get("result").is_some() || resp.get("error").is_some(),
         "{resp}"
     );
     if let Some(err) = resp.get("error") {
-        // should not be invalid_params for jumps
         let code = err
             .pointer("/data/sm_code")
             .and_then(|v| v.as_str())
@@ -320,7 +264,6 @@ fn use_ssh_with_jumps_executes_without_secret_in_response_or_argv_temps() {
         }
     }
 
-    // temp cleaned
     let tmp = home.join("runtime/tmp");
     if tmp.is_dir() {
         let leftovers: Vec<_> = std::fs::read_dir(&tmp)
@@ -349,15 +292,12 @@ fn use_ssh_with_jumps_executes_without_secret_in_response_or_argv_temps() {
         audit.contains("use.ssh") || audit.contains("ssh/jump"),
         "{audit}"
     );
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
 fn use_ssh_adhoc_jumps_mixed_auth_and_agent_cannot_get() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    setup_unlocked(home);
+    let env = setup_env();
+    let home = &env.home;
 
     let sock = home.join("runtime/smd.sock");
     let human_token = std::fs::read_to_string(home.join("runtime/human.token")).unwrap();
@@ -365,7 +305,6 @@ fn use_ssh_adhoc_jumps_mixed_auth_and_agent_cannot_get() {
     let agent_token = std::fs::read_to_string(home.join("runtime/agent.token")).unwrap();
     let agent_token = agent_token.trim();
 
-    // jump private_key + target password (mixed reverse of typical)
     let resp = rpc_call(
         &sock,
         "human",
@@ -393,7 +332,6 @@ fn use_ssh_adhoc_jumps_mixed_auth_and_agent_cannot_get() {
     assert!(!body.contains("p4-target-password-SECRET"), "{body}");
     assert!(!body.contains("FAKE_P4_JUMP_KEY"), "{body}");
 
-    // agent can use.ssh (may fail connect) but not secret.get
     let agent_ssh = rpc_call(
         &sock,
         "agent",
@@ -436,15 +374,13 @@ fn use_ssh_adhoc_jumps_mixed_auth_and_agent_cannot_get() {
         serde_json::json!({ "name": "ssh/target" }),
     );
     assert_eq!(get_target["error"]["data"]["sm_code"], "permission_denied");
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
 fn two_jumps_profile_and_empty_command_still_invalid() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    setup_unlocked(home);
+    let env = setup_env();
+    let home = &env.home;
+    let ks = &env.keystore_dir;
 
     let profile_json = home.join("two-jump.json");
     std::fs::write(
@@ -472,14 +408,12 @@ fn two_jumps_profile_and_empty_command_still_invalid() {
     )
     .unwrap();
 
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd_in(home, ks)
         .args(["profile", "set", "--file", profile_json.to_str().unwrap()])
         .assert()
         .success();
 
-    let show = sm_cmd()
-        .env("SM_HOME", home)
+    let show = sm_cmd_in(home, ks)
         .args(["profile", "show", "two-hop"])
         .assert()
         .success();
@@ -505,7 +439,6 @@ fn two_jumps_profile_and_empty_command_still_invalid() {
     );
     assert_eq!(empty["error"]["data"]["sm_code"], "invalid_params");
 
-    // Execute two-hop (will fail connect) — must not reject jumps
     let resp = rpc_call(
         &sock,
         "human",
@@ -519,6 +452,4 @@ fn two_jumps_profile_and_empty_command_still_invalid() {
     );
     assert!(!resp.to_string().contains("jump not implemented"), "{resp}");
     assert!(!resp.to_string().contains("p4-jump-password-SECRET"));
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }

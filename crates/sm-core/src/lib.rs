@@ -1,9 +1,11 @@
 //! Core vault, crypto, paths, and types for the `sm` secret manager.
 
 pub mod audit;
+pub mod capsule;
 pub mod crypto;
 pub mod error;
 pub mod hub_e2ee;
+pub mod keystore;
 pub mod machine;
 pub mod migrate;
 pub mod paths;
@@ -18,6 +20,14 @@ pub mod vault;
 pub mod workspace;
 
 pub use audit::{append as audit_append, tail as audit_tail, AuditEvent};
+pub use capsule::{
+    CapsuleCreateParams, DeviceCapsule, EmergencySlot, EmergencySlotPayload, LocalBackoff,
+    OnlineSlot, OnlineSlotPayload, DEVICE_CAPSULE_FORMAT_VERSION,
+};
+pub use crypto::{
+    combine_master_shares, split_master_key, DisasterSlot, DisasterSlotPayload, MasterKey,
+    MasterWrap, RecoveryKey,
+};
 pub use error::{Error, ErrorCode, Result};
 pub use hub_e2ee::{
     compute_hub_auth_mac, compute_hub_auth_mac_b64, ct_eq, decode_base64, derive_cluster_id,
@@ -28,21 +38,26 @@ pub use hub_e2ee::{
     HUB_CHALLENGE_NONCE_LEN, HUB_E2EE_CLOCK_SKEW_SECS, HUB_E2EE_MAGIC, HUB_E2EE_VERSION,
     HUB_REPLAY_CACHE_CAPACITY, MAX_HUB_E2EE_FRAME_BYTES,
 };
+pub use keystore::{DeviceKeystore, DEVICE_KEYSTORE_ENV, DEVICE_KEY_LEN, MACOS_KEYCHAIN_SERVICE};
 pub use machine::{
     current_platform, decode_cluster_key, encode_cluster_key, generate_cluster_key,
     validate_machine_id, validate_machine_name, validate_machine_selector, LocalMachineIdentity,
     MachineRecord, MachineStore, CLUSTER_KEY_LEN,
 };
 pub use migrate::{
-    convert_legacy_v1, export_join_package, export_package, import_join_package, import_package,
-    ClusterJoinBootstrap, ExportOptions, ExportSummary, ImportSummary, MigrationKey,
-    MigrationWarning, CLUSTER_JOIN_FORMAT_VERSION,
+    convert_legacy_v1, export_join_package, export_join_package_with_hub_token, export_package,
+    import_join_package, import_join_package_with_hub_token, import_package, ClusterJoinBootstrap,
+    ExportOptions, ExportSummary, ImportSummary, MigrationKey, MigrationWarning,
+    CLUSTER_JOIN_FORMAT_VERSION,
 };
 pub use paths::SmPaths;
 pub use platform::{
     platform_paths, private_fs, PlatformPaths, PrivateFs, PrivateLock, PrivateTemp,
 };
-pub use policy::{HttpPolicy, Policy, PolicyPrincipal, TransferPolicy, DEFAULT_POLICY_JSON};
+pub use policy::{
+    is_forbidden_secret_run_binary, HttpPolicy, Policy, PolicyPrincipal, TransferPolicy,
+    DEFAULT_POLICY_JSON,
+};
 pub use profile::{
     collect_secret_refs, validate_config_data, validate_ssh_host, validate_ssh_user,
     validate_strict_host_key_checking, ConfigProfile, ConfigProfileInput, JumpHop, Profile,
@@ -64,7 +79,7 @@ pub use types::{
     normalize_description, resolve_expires_at_patch, validate_description, EntryMeta, SecretKind,
     SecretPayload, SweepSummary, SyncScope, MAX_DESCRIPTION_LEN,
 };
-pub use vault::{Vault, VaultStatus, FORMAT_VERSION};
+pub use vault::{InitShardedOutcome, Vault, VaultStatus, FORMAT_VERSION};
 pub use workspace::{
     validate_workspace_name, WorkspaceEntry, WorkspaceMode, WorkspaceStore,
     WORKSPACES_FORMAT_VERSION,

@@ -31,7 +31,6 @@ use crate::migrate::acquire_mutation_lock;
 use crate::paths::SmPaths;
 use crate::platform::private_fs;
 use crate::profile::{profile_file_path, validate_secret_ref_name, Profile, ProfileStore};
-use crate::session::Session;
 use crate::tombstone::{
     merge_tombstone_lists, tombstone_version_key, SyncItemKind, TombstoneRecord, TombstoneStore,
 };
@@ -228,10 +227,7 @@ fn read_local_lineage(
     paths: &SmPaths,
     manifest: &Manifest,
 ) -> Result<(Option<String>, Option<String>)> {
-    let vault_lineage = manifest
-        .lineage_id
-        .clone()
-        .or_else(|| Session::load(paths).ok().map(|mk| mk.lineage_id()));
+    let vault_lineage = manifest.lineage_id.clone();
     let wrap_path = paths.master_wrap();
     private_fs().validate_private_regular_file(&wrap_path)?;
     let wrap_bytes = fs::read(&wrap_path)?;
@@ -1179,8 +1175,11 @@ mod tests {
         LocalMachineIdentity,
         LocalMachineIdentity,
         String,
+        crate::crypto::MasterKey,
+        std::sync::MutexGuard<'static, ()>,
     ) {
         let base = tempdir().unwrap();
+        let ks_guard = crate::keystore::test_keystore_guard(&base.path().join("keystore"));
         let dir_a = base.path().join("node-a");
         let dir_b = base.path().join("node-b");
         let pkg = base.path().join("seed.smpkg");
@@ -1190,18 +1189,20 @@ mod tests {
 
         let vault_a = Vault::new(paths_a.clone());
         let password = "shared-vault-password".to_string();
-        vault_a.init(&password).unwrap();
+        let outcome = vault_a
+            .init_sharded(&password, "mac-a", None, None)
+            .unwrap();
+        let mk = outcome.master_key.clone();
 
         let mig_key = MigrationKey::generate();
         export_package(&paths_a, &pkg, &mig_key, ExportOptions::default()).unwrap();
         import_package(&pkg, &paths_b, &mig_key).unwrap();
-        Vault::new(paths_b.clone()).unlock(&password).unwrap();
 
-        let id_a = LocalMachineIdentity::init_cluster(&paths_a, "mac-a").unwrap();
+        let id_a = LocalMachineIdentity::load(&paths_a).unwrap();
         let id_b =
             LocalMachineIdentity::join_cluster(&paths_b, "linux-b", &id_a.cluster_key).unwrap();
 
-        (base, paths_a, paths_b, id_a, id_b, password)
+        (base, paths_a, paths_b, id_a, id_b, password, mk, ks_guard)
     }
 
     #[test]
@@ -1238,7 +1239,7 @@ mod tests {
 
     #[test]
     fn bidirectional_sync_converges_and_works_while_locked() {
-        let (base, paths_a, paths_b, id_a, id_b, password) = setup_cluster_pair();
+        let (base, paths_a, paths_b, id_a, id_b, _password, mk, _ks_g) = setup_cluster_pair();
         let vault_a = Vault::new(paths_a.clone());
         let vault_b = Vault::new(paths_b.clone());
         let prof_a = ProfileStore::new(paths_a.clone());
@@ -1260,7 +1261,8 @@ mod tests {
 
         // Populate distinct secrets, profiles, and machine records on both nodes.
         vault_a
-            .set_with_description(
+            .set_with_description_and_master(
+                &mk,
                 "api/alpha",
                 SecretKind::Token,
                 "secret-alpha-plaintext".into(),
@@ -1268,7 +1270,8 @@ mod tests {
             )
             .unwrap();
         vault_b
-            .set_with_description(
+            .set_with_description_and_master(
+                &mk,
                 "api/beta",
                 SecretKind::Token,
                 "secret-beta-plaintext".into(),
@@ -1278,7 +1281,8 @@ mod tests {
 
         // Concurrent same-name, different-ID secret conflict!
         let conflict_a = vault_a
-            .set_with_description(
+            .set_with_description_and_master(
+                &mk,
                 "shared/conflict",
                 SecretKind::Password,
                 "val-from-a".into(),
@@ -1287,7 +1291,8 @@ mod tests {
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(15));
         let conflict_b = vault_b
-            .set_with_description(
+            .set_with_description_and_master(
+                &mk,
                 "shared/conflict",
                 SecretKind::Password,
                 "val-from-b".into(),
@@ -1335,9 +1340,8 @@ mod tests {
             .upsert(id_b.to_machine_record(Some("Node B".into()), true).unwrap())
             .unwrap();
 
-        // Lock node B before syncing: export + merge must succeed without master key!
-        vault_b.lock().unwrap();
-        assert!(!vault_b.is_unlocked());
+        // Export + merge work purely on ciphertext without any disk session!
+        assert!(!paths_b.session_file().exists());
 
         let bundle_a = export_sync_bundle(&paths_a).unwrap();
         let bundle_b = export_sync_bundle(&paths_b).unwrap();
@@ -1353,7 +1357,7 @@ mod tests {
         assert_eq!(sum_b.secrets_added, 1); // api/alpha
         assert_eq!(sum_b.secrets_updated, 0); // conflict_b won locally on B
         assert_eq!(sum_b.profiles_added, 1);
-        assert_eq!(sum_b.machines_added, 1);
+        assert_eq!(sum_b.machines_added, 0); // mac-a was already present from seed export
 
         assert_eq!(sum_a.secrets_added, 1); // api/beta
         assert_eq!(sum_a.secrets_updated, 1); // conflict_b replaced conflict_a on A
@@ -1364,31 +1368,35 @@ mod tests {
         assert!(!paths_a.entry_path(&conflict_a.id).exists());
         assert!(paths_a.entry_path(&conflict_b.id).is_file());
 
-        // Unlock B and verify both sides converged to exact same entries, values, profiles, machines.
-        vault_b.unlock(&password).unwrap();
         assert_eq!(vault_a.list().unwrap(), vault_b.list().unwrap());
         assert_eq!(
-            vault_a.get("api/alpha").unwrap().value(),
+            vault_a.get_with_master(&mk, "api/alpha").unwrap().value(),
             "secret-alpha-plaintext"
         );
         assert_eq!(
-            vault_b.get("api/alpha").unwrap().value(),
+            vault_b.get_with_master(&mk, "api/alpha").unwrap().value(),
             "secret-alpha-plaintext"
         );
         assert_eq!(
-            vault_a.get("api/beta").unwrap().value(),
+            vault_a.get_with_master(&mk, "api/beta").unwrap().value(),
             "secret-beta-plaintext"
         );
         assert_eq!(
-            vault_b.get("api/beta").unwrap().value(),
+            vault_b.get_with_master(&mk, "api/beta").unwrap().value(),
             "secret-beta-plaintext"
         );
         assert_eq!(
-            vault_a.get("shared/conflict").unwrap().value(),
+            vault_a
+                .get_with_master(&mk, "shared/conflict")
+                .unwrap()
+                .value(),
             "val-from-b"
         );
         assert_eq!(
-            vault_b.get("shared/conflict").unwrap().value(),
+            vault_b
+                .get_with_master(&mk, "shared/conflict")
+                .unwrap()
+                .value(),
             "val-from-b"
         );
         assert_eq!(
@@ -1443,43 +1451,50 @@ mod tests {
         export_package(&paths_a, &mig_pkg, &mig_key, ExportOptions::default()).unwrap();
         import_package(&mig_pkg, &migrated_target, &mig_key).unwrap();
         let mig_vault = Vault::new(migrated_target);
-        mig_vault.unlock(&password).unwrap();
         assert_eq!(
-            mig_vault.get("shared/conflict").unwrap().value(),
+            mig_vault
+                .get_with_master(&mk, "shared/conflict")
+                .unwrap()
+                .value(),
             "val-from-b"
         );
     }
 
     #[test]
     fn tombstone_prevents_resurrection_and_recreate_supersedes_tombstone() {
-        let (_base, paths_a, paths_b, _id_a, _id_b, _password) = setup_cluster_pair();
+        let (_base, paths_a, paths_b, _id_a, _id_b, _password, mk, _ks_g) = setup_cluster_pair();
         let vault_a = Vault::new(paths_a.clone());
         let vault_b = Vault::new(paths_b.clone());
 
-        // Step 1: A creates `ephemeral` (rev=1), syncs to B.
         vault_a
-            .set("ephemeral", SecretKind::Token, "v1".into())
+            .set_with_master(&mk, "ephemeral", SecretKind::Token, "v1".into())
             .unwrap();
         let stale_bundle_v1 = export_sync_bundle(&paths_a).unwrap();
         merge_sync_bundle(&paths_b, &stale_bundle_v1).unwrap();
-        assert_eq!(vault_b.get("ephemeral").unwrap().value(), "v1");
+        assert_eq!(
+            vault_b.get_with_master(&mk, "ephemeral").unwrap().value(),
+            "v1"
+        );
 
-        // Step 2: A deletes `ephemeral` (tombstone rev=2), syncs to B -> B deletes it.
-        vault_a.rm("ephemeral").unwrap();
+        vault_a.rm_with_master(&mk, "ephemeral").unwrap();
         let delete_bundle = export_sync_bundle(&paths_a).unwrap();
         let del_summary = merge_sync_bundle(&paths_b, &delete_bundle).unwrap();
         assert_eq!(del_summary.secrets_deleted, 1);
-        assert!(matches!(vault_b.get("ephemeral"), Err(Error::NotFound(_))));
+        assert!(matches!(
+            vault_b.get_with_master(&mk, "ephemeral"),
+            Err(Error::NotFound(_))
+        ));
 
-        // Step 3: Stale peer replays old bundle containing `ephemeral` (rev=1).
-        // Tombstone (rev=2) must prevent resurrection on both A and B!
         let replay_b = merge_sync_bundle(&paths_b, &stale_bundle_v1).unwrap();
         assert_eq!(replay_b.secrets_added, 0);
-        assert!(matches!(vault_b.get("ephemeral"), Err(Error::NotFound(_))));
+        assert!(matches!(
+            vault_b.get_with_master(&mk, "ephemeral"),
+            Err(Error::NotFound(_))
+        ));
 
-        // Step 4: A recreates `ephemeral` (rev=3 > tombstone rev=2), syncs to B -> B accepts new entry!
         let recreated = vault_a
-            .set_with_description(
+            .set_with_description_and_master(
+                &mk,
                 "ephemeral",
                 SecretKind::Token,
                 "v2-reborn".into(),
@@ -1490,7 +1505,10 @@ mod tests {
         let reborn_bundle = export_sync_bundle(&paths_a).unwrap();
         let reborn_sum = merge_sync_bundle(&paths_b, &reborn_bundle).unwrap();
         assert_eq!(reborn_sum.secrets_added, 1);
-        assert_eq!(vault_b.get("ephemeral").unwrap().value(), "v2-reborn");
+        assert_eq!(
+            vault_b.get_with_master(&mk, "ephemeral").unwrap().value(),
+            "v2-reborn"
+        );
         assert_eq!(
             vault_b
                 .describe("ephemeral")
@@ -1503,10 +1521,11 @@ mod tests {
 
     #[test]
     fn seal_and_open_sync_bundle_roundtrip_and_rejects_tamper_or_wrong_key() {
-        let (_base, paths_a, _paths_b, id_a, _id_b, _password) = setup_cluster_pair();
+        let (_base, paths_a, _paths_b, id_a, _id_b, _password, mk, _ks_g) = setup_cluster_pair();
         let vault_a = Vault::new(paths_a.clone());
         vault_a
-            .set_with_description(
+            .set_with_description_and_master(
+                &mk,
                 "secret/sealed",
                 SecretKind::Token,
                 "top-secret-plaintext".into(),
@@ -1582,23 +1601,27 @@ mod tests {
     #[test]
     fn vault_lineage_guard_blocks_distinct_vaults_and_allows_migrated_after_password_change() {
         let base = tempdir().unwrap();
+        let _ks_g = crate::keystore::test_keystore_guard(&base.path().join("keystore"));
         let paths_a = SmPaths::from_root(base.path().join("vault-a"));
         let paths_b = SmPaths::from_root(base.path().join("vault-b"));
         let paths_a_clone = SmPaths::from_root(base.path().join("vault-a-clone"));
 
         let vault_a = Vault::new(paths_a.clone());
         let vault_b = Vault::new(paths_b.clone());
-        vault_a.init("pw-a").unwrap();
-        vault_b.init("pw-b").unwrap();
+        let out_a = vault_a.init_sharded("pw-a", "node-a", None, None).unwrap();
+        let out_b = vault_b.init_sharded("pw-b", "node-b", None, None).unwrap();
+        let mk_a = out_a.master_key.clone();
+        let mk_b = out_b.master_key.clone();
+        let rec_a = crate::crypto::RecoveryKey::from_base32(&out_a.recovery_key).unwrap();
 
         vault_a
-            .set("from/a", SecretKind::Token, "secret-a".into())
+            .set_with_master(&mk_a, "from/a", SecretKind::Token, "secret-a".into())
             .unwrap();
         vault_b
-            .set("from/b", SecretKind::Token, "secret-b".into())
+            .set_with_master(&mk_b, "from/b", SecretKind::Token, "secret-b".into())
             .unwrap();
 
-        // 1. Unlocked distinct vaults must fail with `vault lineage mismatch`.
+        // 1. Distinct vaults must fail with `vault lineage mismatch`.
         let bundle_b = export_sync_bundle(&paths_b).unwrap();
         assert!(bundle_b.vault_lineage_id.is_some());
         assert!(bundle_b.recovery_lineage_id.is_some());
@@ -1607,12 +1630,12 @@ mod tests {
             matches!(&err, Error::InvalidInput(msg) if msg.contains("vault lineage mismatch")),
             "expected lineage mismatch error, got: {err:?}"
         );
-        // Ensure zero state leaked from B into A.
-        assert!(matches!(vault_a.get("from/b"), Err(Error::NotFound(_))));
+        assert!(matches!(
+            vault_a.get_with_master(&mk_a, "from/b"),
+            Err(Error::NotFound(_))
+        ));
 
-        // 2. Locked legacy vaults (without `manifest.lineage_id`) are still blocked via `recovery_lineage_id`.
-        vault_a.lock().unwrap();
-        vault_b.lock().unwrap();
+        // 2. Legacy manifests (without `manifest.lineage_id`) are still blocked via `disaster_slot_lineage_id`.
         for p in [&paths_a, &paths_b] {
             let mut m = Manifest::load_from(p).unwrap();
             m.lineage_id = None;
@@ -1628,25 +1651,38 @@ mod tests {
         );
 
         // 3. Same-lineage migrated vault succeeds even after rotating password on one peer.
-        vault_a.unlock("pw-a").unwrap();
+        let mut m_a_restore = Manifest::load_from(&paths_a).unwrap();
+        m_a_restore.lineage_id = Some(mk_a.lineage_id());
+        m_a_restore.save_to(&paths_a).unwrap();
         let pkg = base.path().join("a.smpkg");
         let mig_key = MigrationKey::generate();
         export_package(&paths_a, &pkg, &mig_key, ExportOptions::default()).unwrap();
         import_package(&pkg, &paths_a_clone, &mig_key).unwrap();
         let vault_clone = Vault::new(paths_a_clone.clone());
-        vault_clone.unlock("pw-a").unwrap();
-        vault_clone.change_password("pw-a", "pw-a-rotated").unwrap();
         vault_clone
-            .set("from/clone", SecretKind::Token, "secret-clone".into())
+            .change_password_v2("pw-a", &rec_a, "pw-a-rotated")
+            .unwrap();
+        vault_clone
+            .set_with_master(
+                &mk_a,
+                "from/clone",
+                SecretKind::Token,
+                "secret-clone".into(),
+            )
             .unwrap();
 
         let bundle_clone = export_sync_bundle(&paths_a_clone).unwrap();
         let summary = merge_sync_bundle(&paths_a, &bundle_clone).unwrap();
         assert_eq!(summary.secrets_added, 1);
-        assert_eq!(vault_a.get("from/clone").unwrap().value(), "secret-clone");
+        assert_eq!(
+            vault_a
+                .get_with_master(&mk_a, "from/clone")
+                .unwrap()
+                .value(),
+            "secret-clone"
+        );
 
-        // 4. Locked peer with missing manifest.lineage_id inherits it after recovery_lineage match.
-        vault_a.lock().unwrap();
+        // 4. Peer with missing manifest.lineage_id inherits it after disaster_slot lineage match.
         let mut m_a = Manifest::load_from(&paths_a).unwrap();
         m_a.lineage_id = None;
         m_a.save_to(&paths_a).unwrap();
@@ -1659,7 +1695,7 @@ mod tests {
 
     #[test]
     fn retired_machine_zombie_bundle_is_ignored_even_without_secret_tombstone() {
-        let (_base, paths_a, paths_b, id_a, id_b, _password) = setup_cluster_pair();
+        let (_base, paths_a, paths_b, id_a, id_b, _password, mk, _ks_g) = setup_cluster_pair();
         let vault_a = Vault::new(paths_a.clone());
         let vault_b = Vault::new(paths_b.clone());
         let prof_b = ProfileStore::new(paths_b.clone());
@@ -1673,9 +1709,8 @@ mod tests {
             .upsert(id_b.to_machine_record(None, false).unwrap())
             .unwrap();
 
-        // Machine B creates a secret and a profile, then exports an old bundle (6 months ago).
         vault_b
-            .set("zombie/secret", SecretKind::Token, "old-secret".into())
+            .set_with_master(&mk, "zombie/secret", SecretKind::Token, "old-secret".into())
             .unwrap();
         prof_b
             .set_config(ConfigProfileInput {
@@ -1690,20 +1725,23 @@ mod tests {
             .unwrap();
         let stale_bundle_b = export_sync_bundle(&paths_b).unwrap();
 
-        // Initial sync brings B's state onto A.
         merge_sync_bundle(&paths_a, &stale_bundle_b).unwrap();
-        assert_eq!(vault_a.get("zombie/secret").unwrap().value(), "old-secret");
+        assert_eq!(
+            vault_a
+                .get_with_master(&mk, "zombie/secret")
+                .unwrap()
+                .value(),
+            "old-secret"
+        );
         assert!(ProfileStore::new(paths_a.clone()).get("zombie/cfg").is_ok());
         assert!(mach_a.get_by_id(&id_b.machine_id).is_ok());
 
-        // A deletes the secret, the profile, and retires machine B.
-        vault_a.rm("zombie/secret").unwrap();
+        vault_a.rm_with_master(&mk, "zombie/secret").unwrap();
         ProfileStore::new(paths_a.clone())
             .delete("zombie/cfg")
             .unwrap();
         mach_a.remove(&id_b.machine_id).unwrap();
 
-        // Simulate secret/profile tombstones having been pruned/removed, leaving ONLY B's machine tombstone!
         let only_machine_tombs: Vec<TombstoneRecord> = TombstoneStore::new(paths_a.clone())
             .list()
             .unwrap()
@@ -1721,7 +1759,6 @@ mod tests {
             vec![id_b.machine_id.clone()]
         );
 
-        // Replay B's stale bundle into A: hard immunity must ignore all secrets/profiles/machines.
         let mut stale_with_extra_tomb = stale_bundle_b.clone();
         stale_with_extra_tomb.tombstones.push(TombstoneRecord {
             kind: SyncItemKind::Machine,
@@ -1739,9 +1776,8 @@ mod tests {
         assert_eq!(summary.machines_added, 0);
         assert_eq!(summary.tombstones_added, 1);
 
-        // Neither the secret, profile, nor machine B resurrected!
         assert!(matches!(
-            vault_a.get("zombie/secret"),
+            vault_a.get_with_master(&mk, "zombie/secret"),
             Err(Error::NotFound(_))
         ));
         assert!(matches!(
@@ -1761,8 +1797,6 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        // If machine B is explicitly resurrected with revision > tombstone.revision,
-        // `list_retired_machine_ids` excludes it and fresh bundles merge normally again.
         let resurrected_b = mach_a.upsert(rec_b).unwrap();
         assert!(resurrected_b.revision > only_machine_tombs[0].revision);
         assert_eq!(
@@ -1770,24 +1804,27 @@ mod tests {
             vec!["retired-other-machine".to_string()]
         );
 
-        // Sync the resurrection record to B so B's bundle carries revision > tombstone.revision.
         let bundle_a_resurrect = export_sync_bundle(&paths_a).unwrap();
         merge_sync_bundle(&paths_b, &bundle_a_resurrect).unwrap();
         vault_b
-            .set("reborn/secret", SecretKind::Token, "fresh-val".into())
+            .set_with_master(&mk, "reborn/secret", SecretKind::Token, "fresh-val".into())
             .unwrap();
         let fresh_bundle_b = export_sync_bundle(&paths_b).unwrap();
         let reborn_sum = merge_sync_bundle(&paths_a, &fresh_bundle_b).unwrap();
         assert!(!reborn_sum.ignored_retired_source);
-        // Both `reborn/secret` and B's retained `zombie/secret` (whose secret tombstone we removed)
-        // now merge normally, proving only the retired-machine guard blocked it earlier.
         assert_eq!(reborn_sum.secrets_added, 2);
-        assert_eq!(vault_a.get("reborn/secret").unwrap().value(), "fresh-val");
+        assert_eq!(
+            vault_a
+                .get_with_master(&mk, "reborn/secret")
+                .unwrap()
+                .value(),
+            "fresh-val"
+        );
     }
 
     #[test]
     fn sync_isolates_local_scope_and_drops_expired_or_forged_local_items() {
-        let (_base, paths_a, paths_b, _id_a, _id_b, _password) = setup_cluster_pair();
+        let (_base, paths_a, paths_b, _id_a, _id_b, _password, mk, _ks_g) = setup_cluster_pair();
         let vault_a = Vault::new(paths_a.clone());
         let vault_b = Vault::new(paths_b.clone());
         let prof_a = ProfileStore::new(paths_a.clone());
@@ -1795,9 +1832,9 @@ mod tests {
 
         let past = Utc::now() - chrono::Duration::seconds(10);
 
-        // Node A has local-only items, an expired cluster item, and a live cluster item.
         let local_sec_a = vault_a
-            .set_entry_with_options(
+            .set_entry_with_options_and_master(
+                &mk,
                 "shared/secret",
                 SecretKind::Token,
                 "a-local-secret".into(),
@@ -1818,7 +1855,8 @@ mod tests {
             })
             .unwrap();
         vault_a
-            .set_entry_with_options(
+            .set_entry_with_options_and_master(
+                &mk,
                 "exp/on-a",
                 SecretKind::Token,
                 "gone".into(),
@@ -1828,7 +1866,8 @@ mod tests {
             )
             .unwrap();
         vault_a
-            .set_entry_with_options(
+            .set_entry_with_options_and_master(
+                &mk,
                 "exp/local-on-a",
                 SecretKind::Token,
                 "gone-local".into(),
@@ -1838,10 +1877,9 @@ mod tests {
             )
             .unwrap();
         vault_a
-            .set("cluster/item", SecretKind::Token, "from-a-sync".into())
+            .set_with_master(&mk, "cluster/item", SecretKind::Token, "from-a-sync".into())
             .unwrap();
 
-        // Export sweeps expired entries and excludes all Local entries.
         let bundle_a = export_sync_bundle(&paths_a).unwrap();
         assert_eq!(bundle_a.secrets.len(), 1);
         assert_eq!(bundle_a.secrets[0].meta.name, "cluster/item");
@@ -1852,19 +1890,24 @@ mod tests {
             .iter()
             .any(|t| t.name == "exp/local-on-a"));
 
-        // Node B merges A's bundle: receives only cluster/item.
         merge_sync_bundle(&paths_b, &bundle_a).unwrap();
-        assert_eq!(vault_b.get("cluster/item").unwrap().value(), "from-a-sync");
+        assert_eq!(
+            vault_b
+                .get_with_master(&mk, "cluster/item")
+                .unwrap()
+                .value(),
+            "from-a-sync"
+        );
         assert!(matches!(
-            vault_b.get("shared/secret"),
+            vault_b.get_with_master(&mk, "shared/secret"),
             Err(Error::NotFound(_))
         ));
         assert!(matches!(prof_b.get("shared/cfg"), Err(Error::NotFound(_))));
 
-        // Node B creates higher-revision Cluster items with the same names as A's Local items.
         for _ in 0..3 {
             vault_b
-                .set(
+                .set_with_master(
+                    &mk,
                     "shared/secret",
                     SecretKind::Token,
                     "b-cluster-secret".into(),
@@ -1890,7 +1933,10 @@ mod tests {
         assert_eq!(sum_live.profiles_updated, 0);
         assert!(sum_live.skipped >= 2);
         assert_eq!(
-            vault_a.get("shared/secret").unwrap().value(),
+            vault_a
+                .get_with_master(&mk, "shared/secret")
+                .unwrap()
+                .value(),
             "a-local-secret"
         );
         assert_eq!(
@@ -1898,8 +1944,7 @@ mod tests {
             "a-local"
         );
 
-        // Node B deletes both items and sends tombstones (plus tombstones targeting A's exact ids).
-        vault_b.rm("shared/secret").unwrap();
+        vault_b.rm_with_master(&mk, "shared/secret").unwrap();
         prof_b.delete("shared/cfg").unwrap();
         let mut bundle_b_tomb = export_sync_bundle(&paths_b).unwrap();
         bundle_b_tomb.tombstones.push(TombstoneRecord {
@@ -1922,7 +1967,10 @@ mod tests {
         assert_eq!(sum_tomb.secrets_deleted, 0);
         assert_eq!(sum_tomb.profiles_deleted, 0);
         assert_eq!(
-            vault_a.get("shared/secret").unwrap().value(),
+            vault_a
+                .get_with_master(&mk, "shared/secret")
+                .unwrap()
+                .value(),
             "a-local-secret"
         );
         assert_eq!(
@@ -1930,7 +1978,6 @@ mod tests {
             "a-local"
         );
 
-        // Defensively drop forged Local and already-expired items from remote bundles.
         let mut forged = bundle_a;
         let mut forged_sec = forged.secrets[0].clone();
         forged_sec.meta.id = Uuid::new_v4().to_string();
@@ -1948,18 +1995,17 @@ mod tests {
         assert_eq!(sum_forged.secrets_added, 0);
         assert_eq!(sum_forged.skipped, 2);
         assert!(matches!(
-            vault_b.get("forged/local"),
+            vault_b.get_with_master(&mk, "forged/local"),
             Err(Error::NotFound(_))
         ));
         assert!(matches!(
-            vault_b.get("forged/expired"),
+            vault_b.get_with_master(&mk, "forged/expired"),
             Err(Error::NotFound(_))
         ));
 
-        // Cluster -> Local downgrade on A propagates tombstone to delete B's copy,
-        // while A retains its local-scoped copy.
         vault_a
-            .set_entry_with_options(
+            .set_entry_with_options_and_master(
+                &mk,
                 "cluster/item",
                 SecretKind::Token,
                 "now-local-on-a".into(),
@@ -1980,11 +2026,14 @@ mod tests {
         let sum_down = merge_sync_bundle(&paths_b, &downgrade_bundle).unwrap();
         assert_eq!(sum_down.secrets_deleted, 1);
         assert!(matches!(
-            vault_b.get("cluster/item"),
+            vault_b.get_with_master(&mk, "cluster/item"),
             Err(Error::NotFound(_))
         ));
         assert_eq!(
-            vault_a.get("cluster/item").unwrap().value(),
+            vault_a
+                .get_with_master(&mk, "cluster/item")
+                .unwrap()
+                .value(),
             "now-local-on-a"
         );
     }

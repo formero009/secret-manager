@@ -1,48 +1,28 @@
-//! Integration tests verifying the standardized CLI syntax (no legacy flag aliases).
+//! Integration tests verifying the standardized CLI syntax (no legacy flag aliases)
+//! and Stage 3 strict TTY prompt rules.
 
 #![cfg(unix)]
 
-use assert_cmd::cargo::cargo_bin_cmd;
+mod common;
+
+use common::{
+    extract_recovery_key, run_sm_in_pty, sm_cmd, wait_socket, DaemonGuard, TestHubAndVault,
+};
 use predicates::prelude::*;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tempfile::tempdir;
-
-fn sm_cmd() -> assert_cmd::Command {
-    cargo_bin_cmd!("sm")
-}
-
-fn wait_socket(sock: &Path, timeout: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if sock.exists() && std::os::unix::net::UnixStream::connect(sock).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("socket not ready: {}", sock.display());
-}
-
-struct DaemonGuard {
-    home: std::path::PathBuf,
-}
-
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        let _ = sm_cmd()
-            .env("SM_HOME", &self.home)
-            .args(["daemon", "stop"])
-            .ok();
-    }
-}
 
 #[test]
 fn legacy_cli_flags_and_old_subcommands_are_rejected() {
+    let dir = tempdir().unwrap();
+    let ks = dir.path().join("ks");
     let rejected_cases: &[&[&str]] = &[
         &["init", "--password", "plaintext"],
         &["unlock", "--password", "plaintext"],
+        &["unlock", "--password-stdin"],
+        &["offline-unlock", "--password-stdin"],
         &["passwd", "--new-password", "plaintext"],
         &["set", "k", "--kind", "private_key"],
         &["run", "-w", "a", "--timeout-ms", "1000", "--", "true"],
@@ -69,7 +49,7 @@ fn legacy_cli_flags_and_old_subcommands_are_rejected() {
     ];
 
     for args in rejected_cases {
-        sm_cmd()
+        sm_cmd(dir.path(), &ks)
             .args(*args)
             .assert()
             .failure()
@@ -78,66 +58,56 @@ fn legacy_cli_flags_and_old_subcommands_are_rejected() {
 }
 
 #[test]
-fn password_stdin_secret_group_aliases_describe_and_show_commands() {
+fn password_stdin_init_secret_group_aliases_describe_and_show_commands() {
     let dir = tempdir().unwrap();
     let home = dir.path().join("sm-home");
+    let ks = dir.path().join("keystore");
     let ws = dir.path().join("ws-demo");
     std::fs::create_dir_all(&ws).unwrap();
 
-    // init / lock / unlock / passwd using --password-stdin (no argv plaintext)
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .env("SM_NO_DAEMON", "1")
-        .args(["init", "--password-stdin"])
+    let init_out = sm_cmd(&home, &ks)
+        .args(["init", "--name", "mac-main", "--password-stdin"])
         .write_stdin("pass-one\n")
         .assert()
         .success();
+    let recovery = extract_recovery_key(&String::from_utf8_lossy(&init_out.get_output().stdout));
 
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .env("SM_NO_DAEMON", "1")
-        .arg("lock")
+    let _guard = DaemonGuard::new(&home, &ks);
+    sm_cmd(&home, &ks)
+        .args(["daemon", "start"])
         .assert()
         .success();
+    wait_socket(&home.join("runtime/smd.sock"), Duration::from_secs(8));
 
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .env("SM_NO_DAEMON", "1")
-        .args(["unlock", "--password-stdin"])
-        .write_stdin("pass-one\n")
-        .assert()
-        .success();
+    let off1 = run_sm_in_pty(
+        &home,
+        &ks,
+        &["offline-unlock", "--ttl", "2m"],
+        &["pass-one"],
+    );
+    assert!(off1.status.success(), "stderr={}", off1.stderr);
 
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .env("SM_NO_DAEMON", "1")
-        .args(["passwd", "--password-stdin"])
-        .write_stdin("pass-one\npass-two\n")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Recovery key is unchanged"));
+    let pw = run_sm_in_pty(
+        &home,
+        &ks,
+        &["passwd"],
+        &["pass-one", &recovery, "pass-two", "pass-two"],
+    );
+    assert!(pw.status.success(), "stderr={}", pw.stderr);
+    assert!(pw.stdout.contains("Recovery key is unchanged"));
 
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .env("SM_NO_DAEMON", "1")
-        .arg("lock")
-        .assert()
-        .success();
+    sm_cmd(&home, &ks).arg("lock").assert().success();
+    let off2 = run_sm_in_pty(
+        &home,
+        &ks,
+        &["offline-unlock", "--ttl", "2m"],
+        &["pass-two"],
+    );
+    assert!(off2.status.success(), "stderr={}", off2.stderr);
 
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .env("SM_NO_DAEMON", "1")
-        .args(["unlock", "--password-stdin"])
-        .write_stdin("pass-two\n")
-        .assert()
-        .success();
-
-    // Symmetric `sm secret` group + `private-key` kebab-case + `ls` + `describe` + `info`
     let fake_key =
         "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture-body\n-----END OPENSSH PRIVATE KEY-----\n";
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .env("SM_NO_DAEMON", "1")
+    sm_cmd(&home, &ks)
         .args([
             "secret",
             "set",
@@ -151,9 +121,7 @@ fn password_stdin_secret_group_aliases_describe_and_show_commands() {
         .assert()
         .success();
 
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .env("SM_NO_DAEMON", "1")
+    sm_cmd(&home, &ks)
         .args(["secret", "ls"])
         .assert()
         .success()
@@ -161,9 +129,7 @@ fn password_stdin_secret_group_aliases_describe_and_show_commands() {
         .stdout(predicate::str::contains("dev SSH key"))
         .stdout(predicate::str::contains("fixture-body").not());
 
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .env("SM_NO_DAEMON", "1")
+    sm_cmd(&home, &ks)
         .args(["describe", "ssh/dev"])
         .assert()
         .success()
@@ -172,9 +138,7 @@ fn password_stdin_secret_group_aliases_describe_and_show_commands() {
         .stdout(predicate::str::contains("revision:    1"))
         .stdout(predicate::str::contains("fixture-body").not());
 
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .env("SM_NO_DAEMON", "1")
+    sm_cmd(&home, &ks)
         .args(["secret", "info", "ssh/dev", "--json"])
         .assert()
         .success()
@@ -182,32 +146,11 @@ fn password_stdin_secret_group_aliases_describe_and_show_commands() {
         .stdout(predicate::str::contains("\"description\": \"dev SSH key\""))
         .stdout(predicate::str::contains("fixture-body").not());
 
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .env("SM_NO_DAEMON", "1")
-        .args(["secret", "get", "ssh/dev"])
-        .assert()
-        .success()
-        .stdout(predicate::eq(fake_key));
+    let got = run_sm_in_pty(&home, &ks, &["secret", "get", "ssh/dev"], &["pass-two"]);
+    assert!(got.status.success(), "stderr={}", got.stderr);
+    assert_eq!(got.clean_output().trim(), fake_key.trim());
 
-    // Daemon-backed workspace show, machine init/set/show, sync config groups, and rm -y
-    let _guard = DaemonGuard { home: home.clone() };
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .args(["daemon", "start"])
-        .assert()
-        .success();
-    wait_socket(&home.join("runtime/smd.sock"), Duration::from_secs(8));
-
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .args(["unlock", "--password-stdin"])
-        .write_stdin("pass-two\n")
-        .assert()
-        .success();
-
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&home, &ks)
         .args([
             "workspace",
             "add",
@@ -221,8 +164,7 @@ fn password_stdin_secret_group_aliases_describe_and_show_commands() {
         ])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&home, &ks)
         .args([
             "workspace",
             "add",
@@ -235,51 +177,43 @@ fn password_stdin_secret_group_aliases_describe_and_show_commands() {
         ])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&home, &ks)
         .args(["workspace", "show", "demo"])
         .assert()
         .success()
         .stdout(predicate::str::contains("mode:        workspace-dev"));
 
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .args(["machine", "init", "mac-main", "--hub", "-d", "primary"])
+    // `sm init --name mac-main` already initialized the local machine identity.
+    sm_cmd(&home, &ks)
+        .args(["machine", "set", "mac-main", "--hub", "-d", "primary"])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&home, &ks)
         .args(["machine", "set", "mac-main", "--no-hub"])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&home, &ks)
         .args(["machine", "show", "mac-main"])
         .assert()
         .success()
         .stdout(predicate::str::contains("hub_enabled: false"));
 
-    // Grouped `sm sync config <subcommand>`
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&home, &ks)
         .args(["sync", "config", "auto", "off"])
         .assert()
         .success()
         .stdout(predicate::str::contains("auto_sync_on_change: false"));
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&home, &ks)
         .args(["sync", "config", "lan", "off"])
         .assert()
         .success()
         .stdout(predicate::str::contains("lan_enabled:         false"));
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&home, &ks)
         .args(["sync", "config", "lan", "on"])
         .assert()
         .success()
         .stdout(predicate::str::contains("lan_enabled:         true"));
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&home, &ks)
         .args([
             "sync",
             "config",
@@ -295,22 +229,18 @@ fn password_stdin_secret_group_aliases_describe_and_show_commands() {
         .stdout(predicate::str::contains(
             "hub:    enabled=true url=smhub://127.0.0.1:8443 token_secret=hub/tok",
         ));
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&home, &ks)
         .args(["sync", "config", "show", "--json"])
         .assert()
         .success()
         .stdout(predicate::str::contains("\"auto_sync_on_change\": false"))
         .stdout(predicate::str::contains("\"lan_enabled\": true"));
 
-    // Aliases delete / remove + -y flag
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&home, &ks)
         .args(["workspace", "delete", "-y", "demo"])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&home, &ks)
         .args(["secret", "remove", "-y", "ssh/dev"])
         .assert()
         .success();
@@ -318,36 +248,9 @@ fn password_stdin_secret_group_aliases_describe_and_show_commands() {
 
 #[test]
 fn curl_style_http_defaults_post_with_data_and_accepts_duration_timeout() {
-    let dir = tempdir().unwrap();
-    let home = dir.path().join("sm-http-home");
-    let _guard = DaemonGuard { home: home.clone() };
-
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .args(["init", "--password-stdin"])
-        .write_stdin("http-pass\n")
-        .assert()
-        .success();
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .args(["daemon", "start"])
-        .assert()
-        .success();
-    wait_socket(&home.join("runtime/smd.sock"), Duration::from_secs(8));
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .args(["unlock", "--password-stdin"])
-        .write_stdin("http-pass\n")
-        .assert()
-        .success();
-
+    let env = TestHubAndVault::new("http-node", "http-pass");
     let secret = "CURL_STYLE_TOK_VALUE_42";
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .args(["set", "api/tok", "-k", "token"])
-        .write_stdin(secret)
-        .assert()
-        .success();
+    env.set_secret("api/tok", "token", secret);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -371,8 +274,7 @@ fn curl_style_http_defaults_post_with_data_and_accepts_duration_timeout() {
     });
 
     let url = format!("http://{addr}/submit");
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&env.home, &env.keystore_dir)
         .args([
             "http",
             &url,
@@ -398,7 +300,9 @@ fn curl_style_http_defaults_post_with_data_and_accepts_duration_timeout() {
 
 #[test]
 fn transfer_help_and_completions_subcommands() {
-    sm_cmd()
+    let dir = tempdir().unwrap();
+    let ks = dir.path().join("ks");
+    sm_cmd(dir.path(), &ks)
         .args(["transfer", "put", "--help"])
         .assert()
         .success()
@@ -406,14 +310,14 @@ fn transfer_help_and_completions_subcommands() {
         .stdout(predicate::str::contains("--recursive"))
         .stdout(predicate::str::contains("--timeout"));
 
-    sm_cmd()
+    sm_cmd(dir.path(), &ks)
         .args(["transfer", "get", "--help"])
         .assert()
         .success()
         .stdout(predicate::str::contains("<REMOTE> <LOCAL>"));
 
     for shell in ["bash", "zsh", "fish", "powershell"] {
-        sm_cmd()
+        sm_cmd(dir.path(), &ks)
             .args(["completions", shell])
             .assert()
             .success()

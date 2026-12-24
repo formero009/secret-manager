@@ -2,59 +2,22 @@
 
 #![cfg(unix)]
 
-use assert_cmd::cargo::cargo_bin_cmd;
+mod common;
+
+use assert_cmd::Command;
 use predicates::prelude::*;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-use tempfile::tempdir;
 
-fn sm_cmd() -> assert_cmd::Command {
-    cargo_bin_cmd!("sm")
+fn sm_cmd_in(home: &Path, ks: &Path) -> Command {
+    common::sm_cmd(home, ks)
 }
 
-fn wait_socket(sock: &Path, timeout: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if sock.exists() && UnixStream::connect(sock).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("socket not ready: {}", sock.display());
-}
-
-fn setup_unlocked(home: &Path) {
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_NO_DAEMON", "1")
-        .env("SM_PASSWORD", "cfg-profile-pass")
-        .arg("init")
-        .assert()
-        .success();
-
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_NO_DAEMON", "1")
-        .args(["set", "llm/openai", "--kind", "token"])
-        .write_stdin("sk-test-not-for-agents")
-        .assert()
-        .success();
-
-    sm_cmd()
-        .env("SM_HOME", home)
-        .args(["daemon", "start"])
-        .assert()
-        .success();
-    wait_socket(&home.join("runtime/smd.sock"), Duration::from_secs(8));
-
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_PASSWORD", "cfg-profile-pass")
-        .arg("unlock")
-        .assert()
-        .success();
+fn setup_env() -> common::TestHubAndVault {
+    let env = common::TestHubAndVault::new("cfg-node", "cfg-profile-pass");
+    env.set_secret("llm/openai", "token", "sk-test-not-for-agents");
+    env
 }
 
 fn rpc_call(
@@ -95,9 +58,9 @@ fn rpc_call(
 
 #[test]
 fn config_profile_cli_and_agent_get_refs_only() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    setup_unlocked(home);
+    let env = setup_env();
+    let home = &env.home;
+    let ks = &env.keystore_dir;
 
     let profile_json = home.join("llm-openai.json");
     std::fs::write(
@@ -116,16 +79,13 @@ fn config_profile_cli_and_agent_get_refs_only() {
     )
     .unwrap();
 
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd_in(home, ks)
         .args(["profile", "set", "--file", profile_json.to_str().unwrap()])
         .assert()
         .success()
         .stdout(predicate::str::contains("config"));
 
-    // human show: non-sensitive fields + refs
-    let show = sm_cmd()
-        .env("SM_HOME", home)
+    let show = sm_cmd_in(home, ks)
         .args(["profile", "show", "llm/openai", "--json"])
         .assert()
         .success();
@@ -136,14 +96,12 @@ fn config_profile_cli_and_agent_get_refs_only() {
     assert!(out.contains("llm/openai"));
     assert!(!out.contains("sk-test-not-for-agents"));
 
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd_in(home, ks)
         .args(["profile", "list", "--action", "config"])
         .assert()
         .success()
         .stdout(predicate::str::contains("llm/openai"));
 
-    // disk: no plaintext key
     let profiles = std::fs::read_dir(home.join("vault/profiles")).unwrap();
     let mut found = false;
     for e in profiles {
@@ -159,7 +117,6 @@ fn config_profile_cli_and_agent_get_refs_only() {
     }
     assert!(found, "expected config profile on disk");
 
-    // agent may profile.get — still no plaintext
     let sock = home.join("runtime/smd.sock");
     let agent_token = std::fs::read_to_string(home.join("runtime/agent.token")).unwrap();
     let agent_token = agent_token.trim();
@@ -177,7 +134,6 @@ fn config_profile_cli_and_agent_get_refs_only() {
     assert!(body.contains("$secret"), "{getp}");
     assert!(!body.contains("sk-test-not-for-agents"), "{getp}");
 
-    // agent still cannot secret.get
     let get_secret = rpc_call(
         &sock,
         "agent",
@@ -187,7 +143,6 @@ fn config_profile_cli_and_agent_get_refs_only() {
     );
     assert_eq!(get_secret["error"]["data"]["sm_code"], "permission_denied");
 
-    // agent cannot set config profile
     let set = rpc_call(
         &sock,
         "agent",
@@ -201,30 +156,25 @@ fn config_profile_cli_and_agent_get_refs_only() {
     );
     assert_eq!(set["error"]["data"]["sm_code"], "permission_denied");
 
-    // reject plaintext-shaped $value
     let bad = home.join("bad.json");
     std::fs::write(
         &bad,
         r#"{"name":"bad","action":"config","data":{"k":{"$value":"plain"}}}"#,
     )
     .unwrap();
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd_in(home, ks)
         .args(["profile", "set", "--file", bad.to_str().unwrap()])
         .assert()
         .failure();
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 #[test]
 fn config_profile_inline_data_flag() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    setup_unlocked(home);
+    let env = setup_env();
+    let home = &env.home;
+    let ks = &env.keystore_dir;
 
-    sm_cmd()
-        .env("SM_HOME", home)
+    sm_cmd_in(home, ks)
         .args([
             "profile",
             "set",
@@ -240,8 +190,7 @@ fn config_profile_inline_data_flag() {
         .success()
         .stdout(predicate::str::contains("config"));
 
-    let show = sm_cmd()
-        .env("SM_HOME", home)
+    let show = sm_cmd_in(home, ks)
         .args(["profile", "show", "svc/db", "--json"])
         .assert()
         .success();
@@ -249,8 +198,6 @@ fn config_profile_inline_data_flag() {
     assert!(out.contains("db.internal"));
     assert!(out.contains("db/pass"));
     assert!(out.contains("$secret"));
-
-    let _ = sm_cmd().env("SM_HOME", home).args(["daemon", "stop"]).ok();
 }
 
 // silence unused import warning if PathBuf not used in some rustc versions

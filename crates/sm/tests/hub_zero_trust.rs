@@ -44,7 +44,15 @@ fn setup_two_nodes() -> (
     LocalMachineIdentity,
     LocalMachineIdentity,
     String,
+    sm_core::MasterKey,
 ) {
+    static TEST_KEYSTORE_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let ks_dir = TEST_KEYSTORE_DIR.get_or_init(|| {
+        let dir = tempdir().unwrap();
+        std::env::set_var(sm_core::DEVICE_KEYSTORE_ENV, dir.path());
+        dir
+    });
+    let _ = ks_dir;
     let base = tempdir().unwrap();
     let dir_a = base.path().join("node-a");
     let dir_b = base.path().join("node-b");
@@ -54,17 +62,19 @@ fn setup_two_nodes() -> (
     let paths_b = SmPaths::from_root(&dir_b);
 
     let password = "hub-test-vault-password".to_string();
-    Vault::new(paths_a.clone()).init(&password).unwrap();
+    let out_a = Vault::new(paths_a.clone())
+        .init_sharded(&password, "node-a", None, None)
+        .unwrap();
+    let mk = out_a.master_key.clone();
 
     let mig_key = MigrationKey::generate();
     export_package(&paths_a, &pkg, &mig_key, ExportOptions::default()).unwrap();
     import_package(&pkg, &paths_b, &mig_key).unwrap();
-    Vault::new(paths_b.clone()).unlock(&password).unwrap();
 
-    let id_a = LocalMachineIdentity::init_cluster(&paths_a, "node-a").unwrap();
+    let id_a = LocalMachineIdentity::load(&paths_a).unwrap();
     let id_b = LocalMachineIdentity::join_cluster(&paths_b, "node-b", &id_a.cluster_key).unwrap();
 
-    (base, paths_a, paths_b, id_a, id_b, password)
+    (base, paths_a, paths_b, id_a, id_b, password, mk)
 }
 
 fn collect_all_bytes_recursively(dir: &Path, out: &mut Vec<u8>, names: &mut Vec<String>) {
@@ -179,7 +189,7 @@ async fn hub_auth_token_permissions_addr_parsing_and_challenge_auth_rejection() 
 
 #[tokio::test]
 async fn two_nodes_blind_storage_sync_with_tombstones_and_zero_disk_leakage() {
-    let (base, paths_a, paths_b, id_a, id_b, password) = setup_two_nodes();
+    let (base, paths_a, paths_b, id_a, id_b, _password, mk) = setup_two_nodes();
     let vault_a = Vault::new(paths_a.clone());
     let vault_b = Vault::new(paths_b.clone());
 
@@ -189,7 +199,8 @@ async fn two_nodes_blind_storage_sync_with_tombstones_and_zero_disk_leakage() {
     let memo_beta = "UniqueBetaMemoForZeroTrustCheck";
 
     vault_a
-        .set_with_description(
+        .set_with_description_and_master(
+            &mk,
             "prod/db-pass",
             SecretKind::Password,
             secret_alpha.into(),
@@ -197,7 +208,8 @@ async fn two_nodes_blind_storage_sync_with_tombstones_and_zero_disk_leakage() {
         )
         .unwrap();
     vault_a
-        .set(
+        .set_with_master(
+            &mk,
             "temp/ephemeral",
             SecretKind::Token,
             "will-be-deleted".into(),
@@ -216,7 +228,8 @@ async fn two_nodes_blind_storage_sync_with_tombstones_and_zero_disk_leakage() {
         .unwrap();
 
     vault_b
-        .set_with_description(
+        .set_with_description_and_master(
+            &mk,
             "prod/api-token",
             SecretKind::Token,
             secret_beta.into(),
@@ -237,9 +250,8 @@ async fn two_nodes_blind_storage_sync_with_tombstones_and_zero_disk_leakage() {
     let hub_addr = format!("tcp://{}", server.local_addr());
     let hub_handle = server.spawn();
 
-    // Lock node B before syncing: ciphertext sync via Hub must succeed while locked!
-    vault_b.lock().unwrap();
-    assert!(!vault_b.is_unlocked());
+    // No disk session exists; ciphertext sync via Hub succeeds without master key.
+    assert!(!paths_b.session_file().exists());
 
     // Round 1: A pushes, B pulls A + pushes B, A pulls B.
     let rep_a1 = sync_via_hub(&paths_a, &hub_addr, &token).await.unwrap();
@@ -255,10 +267,21 @@ async fn two_nodes_blind_storage_sync_with_tombstones_and_zero_disk_leakage() {
     assert_eq!(rep_a2.pulled_peers, 1);
     assert_eq!(rep_a2.merged.secrets_added, 1);
 
-    // Unlock node B and verify full convergence of secrets, values, memos, and profiles.
-    vault_b.unlock(&password).unwrap();
-    assert_eq!(vault_a.get("prod/api-token").unwrap().value(), secret_beta);
-    assert_eq!(vault_b.get("prod/db-pass").unwrap().value(), secret_alpha);
+    // Verify full convergence of secrets, values, memos, and profiles.
+    assert_eq!(
+        vault_a
+            .get_with_master(&mk, "prod/api-token")
+            .unwrap()
+            .value(),
+        secret_beta
+    );
+    assert_eq!(
+        vault_b
+            .get_with_master(&mk, "prod/db-pass")
+            .unwrap()
+            .value(),
+        secret_alpha
+    );
     assert_eq!(
         vault_b
             .describe("prod/db-pass")
@@ -268,7 +291,10 @@ async fn two_nodes_blind_storage_sync_with_tombstones_and_zero_disk_leakage() {
         Some(memo_alpha)
     );
     assert_eq!(
-        vault_b.get("temp/ephemeral").unwrap().value(),
+        vault_b
+            .get_with_master(&mk, "temp/ephemeral")
+            .unwrap()
+            .value(),
         "will-be-deleted"
     );
     assert_eq!(
@@ -277,12 +303,12 @@ async fn two_nodes_blind_storage_sync_with_tombstones_and_zero_disk_leakage() {
     );
 
     // Tombstone deletion propagation: A deletes `temp/ephemeral`, syncs A -> Hub -> B.
-    vault_a.rm("temp/ephemeral").unwrap();
+    vault_a.rm_with_master(&mk, "temp/ephemeral").unwrap();
     sync_via_hub(&paths_a, &hub_addr, &token).await.unwrap();
     let rep_b2 = sync_via_hub(&paths_b, &hub_addr, &token).await.unwrap();
     assert_eq!(rep_b2.merged.secrets_deleted, 1);
     assert!(matches!(
-        vault_b.get("temp/ephemeral"),
+        vault_b.get_with_master(&mk, "temp/ephemeral"),
         Err(Error::NotFound(_))
     ));
 
@@ -346,7 +372,7 @@ async fn two_nodes_blind_storage_sync_with_tombstones_and_zero_disk_leakage() {
 
 #[tokio::test]
 async fn reverse_tunnel_e2ee_peer_calls_by_id_name_and_concurrent_requests() {
-    let (base, paths_a, _paths_b, id_a, id_b, _password) = setup_two_nodes();
+    let (base, paths_a, _paths_b, id_a, id_b, _password, _mk) = setup_two_nodes();
 
     // Register node B in node A's trusted MachineStore to also verify local resolution.
     MachineStore::new(paths_a.clone())
@@ -501,7 +527,7 @@ async fn reverse_tunnel_e2ee_peer_calls_by_id_name_and_concurrent_requests() {
 
 #[tokio::test]
 async fn zero_trust_negative_wrong_cluster_key_offline_and_hub_restart_reconnect() {
-    let (base, _paths_a, _paths_b, id_a, id_b, _password) = setup_two_nodes();
+    let (base, _paths_a, _paths_b, id_a, id_b, _password, _mk) = setup_two_nodes();
     // Malicious node C holds the valid HubAuthToken, but belongs to a DIFFERENT cluster_key!
     let id_c_rogue = LocalMachineIdentity::new_cluster("rogue-c").unwrap();
     assert_ne!(
@@ -632,7 +658,7 @@ async fn zero_trust_negative_wrong_cluster_key_offline_and_hub_restart_reconnect
 
 #[tokio::test]
 async fn compromised_hub_tampering_from_id_ciphertext_replay_and_response_are_rejected() {
-    let (_base, _paths_a, _paths_b, id_a, id_b, _password) = setup_two_nodes();
+    let (_base, _paths_a, _paths_b, id_a, id_b, _password, _mk) = setup_two_nodes();
     let token = HubAuthToken::generate();
     let cluster_key = id_a.cluster_key_bytes().unwrap();
 
@@ -1038,10 +1064,15 @@ async fn hub_cluster_isolation_and_handshake_metadata_mac_binding() {
     // 2. Two distinct clusters sharing the same Hub must have isolated online lists & blind bundles.
     let paths_c1 = SmPaths::from_root(tmp.path().join("cluster-1"));
     let paths_c2 = SmPaths::from_root(tmp.path().join("cluster-2"));
-    Vault::new(paths_c1.clone()).init("c1-pass").unwrap();
-    Vault::new(paths_c2.clone()).init("c2-pass").unwrap();
-    let id_c1 = LocalMachineIdentity::init_cluster(&paths_c1, "node-c1").unwrap();
-    let id_c2 = LocalMachineIdentity::init_cluster(&paths_c2, "node-c2").unwrap();
+    std::env::set_var(sm_core::DEVICE_KEYSTORE_ENV, tmp.path().join("keystore"));
+    Vault::new(paths_c1.clone())
+        .init_sharded("c1-pass", "node-c1", None, None)
+        .unwrap();
+    Vault::new(paths_c2.clone())
+        .init_sharded("c2-pass", "node-c2", None, None)
+        .unwrap();
+    let id_c1 = LocalMachineIdentity::load(&paths_c1).unwrap();
+    let id_c2 = LocalMachineIdentity::load(&paths_c2).unwrap();
     let cid_1 = derive_cluster_id(&id_c1.cluster_key_bytes().unwrap());
     let cid_2 = derive_cluster_id(&id_c2.cluster_key_bytes().unwrap());
     assert_ne!(cid_1, cid_2);
@@ -1244,7 +1275,7 @@ impl WireRecorderProxy {
 
 #[tokio::test]
 async fn rogue_hub_server_mutual_auth_rejection() {
-    let (_base, paths_a, _paths_b, id_a, id_b, _password) = setup_two_nodes();
+    let (_base, paths_a, _paths_b, id_a, id_b, _password, _mk) = setup_two_nodes();
     let real_token = HubAuthToken::generate();
     let rogue_token = HubAuthToken::generate();
 
@@ -1389,7 +1420,7 @@ async fn rogue_hub_server_mutual_auth_rejection() {
 
 #[tokio::test]
 async fn wire_level_full_encryption_and_mitm_bitflip_detection() {
-    let (base, paths_a, paths_b, id_a, id_b, _password) = setup_two_nodes();
+    let (base, paths_a, paths_b, id_a, id_b, _password, _mk) = setup_two_nodes();
     let token = HubAuthToken::generate();
     let hub_dir = base.path().join("hub-wire-enc");
     let server = HubServer::bind(HubServerConfig::new("127.0.0.1:0", &hub_dir, token.clone()))
@@ -1519,7 +1550,7 @@ async fn wire_level_full_encryption_and_mitm_bitflip_detection() {
 
 #[tokio::test]
 async fn hub_blind_storage_gc_prunes_retired_machine_zombie_bundles() {
-    let (base, paths_a, paths_b, id_a, id_b, _password) = setup_two_nodes();
+    let (base, paths_a, paths_b, id_a, id_b, _password, _mk) = setup_two_nodes();
     let token = HubAuthToken::generate();
     let hub_dir = base.path().join("hub-gc");
     let server = HubServer::bind(HubServerConfig::new("127.0.0.1:0", &hub_dir, token.clone()))

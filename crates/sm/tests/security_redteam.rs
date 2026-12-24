@@ -24,70 +24,63 @@
 
 #![cfg(unix)]
 
-use assert_cmd::cargo::cargo_bin_cmd;
+mod common;
+
+use common::{sm_bin, sm_cmd, wait_daemon_unlocked, wait_socket, DaemonGuard, TestHub};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 use tempfile::tempdir;
 
-fn sm_cmd() -> assert_cmd::Command {
-    cargo_bin_cmd!("sm")
-}
-
-fn sm_bin() -> PathBuf {
-    assert_cmd::cargo::cargo_bin!("sm").to_path_buf()
-}
-
-struct DaemonGuard {
-    home: PathBuf,
-}
-
-impl DaemonGuard {
-    fn new(home: &Path) -> Self {
-        Self {
-            home: home.to_path_buf(),
-        }
-    }
-}
-
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        let _ = Command::new(sm_bin())
-            .env("SM_HOME", &self.home)
-            .args(["daemon", "stop"])
-            .output();
-    }
-}
-
-fn wait_socket(sock: &Path, timeout: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if sock.exists() && UnixStream::connect(sock).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("socket not ready: {}", sock.display());
-}
-
 fn init_and_start_daemon(
-    home: &Path,
+    base: &Path,
     password: &str,
     extra_path_prefix: Option<&Path>,
-) -> DaemonGuard {
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_PASSWORD", password)
-        .arg("init")
-        .assert()
-        .success();
+) -> (TestHub, PathBuf, PathBuf, DaemonGuard) {
+    let hub = TestHub::start(base, "hub", password);
+    let home = base.join("sm_home");
+    let ks = base.join("keystore");
+
+    let mut init_child = Command::new(sm_bin())
+        .env("SM_HOME", &home)
+        .env("SM_DEVICE_KEYSTORE_DIR", &ks)
+        .args([
+            "init",
+            "--name",
+            "redteam-node",
+            "--hub",
+            &hub.url,
+            "--hub-token-file",
+            hub.token_file.to_str().unwrap(),
+            "--password-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sm init");
+    init_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{password}\n").as_bytes())
+        .unwrap();
+    let init_out = init_child.wait_with_output().unwrap();
+    assert!(
+        init_out.status.success(),
+        "sm init failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&init_out.stdout),
+        String::from_utf8_lossy(&init_out.stderr)
+    );
 
     let mut cmd = Command::new(sm_bin());
-    cmd.env("SM_HOME", home).args(["daemon", "start"]);
+    cmd.env("SM_HOME", &home)
+        .env("SM_DEVICE_KEYSTORE_DIR", &ks)
+        .args(["daemon", "start"]);
     if let Some(prefix) = extra_path_prefix {
         let orig = std::env::var("PATH").unwrap_or_default();
         cmd.env("PATH", format!("{}:{orig}", prefix.display()));
@@ -100,15 +93,9 @@ fn init_and_start_daemon(
         String::from_utf8_lossy(&out.stderr)
     );
     wait_socket(&home.join("runtime/smd.sock"), Duration::from_secs(10));
-    let guard = DaemonGuard::new(home);
-
-    sm_cmd()
-        .env("SM_HOME", home)
-        .env("SM_PASSWORD", password)
-        .arg("unlock")
-        .assert()
-        .success();
-    guard
+    wait_daemon_unlocked(&home, &ks, Duration::from_secs(10));
+    let guard = DaemonGuard::new(&home, &ks);
+    (hub, home, ks, guard)
 }
 
 fn read_human_token(home: &Path) -> String {
@@ -172,9 +159,8 @@ fn read_audit_log(home: &Path) -> String {
     std::fs::read_to_string(home.join("audit.log")).unwrap_or_default()
 }
 
-fn set_secret(home: &Path, name: &str, kind: &str, value: &str) {
-    sm_cmd()
-        .env("SM_HOME", home)
+fn set_secret(home: &Path, ks: &Path, name: &str, kind: &str, value: &str) {
+    sm_cmd(home, ks)
         .args(["set", "--kind", kind, name])
         .write_stdin(value)
         .assert()
@@ -187,13 +173,12 @@ fn set_secret(home: &Path, name: &str, kind: &str, value: &str) {
 #[test]
 fn redteam_use_http_blocks_url_authority_secret_and_redacts_errors_and_audit() {
     let tmp = tempdir().unwrap();
-    let home = tmp.path().join("sm_home");
-    let _guard = init_and_start_daemon(&home, "redteam-http-pass", None);
+    let (_hub, home, ks, _guard) = init_and_start_daemon(tmp.path(), "redteam-http-pass", None);
     let sock = home.join("runtime/smd.sock");
     let agent_tok = read_agent_token(&home);
 
     let secret_val = "REDTEAM_HTTP_SECRET_998123_LEAKME";
-    set_secret(&home, "api_tok", "token", secret_val);
+    set_secret(&home, &ks, "api_tok", "token", secret_val);
 
     // 1. Secret placeholder in host, userinfo, port, or scheme must be rejected before expansion.
     for bad_url in [
@@ -272,13 +257,12 @@ fn redteam_use_http_blocks_url_authority_secret_and_redacts_errors_and_audit() {
 #[test]
 fn redteam_use_ssh_and_profiles_block_option_and_config_newline_injection() {
     let tmp = tempdir().unwrap();
-    let home = tmp.path().join("sm_home");
-    let _guard = init_and_start_daemon(&home, "redteam-ssh-pass", None);
+    let (_hub, home, ks, _guard) = init_and_start_daemon(tmp.path(), "redteam-ssh-pass", None);
     let sock = home.join("runtime/smd.sock");
     let agent_tok = read_agent_token(&home);
 
     let secret_pw = "REDTEAM_SSH_PW_776655";
-    set_secret(&home, "ssh_pw", "password", secret_pw);
+    set_secret(&home, &ks, "ssh_pw", "password", secret_pw);
 
     let pwned = tmp.path().join("ssh_pwned_marker");
 
@@ -387,8 +371,7 @@ fn redteam_use_ssh_and_profiles_block_option_and_config_newline_injection() {
     );
 
     // Human CLI `profile set` must also reject option/newline-injected hosts and users.
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&home, &ks)
         .args([
             "profile",
             "set",
@@ -405,8 +388,7 @@ fn redteam_use_ssh_and_profiles_block_option_and_config_newline_injection() {
         .assert()
         .failure();
 
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&home, &ks)
         .args([
             "profile",
             "set",
@@ -424,14 +406,7 @@ fn redteam_use_ssh_and_profiles_block_option_and_config_newline_injection() {
         .failure();
 
     // Human CLI `machine set` no longer accepts direct SSH endpoint flags (--host/--user).
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .args(["machine", "init", "local-box"])
-        .assert()
-        .success();
-
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&home, &ks)
         .args([
             "machine",
             "set",
@@ -456,13 +431,12 @@ fn redteam_use_ssh_and_profiles_block_option_and_config_newline_injection() {
 #[test]
 fn redteam_workspace_sandbox_blocks_env_git_bypass_and_readonly_hijack() {
     let tmp = tempdir().unwrap();
-    let home = tmp.path().join("sm_home");
-    let _guard = init_and_start_daemon(&home, "redteam-ws-pass", None);
+    let (_hub, home, ks, _guard) = init_and_start_daemon(tmp.path(), "redteam-ws-pass", None);
     let sock = home.join("runtime/smd.sock");
     let agent_tok = read_agent_token(&home);
 
     let ws_secret = "REDTEAM_WS_SECRET_445566";
-    set_secret(&home, "ws_secret", "token", ws_secret);
+    set_secret(&home, &ks, "ws_secret", "token", ws_secret);
 
     let ws = tmp.path().join("repo");
     std::fs::create_dir_all(&ws).unwrap();
@@ -507,8 +481,7 @@ fn redteam_workspace_sandbox_blocks_env_git_bypass_and_readonly_hijack() {
     std::fs::set_permissions(&evil_ls, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     // Register the same directory as both `dev` (workspace-dev) and `ro` (readonly).
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&home, &ks)
         .args([
             "workspace",
             "add",
@@ -520,8 +493,7 @@ fn redteam_workspace_sandbox_blocks_env_git_bypass_and_readonly_hijack() {
         ])
         .assert()
         .success();
-    sm_cmd()
-        .env("SM_HOME", &home)
+    sm_cmd(&home, &ks)
         .args([
             "workspace",
             "add",
@@ -883,7 +855,6 @@ fn redteam_workspace_sandbox_blocks_env_git_bypass_and_readonly_hijack() {
 #[test]
 fn redteam_forged_forwarded_via_transfer_prefix_boundary_and_atomic_get() {
     let tmp = tempdir().unwrap();
-    let home = tmp.path().join("sm_home");
 
     // Prepare mock `scp` that writes 128 bytes (> policy max_bytes=32) to destination path.
     let bin_dir = tmp.path().join("mock_bin");
@@ -908,14 +879,13 @@ fn redteam_forged_forwarded_via_transfer_prefix_boundary_and_atomic_get() {
     let secret_sibling = work_secret_dir.join("a.txt");
     std::fs::write(&secret_sibling, "sensitive sibling file").unwrap();
 
-    // Pre-write policy.json after init (before daemon starts or before reload — daemon reloads policy per request).
-    let _guard = init_and_start_daemon(&home, "redteam-xfer-pass", Some(&bin_dir));
+    let (_hub, home, ks, _guard) =
+        init_and_start_daemon(tmp.path(), "redteam-xfer-pass", Some(&bin_dir));
     let sock = home.join("runtime/smd.sock");
     let agent_tok = read_agent_token(&home);
 
-    set_secret(&home, "xfer_pw", "password", "REDTEAM_XFER_PW_332211");
-    sm_cmd()
-        .env("SM_HOME", &home)
+    set_secret(&home, &ks, "xfer_pw", "password", "REDTEAM_XFER_PW_332211");
+    sm_cmd(&home, &ks)
         .args([
             "profile",
             "set",
@@ -932,13 +902,13 @@ fn redteam_forged_forwarded_via_transfer_prefix_boundary_and_atomic_get() {
         .assert()
         .success();
 
-    // Configure vault/policy.json: only `<tmp>/work` allowed, agent max_bytes = 32.
+    // Configure & sign vault/policy.json: only `<tmp>/work` allowed, agent max_bytes = 32.
     let policy_json = serde_json::json!({
         "version": 1,
         "run": {
-            "human_allow_all": true,
+            "human_allow_all": false,
             "human_allowed_binaries": [],
-            "agent_allowed_binaries": ["env"]
+            "agent_allowed_binaries": ["gh", "curl"]
         },
         "http": {
             "human_allow_all": true,
@@ -955,9 +925,23 @@ fn redteam_forged_forwarded_via_transfer_prefix_boundary_and_atomic_get() {
             "local_path_prefixes": [work_dir.to_str().unwrap()]
         }
     });
-    std::fs::write(
-        home.join("vault/policy.json"),
-        serde_json::to_string_pretty(&policy_json).unwrap(),
+    let paths = sm_core::SmPaths::from_root(&home);
+    let capsule = sm_core::DeviceCapsule::load(&paths).unwrap();
+    let key_hex = std::fs::read_to_string(ks.join(format!("{}.key", capsule.machine_id))).unwrap();
+    let mut raw = [0u8; 32];
+    let trimmed = key_hex.trim();
+    for i in 0..32 {
+        raw[i] = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    let k_keychain = zeroize::Zeroizing::new(raw);
+    let emergency = capsule
+        .unlock_emergency("redteam-xfer-pass", &k_keychain)
+        .unwrap();
+    let master = emergency.master_key().unwrap();
+    sm_core::policy::Policy::write_raw_signed(
+        &paths,
+        &master,
+        &serde_json::to_vec_pretty(&policy_json).unwrap(),
     )
     .unwrap();
 
@@ -1040,6 +1024,9 @@ fn redteam_forged_forwarded_via_transfer_prefix_boundary_and_atomic_get() {
     );
 
     // 3. Uninitialized local machine identity + `via` must fail explicitly with `not_initialized`.
+    let machine_json = home.join("machine.json");
+    let machine_bak = tmp.path().join("machine.json.bak");
+    std::fs::rename(&machine_json, &machine_bak).unwrap();
     let uninit_via_http = rpc_call(
         &sock,
         "agent",
@@ -1073,6 +1060,7 @@ fn redteam_forged_forwarded_via_transfer_prefix_boundary_and_atomic_get() {
         Some("not_initialized"),
         "use.ssh via on uninitialized cluster node must return not_initialized: {uninit_via_ssh}"
     );
+    std::fs::rename(&machine_bak, &machine_json).unwrap();
 
     // 4. Oversized `use.transfer(Get)` must be rejected and leave zero file/temp remnant at local_path.
     let dest_file = work_dir.join("oversize.bin");
