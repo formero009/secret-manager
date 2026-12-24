@@ -8,6 +8,7 @@ pub enum ErrorCode {
     Locked,
     UnlockFailed,
     NotFound,
+    Expired,
     AlreadyExists,
     InvalidInput,
     Io,
@@ -31,6 +32,7 @@ impl ErrorCode {
             Self::Locked => "locked",
             Self::UnlockFailed => "unlock_failed",
             Self::NotFound => "not_found",
+            Self::Expired => "expired",
             Self::AlreadyExists => "already_exists",
             Self::InvalidInput => "invalid_input",
             Self::Io => "io",
@@ -60,6 +62,8 @@ pub enum Error {
     UnlockFailed,
     #[error("secret not found: {0}")]
     NotFound(String),
+    #[error("item '{0}' has expired")]
+    Expired(String),
     #[error("secret already exists: {0}")]
     AlreadyExists(String),
     #[error("invalid input: {0}")]
@@ -98,6 +102,7 @@ impl Error {
             Self::Locked => ErrorCode::Locked,
             Self::UnlockFailed => ErrorCode::UnlockFailed,
             Self::NotFound(_) => ErrorCode::NotFound,
+            Self::Expired(_) => ErrorCode::Expired,
             Self::AlreadyExists(_) => ErrorCode::AlreadyExists,
             Self::InvalidInput(_) => ErrorCode::InvalidInput,
             Self::Io(_) => ErrorCode::Io,

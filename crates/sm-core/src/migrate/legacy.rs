@@ -227,6 +227,8 @@ mod tests {
                 options: SshOptions::default(),
                 description: None,
                 via_machine: None,
+                scope: None,
+                expires_at: None,
             })
             .unwrap();
         profiles
@@ -239,6 +241,8 @@ mod tests {
                 labels: vec!["migration".into()],
                 description: None,
                 via_machine: None,
+                scope: None,
+                expires_at: None,
             })
             .unwrap();
 

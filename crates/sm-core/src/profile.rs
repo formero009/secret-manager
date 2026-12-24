@@ -17,7 +17,9 @@ use crate::migrate::acquire_mutation_lock;
 use crate::paths::SmPaths;
 use crate::platform::private_fs;
 use crate::tombstone::{SyncItemKind, TombstoneRecord, TombstoneStore};
-use crate::types::{default_revision, normalize_description, validate_description};
+use crate::types::{
+    default_revision, normalize_description, validate_description, SweepSummary, SyncScope,
+};
 
 /// Profile action kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +135,10 @@ pub struct SshProfile {
     pub revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
+    #[serde(default)]
+    pub scope: SyncScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
     #[serde(default = "Utc::now")]
     pub created_at: DateTime<Utc>,
     #[serde(default = "Utc::now")]
@@ -169,6 +175,10 @@ pub struct ConfigProfile {
     pub revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
+    #[serde(default)]
+    pub scope: SyncScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
     #[serde(default = "Utc::now")]
     pub created_at: DateTime<Utc>,
     #[serde(default = "Utc::now")]
@@ -237,6 +247,28 @@ impl Profile {
             Self::Ssh(p) => p.updated_by.as_deref(),
             Self::Config(p) => p.updated_by.as_deref(),
         }
+    }
+
+    pub fn scope(&self) -> SyncScope {
+        match self {
+            Self::Ssh(p) => p.scope,
+            Self::Config(p) => p.scope,
+        }
+    }
+
+    pub fn expires_at(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Ssh(p) => p.expires_at,
+            Self::Config(p) => p.expires_at,
+        }
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.is_expired_at(Utc::now())
+    }
+
+    pub fn is_expired_at(&self, now: DateTime<Utc>) -> bool {
+        self.expires_at().is_some_and(|exp| exp <= now)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -337,6 +369,10 @@ pub struct ProfileListEntry {
     pub via_machine: Option<String>,
     #[serde(default = "default_revision")]
     pub revision: u64,
+    #[serde(default)]
+    pub scope: SyncScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 impl From<&SshProfile> for ProfileListEntry {
@@ -355,6 +391,8 @@ impl From<&SshProfile> for ProfileListEntry {
             description: p.description.clone(),
             via_machine: p.via_machine.clone(),
             revision: p.revision,
+            scope: p.scope,
+            expires_at: p.expires_at,
         }
     }
 }
@@ -377,6 +415,8 @@ impl From<&ConfigProfile> for ProfileListEntry {
             description: p.description.clone(),
             via_machine: p.via_machine.clone(),
             revision: p.revision,
+            scope: p.scope,
+            expires_at: p.expires_at,
         }
     }
 }
@@ -407,6 +447,10 @@ pub struct SshProfileInput {
     pub description: Option<String>,
     #[serde(default)]
     pub via_machine: Option<String>,
+    #[serde(default)]
+    pub scope: Option<SyncScope>,
+    #[serde(default)]
+    pub expires_at: Option<Option<DateTime<Utc>>>,
 }
 
 /// Input for creating/updating a config profile.
@@ -420,6 +464,10 @@ pub struct ConfigProfileInput {
     pub description: Option<String>,
     #[serde(default)]
     pub via_machine: Option<String>,
+    #[serde(default)]
+    pub scope: Option<SyncScope>,
+    #[serde(default)]
+    pub expires_at: Option<Option<DateTime<Utc>>>,
 }
 
 impl SshProfile {
@@ -719,7 +767,18 @@ impl ProfileStore {
     }
 
     pub fn list(&self, action_filter: Option<ProfileAction>) -> Result<Vec<Profile>> {
-        let dir = self.paths.profiles_dir();
+        let now = Utc::now();
+        let mut out: Vec<Profile> = Self::list_all_unfiltered(&self.paths)?
+            .into_iter()
+            .filter(|p| !p.is_expired_at(now))
+            .filter(|p| action_filter.is_none() || action_filter == Some(p.action()))
+            .collect();
+        out.sort_by(|a, b| a.name().cmp(b.name()));
+        Ok(out)
+    }
+
+    pub(crate) fn list_all_unfiltered(paths: &SmPaths) -> Result<Vec<Profile>> {
+        let dir = paths.profiles_dir();
         if !dir.is_dir() {
             return Ok(Vec::new());
         }
@@ -730,27 +789,34 @@ impl ProfileStore {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            match read_json_value(&path).and_then(profile_from_value) {
-                Ok(p) => {
-                    if action_filter.is_none() || action_filter == Some(p.action()) {
-                        out.push(p);
-                    }
-                }
-                Err(_) => continue,
+            if let Ok(p) = read_json_value(&path).and_then(profile_from_value) {
+                out.push(p);
             }
         }
         out.sort_by(|a, b| a.name().cmp(b.name()));
         Ok(out)
     }
 
-    pub fn get(&self, name: &str) -> Result<Profile> {
+    fn get_raw(&self, name: &str) -> Result<Profile> {
         validate_profile_name(name)?;
         let path = self.profile_path(name).0;
         if !path.is_file() {
             return Err(Error::NotFound(format!("profile not found: {name}")));
         }
         let value = read_json_value(&path)?;
-        let p = profile_from_value(value)?;
+        profile_from_value(value)
+    }
+
+    /// Return the stored sync scope for `name` without filtering expiry.
+    pub fn profile_scope(&self, name: &str) -> Option<SyncScope> {
+        self.get_raw(name).ok().map(|p| p.scope())
+    }
+
+    pub fn get(&self, name: &str) -> Result<Profile> {
+        let p = self.get_raw(name)?;
+        if p.is_expired() {
+            return Err(Error::Expired(name.to_string()));
+        }
         Ok(p)
     }
 
@@ -769,30 +835,44 @@ impl ProfileStore {
         let _mutation_lock = acquire_mutation_lock(&self.paths)?;
         self.ensure_dir()?;
         let now = Utc::now();
-        let existing = self.get(&input.name).ok();
+        let existing = self.get_raw(&input.name).ok();
         let max_tomb_rev = TombstoneStore::max_revision_for_paths(
             &self.paths,
             SyncItemKind::Profile,
             &input.name,
         )?
         .unwrap_or(0);
-        let (id, created_at, prev_rev, prev_desc, prev_via) = match existing {
-            Some(Profile::Ssh(e)) => (
-                e.id,
-                e.created_at,
-                Some(e.revision),
-                e.description,
-                e.via_machine,
-            ),
-            Some(Profile::Config(e)) => (
-                e.id,
-                e.created_at,
-                Some(e.revision),
-                e.description,
-                e.via_machine,
-            ),
-            None => (Uuid::new_v4().to_string(), now, None, None, None),
-        };
+        let actor = current_machine_id(&self.paths);
+        let (id, created_at, prev_rev, prev_desc, prev_via, prev_scope, prev_expires) =
+            match existing {
+                Some(Profile::Ssh(e)) => (
+                    e.id,
+                    e.created_at,
+                    Some(e.revision),
+                    e.description,
+                    e.via_machine,
+                    Some(e.scope),
+                    e.expires_at,
+                ),
+                Some(Profile::Config(e)) => (
+                    e.id,
+                    e.created_at,
+                    Some(e.revision),
+                    e.description,
+                    e.via_machine,
+                    Some(e.scope),
+                    e.expires_at,
+                ),
+                None => (
+                    Uuid::new_v4().to_string(),
+                    now,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            };
         let description = match input.description {
             Some(raw) => normalize_description(Some(raw))?,
             None => prev_desc,
@@ -801,10 +881,30 @@ impl ProfileStore {
             Some(raw) => normalize_optional_selector(Some(raw))?,
             None => prev_via,
         };
-        let revision = match prev_rev {
-            Some(r) => r.max(max_tomb_rev).saturating_add(1),
-            None if max_tomb_rev > 0 => max_tomb_rev.saturating_add(1),
-            None => default_revision(),
+        let scope = input
+            .scope
+            .unwrap_or(prev_scope.unwrap_or(SyncScope::Cluster));
+        let expires_at = match input.expires_at {
+            Some(opt) => opt,
+            None => prev_expires,
+        };
+        let mut scope_downgrade_tombstone = None;
+        let revision = match (prev_rev, prev_scope) {
+            (Some(r), Some(SyncScope::Cluster)) if scope == SyncScope::Local => {
+                let tomb_rev = r.max(max_tomb_rev).saturating_add(1);
+                scope_downgrade_tombstone = Some(TombstoneRecord {
+                    kind: SyncItemKind::Profile,
+                    id: id.clone(),
+                    name: input.name.clone(),
+                    revision: tomb_rev,
+                    deleted_at: now,
+                    deleted_by: actor.clone(),
+                });
+                tomb_rev.saturating_add(1)
+            }
+            (Some(r), _) => r.max(max_tomb_rev).saturating_add(1),
+            (None, _) if max_tomb_rev > 0 => max_tomb_rev.saturating_add(1),
+            (None, _) => default_revision(),
         };
         let profile = SshProfile {
             id,
@@ -819,12 +919,17 @@ impl ProfileStore {
             description,
             via_machine,
             revision,
-            updated_by: current_machine_id(&self.paths),
+            updated_by: actor,
+            scope,
+            expires_at,
             created_at,
             updated_at: now,
         };
         profile.validate()?;
         write_json_private(&self.profile_path(&profile.name).0, &profile)?;
+        if let Some(tombstone) = scope_downgrade_tombstone {
+            TombstoneStore::record_locked(&self.paths, tombstone)?;
+        }
         Ok(profile)
     }
 
@@ -838,30 +943,44 @@ impl ProfileStore {
         let _mutation_lock = acquire_mutation_lock(&self.paths)?;
         self.ensure_dir()?;
         let now = Utc::now();
-        let existing = self.get(&input.name).ok();
+        let existing = self.get_raw(&input.name).ok();
         let max_tomb_rev = TombstoneStore::max_revision_for_paths(
             &self.paths,
             SyncItemKind::Profile,
             &input.name,
         )?
         .unwrap_or(0);
-        let (id, created_at, prev_rev, prev_desc, prev_via) = match existing {
-            Some(Profile::Ssh(e)) => (
-                e.id,
-                e.created_at,
-                Some(e.revision),
-                e.description,
-                e.via_machine,
-            ),
-            Some(Profile::Config(e)) => (
-                e.id,
-                e.created_at,
-                Some(e.revision),
-                e.description,
-                e.via_machine,
-            ),
-            None => (Uuid::new_v4().to_string(), now, None, None, None),
-        };
+        let actor = current_machine_id(&self.paths);
+        let (id, created_at, prev_rev, prev_desc, prev_via, prev_scope, prev_expires) =
+            match existing {
+                Some(Profile::Ssh(e)) => (
+                    e.id,
+                    e.created_at,
+                    Some(e.revision),
+                    e.description,
+                    e.via_machine,
+                    Some(e.scope),
+                    e.expires_at,
+                ),
+                Some(Profile::Config(e)) => (
+                    e.id,
+                    e.created_at,
+                    Some(e.revision),
+                    e.description,
+                    e.via_machine,
+                    Some(e.scope),
+                    e.expires_at,
+                ),
+                None => (
+                    Uuid::new_v4().to_string(),
+                    now,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            };
         let description = match input.description {
             Some(raw) => normalize_description(Some(raw))?,
             None => prev_desc,
@@ -870,10 +989,30 @@ impl ProfileStore {
             Some(raw) => normalize_optional_selector(Some(raw))?,
             None => prev_via,
         };
-        let revision = match prev_rev {
-            Some(r) => r.max(max_tomb_rev).saturating_add(1),
-            None if max_tomb_rev > 0 => max_tomb_rev.saturating_add(1),
-            None => default_revision(),
+        let scope = input
+            .scope
+            .unwrap_or(prev_scope.unwrap_or(SyncScope::Cluster));
+        let expires_at = match input.expires_at {
+            Some(opt) => opt,
+            None => prev_expires,
+        };
+        let mut scope_downgrade_tombstone = None;
+        let revision = match (prev_rev, prev_scope) {
+            (Some(r), Some(SyncScope::Cluster)) if scope == SyncScope::Local => {
+                let tomb_rev = r.max(max_tomb_rev).saturating_add(1);
+                scope_downgrade_tombstone = Some(TombstoneRecord {
+                    kind: SyncItemKind::Profile,
+                    id: id.clone(),
+                    name: input.name.clone(),
+                    revision: tomb_rev,
+                    deleted_at: now,
+                    deleted_by: actor.clone(),
+                });
+                tomb_rev.saturating_add(1)
+            }
+            (Some(r), _) => r.max(max_tomb_rev).saturating_add(1),
+            (None, _) if max_tomb_rev > 0 => max_tomb_rev.saturating_add(1),
+            (None, _) => default_revision(),
         };
         let profile = ConfigProfile {
             id,
@@ -884,12 +1023,17 @@ impl ProfileStore {
             description,
             via_machine,
             revision,
-            updated_by: current_machine_id(&self.paths),
+            updated_by: actor,
+            scope,
+            expires_at,
             created_at,
             updated_at: now,
         };
         profile.validate()?;
         write_json_private(&self.profile_path(&profile.name).0, &profile)?;
+        if let Some(tombstone) = scope_downgrade_tombstone {
+            TombstoneStore::record_locked(&self.paths, tombstone)?;
+        }
         Ok(profile)
     }
 
@@ -961,22 +1105,126 @@ impl ProfileStore {
             return Err(Error::NotFound(format!("profile not found: {name}")));
         }
         let existing = profile_from_value(read_json_value(&path)?)?;
-        private_fs().remove_private(&path)?;
-        let tombstone = TombstoneRecord {
-            kind: SyncItemKind::Profile,
-            id: existing.id().to_string(),
-            name: existing.name().to_string(),
-            revision: existing.revision().saturating_add(1),
-            deleted_at: Utc::now(),
-            deleted_by: current_machine_id(&self.paths),
+        let max_tomb_rev = if existing.scope() == SyncScope::Cluster {
+            TombstoneStore::max_revision_for_paths(
+                &self.paths,
+                SyncItemKind::Profile,
+                existing.name(),
+            )?
+            .unwrap_or(0)
+        } else {
+            0
         };
-        TombstoneStore::record_locked(&self.paths, tombstone)?;
+        private_fs().remove_private(&path)?;
+        if existing.scope() == SyncScope::Cluster {
+            let tombstone = TombstoneRecord {
+                kind: SyncItemKind::Profile,
+                id: existing.id().to_string(),
+                name: existing.name().to_string(),
+                revision: existing.revision().max(max_tomb_rev).saturating_add(1),
+                deleted_at: Utc::now(),
+                deleted_by: current_machine_id(&self.paths),
+            };
+            TombstoneStore::record_locked(&self.paths, tombstone)?;
+        }
         Ok(())
     }
 
     /// Alias for [`Self::delete`].
     pub fn remove(&self, name: &str) -> Result<()> {
         self.delete(name)
+    }
+
+    /// Physically remove expired profiles.
+    ///
+    /// Local-scoped profiles are removed without writing a tombstone;
+    /// cluster-scoped profiles emit a monotonically increasing tombstone.
+    pub fn sweep_expired(&self) -> Result<SweepSummary> {
+        let _mutation_lock = acquire_mutation_lock(&self.paths)?;
+        Self::sweep_expired_locked(&self.paths, Utc::now())
+    }
+
+    pub(crate) fn sweep_expired_locked(
+        paths: &SmPaths,
+        now: DateTime<Utc>,
+    ) -> Result<SweepSummary> {
+        let dir = paths.profiles_dir();
+        if !dir.is_dir() {
+            return Ok(SweepSummary::default());
+        }
+        let mut expired = Vec::new();
+        for ent in fs::read_dir(&dir)? {
+            let ent = ent?;
+            let path = ent.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(p) = read_json_value(&path).and_then(profile_from_value) {
+                if p.is_expired_at(now) {
+                    expired.push((path, p));
+                }
+            }
+        }
+        if expired.is_empty() {
+            return Ok(SweepSummary::default());
+        }
+
+        let needs_tombstones = expired.iter().any(|(_, p)| p.scope() == SyncScope::Cluster);
+        let mut tombstones = if needs_tombstones {
+            TombstoneStore::load_all(paths)?
+        } else {
+            Vec::new()
+        };
+        let mut max_tomb_by_name: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
+        if needs_tombstones {
+            for t in &tombstones {
+                if t.kind == SyncItemKind::Profile {
+                    max_tomb_by_name
+                        .entry(t.name.clone())
+                        .and_modify(|r| *r = (*r).max(t.revision))
+                        .or_insert(t.revision);
+                }
+            }
+        }
+        let actor = if needs_tombstones {
+            current_machine_id(paths)
+        } else {
+            None
+        };
+        let mut new_tombstones = Vec::new();
+        let mut summary = SweepSummary::default();
+
+        for (path, p) in expired {
+            if path.is_file() {
+                private_fs().remove_private(&path)?;
+            }
+            match p.scope() {
+                SyncScope::Local => {
+                    summary.removed_local += 1;
+                }
+                SyncScope::Cluster => {
+                    summary.removed_cluster += 1;
+                    let prev_max = max_tomb_by_name.get(p.name()).copied().unwrap_or(0);
+                    let rev = p.revision().max(prev_max).saturating_add(1);
+                    max_tomb_by_name.insert(p.name().to_string(), rev);
+                    new_tombstones.push(TombstoneRecord {
+                        kind: SyncItemKind::Profile,
+                        id: p.id().to_string(),
+                        name: p.name().to_string(),
+                        revision: rev,
+                        deleted_at: now,
+                        deleted_by: actor.clone(),
+                    });
+                    summary.tombstones_written += 1;
+                }
+            }
+        }
+        if !new_tombstones.is_empty() {
+            tombstones = crate::tombstone::merge_tombstone_lists(&tombstones, &new_tombstones);
+            TombstoneStore::save_all_locked(paths, &tombstones)?;
+        }
+        Ok(summary)
     }
 
     pub(crate) fn write_profile_locked(paths: &SmPaths, profile: &Profile) -> Result<()> {
@@ -1049,6 +1297,8 @@ mod tests {
                 options: SshOptions::default(),
                 description: None,
                 via_machine: None,
+                scope: None,
+                expires_at: None,
             })
             .unwrap();
         assert_eq!(p.name, "prod");
@@ -1092,6 +1342,8 @@ mod tests {
                 options: SshOptions::default(),
                 description: None,
                 via_machine: None,
+                scope: None,
+                expires_at: None,
             })
             .unwrap();
         assert_eq!(p.jumps.len(), 1);
@@ -1114,6 +1366,8 @@ mod tests {
                 options: SshOptions::default(),
                 description: None,
                 via_machine: None,
+                scope: None,
+                expires_at: None,
             })
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
@@ -1138,6 +1392,8 @@ mod tests {
                 labels: vec!["llm".into(), "openai".into()],
                 description: None,
                 via_machine: None,
+                scope: None,
+                expires_at: None,
             })
             .unwrap();
         assert_eq!(p.action, ProfileAction::Config);
@@ -1167,6 +1423,8 @@ mod tests {
                 labels: vec![],
                 description: None,
                 via_machine: None,
+                scope: None,
+                expires_at: None,
             })
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
@@ -1178,6 +1436,8 @@ mod tests {
                 labels: vec![],
                 description: None,
                 via_machine: None,
+                scope: None,
+                expires_at: None,
             })
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
@@ -1196,6 +1456,8 @@ mod tests {
             options: SshOptions::default(),
             description: None,
             via_machine: None,
+            scope: None,
+            expires_at: None,
         })
         .unwrap();
         s.set_config(ConfigProfileInput {
@@ -1204,6 +1466,8 @@ mod tests {
             labels: vec![],
             description: None,
             via_machine: None,
+            scope: None,
+            expires_at: None,
         })
         .unwrap();
         assert_eq!(s.list(None).unwrap().len(), 2);
@@ -1220,6 +1484,8 @@ mod tests {
             labels: vec![],
             description: None,
             via_machine: None,
+            scope: None,
+            expires_at: None,
         })
         .unwrap();
         assert!(matches!(s.get_ssh("only-cfg"), Err(Error::InvalidInput(_))));
@@ -1244,6 +1510,8 @@ mod tests {
                 options: SshOptions::default(),
                 description: Some("Customer production host".into()),
                 via_machine: Some("office-mac".into()),
+                scope: None,
+                expires_at: None,
             })
             .unwrap();
         assert_eq!(ssh.description.as_deref(), Some("Customer production host"));
@@ -1273,6 +1541,8 @@ mod tests {
                 options: SshOptions::default(),
                 description: None,
                 via_machine: None,
+                scope: None,
+                expires_at: None,
             })
             .unwrap();
         assert_eq!(ssh2.id, ssh.id);
@@ -1305,6 +1575,8 @@ mod tests {
                 labels: vec!["api".into()],
                 description: Some("Rebuilt as config".into()),
                 via_machine: Some("bastion-linux".into()),
+                scope: None,
+                expires_at: None,
             })
             .unwrap();
         assert_eq!(recreated.revision, 5);
@@ -1331,5 +1603,116 @@ mod tests {
         assert_eq!(p.via_machine(), None);
         assert_eq!(p.revision(), 1);
         assert_eq!(p.updated_by(), None);
+        assert_eq!(p.scope(), SyncScope::Cluster);
+        assert_eq!(p.expires_at(), None);
+    }
+
+    #[test]
+    fn profile_ttl_sweep_scope_transitions_and_local_delete() {
+        let (_dir, s) = store();
+        let past = Utc::now() - chrono::Duration::seconds(5);
+        let future = Utc::now() + chrono::Duration::hours(1);
+
+        let exp_cluster = s
+            .set_config(ConfigProfileInput {
+                name: "exp-cluster".into(),
+                data: json!({"a": 1}),
+                labels: vec![],
+                description: None,
+                via_machine: None,
+                scope: Some(SyncScope::Cluster),
+                expires_at: Some(Some(past)),
+            })
+            .unwrap();
+        s.set_ssh(SshProfileInput {
+            name: "exp-local".into(),
+            host: "10.0.0.9".into(),
+            port: 22,
+            user: "ops".into(),
+            auth: ProfileAuth::Password { secret: "k".into() },
+            jumps: vec![],
+            options: SshOptions::default(),
+            description: None,
+            via_machine: None,
+            scope: Some(SyncScope::Local),
+            expires_at: Some(Some(past)),
+        })
+        .unwrap();
+        let live = s
+            .set_config(ConfigProfileInput {
+                name: "live-cfg".into(),
+                data: json!({"ok": true}),
+                labels: vec![],
+                description: None,
+                via_machine: None,
+                scope: Some(SyncScope::Cluster),
+                expires_at: Some(Some(future)),
+            })
+            .unwrap();
+        assert_eq!(live.expires_at, Some(future));
+
+        assert!(matches!(s.get("exp-cluster"), Err(Error::Expired(_))));
+        assert!(matches!(s.get_ssh("exp-local"), Err(Error::Expired(_))));
+        let listed = s.list(None).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name(), "live-cfg");
+
+        // Sweep removes both; only cluster profile emits a tombstone.
+        let sweep = s.sweep_expired().unwrap();
+        assert_eq!(sweep.removed_local, 1);
+        assert_eq!(sweep.removed_cluster, 1);
+        assert_eq!(sweep.tombstones_written, 1);
+        let tombs = TombstoneStore::new(s.paths().clone()).list().unwrap();
+        assert_eq!(tombs.len(), 1);
+        assert_eq!(tombs[0].id, exp_cluster.id);
+
+        // Cluster -> Local writes tombstone and keeps local profile newer; persist clears TTL.
+        let downgraded = s
+            .set_config(ConfigProfileInput {
+                name: "live-cfg".into(),
+                data: json!({"ok": "local"}),
+                labels: vec![],
+                description: None,
+                via_machine: None,
+                scope: Some(SyncScope::Local),
+                expires_at: Some(None),
+            })
+            .unwrap();
+        assert_eq!(downgraded.scope, SyncScope::Local);
+        assert_eq!(downgraded.expires_at, None);
+        let tombs2 = TombstoneStore::new(s.paths().clone()).list().unwrap();
+        assert_eq!(tombs2.len(), 2);
+        let downgrade_tomb = tombs2.iter().find(|t| t.name == "live-cfg").unwrap();
+        assert!(downgraded.revision > downgrade_tomb.revision);
+
+        // Local -> Cluster allocates revision above historical tombstone.
+        let upgraded = s
+            .set_config(ConfigProfileInput {
+                name: "live-cfg".into(),
+                data: json!({"ok": "cluster"}),
+                labels: vec![],
+                description: None,
+                via_machine: None,
+                scope: Some(SyncScope::Cluster),
+                expires_at: None,
+            })
+            .unwrap();
+        assert_eq!(upgraded.scope, SyncScope::Cluster);
+        assert!(upgraded.revision > downgrade_tomb.revision);
+
+        // Deleting a Local profile must never emit a tombstone.
+        s.set_config(ConfigProfileInput {
+            name: "local-only".into(),
+            data: json!({}),
+            labels: vec![],
+            description: None,
+            via_machine: None,
+            scope: Some(SyncScope::Local),
+            expires_at: None,
+        })
+        .unwrap();
+        s.delete("local-only").unwrap();
+        let tombs3 = TombstoneStore::new(s.paths().clone()).list().unwrap();
+        assert_eq!(tombs3.len(), 2);
     }
 }

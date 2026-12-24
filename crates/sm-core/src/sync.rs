@@ -35,8 +35,8 @@ use crate::session::Session;
 use crate::tombstone::{
     merge_tombstone_lists, tombstone_version_key, SyncItemKind, TombstoneRecord, TombstoneStore,
 };
-use crate::types::{validate_description, EntryMeta};
-use crate::vault::{validate_name, Manifest};
+use crate::types::{validate_description, EntryMeta, SyncScope};
+use crate::vault::{validate_name, Manifest, Vault};
 
 pub const SYNC_CONFIG_FORMAT_VERSION: u32 = 1;
 pub const SYNC_BUNDLE_FORMAT_VERSION: u32 = 1;
@@ -202,6 +202,8 @@ pub struct SyncMergeSummary {
     pub machines_deleted: usize,
     pub tombstones_added: usize,
     #[serde(default)]
+    pub skipped: usize,
+    #[serde(default)]
     pub ignored_retired_source: bool,
 }
 
@@ -323,10 +325,17 @@ pub fn export_sync_bundle(paths: &SmPaths) -> Result<SyncBundle> {
     }
     let _mutation_lock = acquire_mutation_lock(paths)?;
 
+    let now = Utc::now();
+    Vault::sweep_expired_locked(paths, now)?;
+    ProfileStore::sweep_expired_locked(paths, now)?;
+
     let manifest = Manifest::load_from(paths)?;
     let (vault_lineage_id, recovery_lineage_id) = read_local_lineage(paths, &manifest)?;
     let mut secrets = Vec::with_capacity(manifest.entries.len());
     for meta in manifest.entries {
+        if meta.scope != SyncScope::Cluster || meta.is_expired_at(now) {
+            continue;
+        }
         let entry_path = paths.entry_path(&meta.id);
         private_fs().validate_private_regular_file(&entry_path)?;
         let blob = fs::read(&entry_path)?;
@@ -337,7 +346,10 @@ pub fn export_sync_bundle(paths: &SmPaths) -> Result<SyncBundle> {
     }
     secrets.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
 
-    let mut profiles = ProfileStore::new(paths.clone()).list(None)?;
+    let mut profiles: Vec<Profile> = ProfileStore::list_all_unfiltered(paths)?
+        .into_iter()
+        .filter(|p| p.scope() == SyncScope::Cluster && !p.is_expired_at(now))
+        .collect();
     profiles.sort_by(|a, b| a.name().cmp(b.name()));
 
     let mut machines = MachineStore::new(paths.clone()).list()?;
@@ -544,21 +556,27 @@ pub fn merge_sync_bundle(paths: &SmPaths, bundle: &SyncBundle) -> Result<SyncMer
         }
     }
 
-    // 2. Merge secrets (LWW + Tombstone, preserving name & id uniqueness).
+    let now = Utc::now();
+    Vault::sweep_expired_locked(paths, now)?;
+    ProfileStore::sweep_expired_locked(paths, now)?;
+
+    // 2. Merge secrets (LWW + Tombstone, preserving name & id uniqueness and local isolation).
     merge_secrets_locked(
         paths,
         remote_secrets,
         &tomb_by_id,
         &tomb_by_name,
+        now,
         &mut summary,
     )?;
 
-    // 3. Merge profiles (LWW + Tombstone, preserving name & id uniqueness).
+    // 3. Merge profiles (LWW + Tombstone, preserving name & id uniqueness and local isolation).
     merge_profiles_locked(
         paths,
         &bundle.profiles,
         &tomb_by_id,
         &tomb_by_name,
+        now,
         &mut summary,
     )?;
 
@@ -601,18 +619,33 @@ fn merge_secrets_locked(
     remote_secrets: Vec<DecodedRemoteSecret>,
     tomb_by_id: &HashMap<(SyncItemKind, String), VersionKey>,
     tomb_by_name: &HashMap<(SyncItemKind, String), VersionKey>,
+    now: DateTime<Utc>,
     summary: &mut SyncMergeSummary,
 ) -> Result<()> {
     let mut manifest = Manifest::load_from(paths)?;
     let local_entries = manifest.entries.clone();
-    let local_by_name: HashMap<String, EntryMeta> = local_entries
+    let mut local_preserved: Vec<EntryMeta> = Vec::new();
+    let mut local_only_names: HashSet<String> = HashSet::new();
+    let mut local_only_ids: HashSet<String> = HashSet::new();
+    let mut local_cluster_entries: Vec<EntryMeta> = Vec::new();
+    for meta in &local_entries {
+        if meta.scope == SyncScope::Local {
+            local_only_names.insert(meta.name.clone());
+            local_only_ids.insert(meta.id.clone());
+            local_preserved.push(meta.clone());
+        } else {
+            local_cluster_entries.push(meta.clone());
+        }
+    }
+    let local_cluster_by_name: HashMap<String, EntryMeta> = local_cluster_entries
         .iter()
         .map(|e| (e.name.clone(), e.clone()))
         .collect();
 
     // Phase A: deduplicate by `id`, keeping highest VersionKey (local wins ties).
+    // Local-scoped entries are completely isolated from remote items and tombstones.
     let mut by_id: BTreeMap<String, SecretCandidate> = BTreeMap::new();
-    for meta in &local_entries {
+    for meta in &local_cluster_entries {
         by_id.insert(
             meta.id.clone(),
             SecretCandidate {
@@ -622,6 +655,14 @@ fn merge_secrets_locked(
         );
     }
     for remote in remote_secrets {
+        if remote.meta.scope == SyncScope::Local
+            || remote.meta.is_expired_at(now)
+            || local_only_names.contains(&remote.meta.name)
+            || local_only_ids.contains(&remote.meta.id)
+        {
+            summary.skipped += 1;
+            continue;
+        }
         let candidate = SecretCandidate {
             meta: remote.meta,
             remote_blob: Some(remote.blob),
@@ -670,13 +711,15 @@ fn merge_secrets_locked(
     );
 
     // Phase C: apply changes (write new/updated `.bin` first, then `manifest.json`, then remove obsolete `.bin`).
-    let mut winning_ids: HashSet<String> = HashSet::with_capacity(by_name.len());
-    let mut next_entries: Vec<EntryMeta> = Vec::with_capacity(by_name.len());
+    let mut winning_ids: HashSet<String> =
+        HashSet::with_capacity(by_name.len() + local_preserved.len());
+    let mut next_entries: Vec<EntryMeta> =
+        Vec::with_capacity(by_name.len() + local_preserved.len());
     let mut changed = false;
 
     for (name, cand) in by_name {
         winning_ids.insert(cand.meta.id.clone());
-        match local_by_name.get(&name) {
+        match local_cluster_by_name.get(&name) {
             None => {
                 if let Some(blob) = &cand.remote_blob {
                     private_fs().atomic_write_private(&paths.entry_path(&cand.meta.id), blob)?;
@@ -701,11 +744,17 @@ fn merge_secrets_locked(
         next_entries.push(cand.meta);
     }
 
-    for local_name in local_by_name.keys() {
+    for local_name in local_cluster_by_name.keys() {
         if !next_entries.iter().any(|e| &e.name == local_name) {
             summary.secrets_deleted += 1;
             changed = true;
         }
+    }
+
+    // Always retain local-scoped entries untouched (immune to remote overwrites & tombstones).
+    for meta in local_preserved {
+        winning_ids.insert(meta.id.clone());
+        next_entries.push(meta);
     }
 
     if changed {
@@ -713,7 +762,7 @@ fn merge_secrets_locked(
         manifest.entries = next_entries;
         manifest.save_to(paths)?;
 
-        // Clean up `.bin` files belonging to deleted or defeated local entries.
+        // Clean up `.bin` files belonging to deleted or defeated local cluster entries.
         for prev in &local_entries {
             if !winning_ids.contains(&prev.id) {
                 let old_path = paths.entry_path(&prev.id);
@@ -748,18 +797,29 @@ fn merge_profiles_locked(
     remote_profiles: &[Profile],
     tomb_by_id: &HashMap<(SyncItemKind, String), VersionKey>,
     tomb_by_name: &HashMap<(SyncItemKind, String), VersionKey>,
+    now: DateTime<Utc>,
     summary: &mut SyncMergeSummary,
 ) -> Result<()> {
-    let store = ProfileStore::new(paths.clone());
-    let local_profiles = store.list(None)?;
-    let local_by_name: HashMap<String, Profile> = local_profiles
+    let local_profiles = ProfileStore::list_all_unfiltered(paths)?;
+    let mut local_only_names: HashSet<String> = HashSet::new();
+    let mut local_only_ids: HashSet<String> = HashSet::new();
+    let mut local_cluster_profiles: Vec<Profile> = Vec::new();
+    for p in local_profiles {
+        if p.scope() == SyncScope::Local {
+            local_only_names.insert(p.name().to_string());
+            local_only_ids.insert(p.id().to_string());
+        } else {
+            local_cluster_profiles.push(p);
+        }
+    }
+    let local_cluster_by_name: HashMap<String, Profile> = local_cluster_profiles
         .iter()
         .map(|p| (p.name().to_string(), p.clone()))
         .collect();
 
-    // Phase A: deduplicate by `id`.
+    // Phase A: deduplicate by `id` (local-scoped profiles stay strictly isolated).
     let mut by_id: BTreeMap<String, ProfileCandidate> = BTreeMap::new();
-    for p in &local_profiles {
+    for p in &local_cluster_profiles {
         by_id.insert(
             p.id().to_string(),
             ProfileCandidate {
@@ -769,6 +829,14 @@ fn merge_profiles_locked(
         );
     }
     for p in remote_profiles {
+        if p.scope() == SyncScope::Local
+            || p.is_expired_at(now)
+            || local_only_names.contains(p.name())
+            || local_only_ids.contains(p.id())
+        {
+            summary.skipped += 1;
+            continue;
+        }
         let cand = ProfileCandidate {
             profile: p.clone(),
             from_remote: true,
@@ -811,9 +879,9 @@ fn merge_profiles_locked(
         },
     );
 
-    // Phase C: apply writes and deletions.
+    // Phase C: apply writes and deletions (never touching local-scoped profiles).
     for (name, cand) in &by_name {
-        match local_by_name.get(name) {
+        match local_cluster_by_name.get(name) {
             None => {
                 ProfileStore::write_profile_locked(paths, &cand.profile)?;
                 summary.profiles_added += 1;
@@ -827,7 +895,7 @@ fn merge_profiles_locked(
         }
     }
 
-    for local_name in local_by_name.keys() {
+    for local_name in local_cluster_by_name.keys() {
         if !by_name.contains_key(local_name) {
             let path = profile_file_path(paths, local_name);
             if path.is_file() {
@@ -1241,6 +1309,8 @@ mod tests {
                 options: SshOptions::default(),
                 description: Some("External prod server".into()),
                 via_machine: Some("mac-a".into()),
+                scope: None,
+                expires_at: None,
             })
             .unwrap();
         prof_b
@@ -1250,6 +1320,8 @@ mod tests {
                 labels: vec!["llm".into()],
                 description: Some("Default LLM config".into()),
                 via_machine: None,
+                scope: None,
+                expires_at: None,
             })
             .unwrap();
 
@@ -1612,6 +1684,8 @@ mod tests {
                 labels: vec![],
                 description: None,
                 via_machine: None,
+                scope: None,
+                expires_at: None,
             })
             .unwrap();
         let stale_bundle_b = export_sync_bundle(&paths_b).unwrap();
@@ -1709,5 +1783,209 @@ mod tests {
         // now merge normally, proving only the retired-machine guard blocked it earlier.
         assert_eq!(reborn_sum.secrets_added, 2);
         assert_eq!(vault_a.get("reborn/secret").unwrap().value(), "fresh-val");
+    }
+
+    #[test]
+    fn sync_isolates_local_scope_and_drops_expired_or_forged_local_items() {
+        let (_base, paths_a, paths_b, _id_a, _id_b, _password) = setup_cluster_pair();
+        let vault_a = Vault::new(paths_a.clone());
+        let vault_b = Vault::new(paths_b.clone());
+        let prof_a = ProfileStore::new(paths_a.clone());
+        let prof_b = ProfileStore::new(paths_b.clone());
+
+        let past = Utc::now() - chrono::Duration::seconds(10);
+
+        // Node A has local-only items, an expired cluster item, and a live cluster item.
+        let local_sec_a = vault_a
+            .set_entry_with_options(
+                "shared/secret",
+                SecretKind::Token,
+                "a-local-secret".into(),
+                None,
+                Some(SyncScope::Local),
+                None,
+            )
+            .unwrap();
+        let local_prof_a = prof_a
+            .set_config(ConfigProfileInput {
+                name: "shared/cfg".into(),
+                data: json!({"owner": "a-local"}),
+                labels: vec![],
+                description: None,
+                via_machine: None,
+                scope: Some(SyncScope::Local),
+                expires_at: None,
+            })
+            .unwrap();
+        vault_a
+            .set_entry_with_options(
+                "exp/on-a",
+                SecretKind::Token,
+                "gone".into(),
+                None,
+                Some(SyncScope::Cluster),
+                Some(Some(past)),
+            )
+            .unwrap();
+        vault_a
+            .set_entry_with_options(
+                "exp/local-on-a",
+                SecretKind::Token,
+                "gone-local".into(),
+                None,
+                Some(SyncScope::Local),
+                Some(Some(past)),
+            )
+            .unwrap();
+        vault_a
+            .set("cluster/item", SecretKind::Token, "from-a-sync".into())
+            .unwrap();
+
+        // Export sweeps expired entries and excludes all Local entries.
+        let bundle_a = export_sync_bundle(&paths_a).unwrap();
+        assert_eq!(bundle_a.secrets.len(), 1);
+        assert_eq!(bundle_a.secrets[0].meta.name, "cluster/item");
+        assert!(bundle_a.profiles.is_empty());
+        assert!(bundle_a.tombstones.iter().any(|t| t.name == "exp/on-a"));
+        assert!(!bundle_a
+            .tombstones
+            .iter()
+            .any(|t| t.name == "exp/local-on-a"));
+
+        // Node B merges A's bundle: receives only cluster/item.
+        merge_sync_bundle(&paths_b, &bundle_a).unwrap();
+        assert_eq!(vault_b.get("cluster/item").unwrap().value(), "from-a-sync");
+        assert!(matches!(
+            vault_b.get("shared/secret"),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(prof_b.get("shared/cfg"), Err(Error::NotFound(_))));
+
+        // Node B creates higher-revision Cluster items with the same names as A's Local items.
+        for _ in 0..3 {
+            vault_b
+                .set(
+                    "shared/secret",
+                    SecretKind::Token,
+                    "b-cluster-secret".into(),
+                )
+                .unwrap();
+            prof_b
+                .set_config(ConfigProfileInput {
+                    name: "shared/cfg".into(),
+                    data: json!({"owner": "b-cluster"}),
+                    labels: vec![],
+                    description: None,
+                    via_machine: None,
+                    scope: Some(SyncScope::Cluster),
+                    expires_at: None,
+                })
+                .unwrap();
+        }
+        let bundle_b_live = export_sync_bundle(&paths_b).unwrap();
+        let sum_live = merge_sync_bundle(&paths_a, &bundle_b_live).unwrap();
+        assert_eq!(sum_live.secrets_added, 0);
+        assert_eq!(sum_live.secrets_updated, 0);
+        assert_eq!(sum_live.profiles_added, 0);
+        assert_eq!(sum_live.profiles_updated, 0);
+        assert!(sum_live.skipped >= 2);
+        assert_eq!(
+            vault_a.get("shared/secret").unwrap().value(),
+            "a-local-secret"
+        );
+        assert_eq!(
+            prof_a.get("shared/cfg").unwrap().as_config().unwrap().data["owner"],
+            "a-local"
+        );
+
+        // Node B deletes both items and sends tombstones (plus tombstones targeting A's exact ids).
+        vault_b.rm("shared/secret").unwrap();
+        prof_b.delete("shared/cfg").unwrap();
+        let mut bundle_b_tomb = export_sync_bundle(&paths_b).unwrap();
+        bundle_b_tomb.tombstones.push(TombstoneRecord {
+            kind: SyncItemKind::Secret,
+            id: local_sec_a.id.clone(),
+            name: "shared/secret".into(),
+            revision: 99,
+            deleted_at: Utc::now(),
+            deleted_by: None,
+        });
+        bundle_b_tomb.tombstones.push(TombstoneRecord {
+            kind: SyncItemKind::Profile,
+            id: local_prof_a.id.clone(),
+            name: "shared/cfg".into(),
+            revision: 99,
+            deleted_at: Utc::now(),
+            deleted_by: None,
+        });
+        let sum_tomb = merge_sync_bundle(&paths_a, &bundle_b_tomb).unwrap();
+        assert_eq!(sum_tomb.secrets_deleted, 0);
+        assert_eq!(sum_tomb.profiles_deleted, 0);
+        assert_eq!(
+            vault_a.get("shared/secret").unwrap().value(),
+            "a-local-secret"
+        );
+        assert_eq!(
+            prof_a.get("shared/cfg").unwrap().as_config().unwrap().data["owner"],
+            "a-local"
+        );
+
+        // Defensively drop forged Local and already-expired items from remote bundles.
+        let mut forged = bundle_a;
+        let mut forged_sec = forged.secrets[0].clone();
+        forged_sec.meta.id = Uuid::new_v4().to_string();
+        forged_sec.meta.name = "forged/local".into();
+        forged_sec.meta.scope = SyncScope::Local;
+        forged.secrets.push(forged_sec);
+
+        let mut expired_sec = forged.secrets[0].clone();
+        expired_sec.meta.id = Uuid::new_v4().to_string();
+        expired_sec.meta.name = "forged/expired".into();
+        expired_sec.meta.expires_at = Some(past);
+        forged.secrets.push(expired_sec);
+
+        let sum_forged = merge_sync_bundle(&paths_b, &forged).unwrap();
+        assert_eq!(sum_forged.secrets_added, 0);
+        assert_eq!(sum_forged.skipped, 2);
+        assert!(matches!(
+            vault_b.get("forged/local"),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            vault_b.get("forged/expired"),
+            Err(Error::NotFound(_))
+        ));
+
+        // Cluster -> Local downgrade on A propagates tombstone to delete B's copy,
+        // while A retains its local-scoped copy.
+        vault_a
+            .set_entry_with_options(
+                "cluster/item",
+                SecretKind::Token,
+                "now-local-on-a".into(),
+                None,
+                Some(SyncScope::Local),
+                None,
+            )
+            .unwrap();
+        let downgrade_bundle = export_sync_bundle(&paths_a).unwrap();
+        assert!(!downgrade_bundle
+            .secrets
+            .iter()
+            .any(|s| s.meta.name == "cluster/item"));
+        assert!(downgrade_bundle
+            .tombstones
+            .iter()
+            .any(|t| t.name == "cluster/item"));
+        let sum_down = merge_sync_bundle(&paths_b, &downgrade_bundle).unwrap();
+        assert_eq!(sum_down.secrets_deleted, 1);
+        assert!(matches!(
+            vault_b.get("cluster/item"),
+            Err(Error::NotFound(_))
+        ));
+        assert_eq!(
+            vault_a.get("cluster/item").unwrap().value(),
+            "now-local-on-a"
+        );
     }
 }

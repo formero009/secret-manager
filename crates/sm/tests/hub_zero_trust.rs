@@ -210,6 +210,8 @@ async fn two_nodes_blind_storage_sync_with_tombstones_and_zero_disk_leakage() {
             labels: vec!["prod".into()],
             description: Some("Prod config profile".into()),
             via_machine: None,
+            scope: None,
+            expires_at: None,
         })
         .unwrap();
 

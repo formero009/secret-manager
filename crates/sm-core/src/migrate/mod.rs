@@ -607,6 +607,8 @@ mod tests {
                 options: SshOptions::default(),
                 description: None,
                 via_machine: None,
+                scope: None,
+                expires_at: None,
             })
             .unwrap();
         profiles
@@ -619,6 +621,8 @@ mod tests {
                 labels: vec!["fixture".into()],
                 description: None,
                 via_machine: None,
+                scope: None,
+                expires_at: None,
             })
             .unwrap();
         let source_policy = fs::read(source.policy_json()).unwrap();
@@ -945,6 +949,8 @@ mod tests {
                 labels: vec![],
                 description: None,
                 via_machine: None,
+                scope: None,
+                expires_at: None,
             }),
             Err(Error::MigrationInProgress)
         ));
@@ -1019,6 +1025,8 @@ mod tests {
                 options: SshOptions::default(),
                 description: Some("Via office mac".into()),
                 via_machine: Some("source-mac".into()),
+                scope: None,
+                expires_at: None,
             })
             .unwrap();
         profiles
@@ -1028,6 +1036,8 @@ mod tests {
                 labels: vec![],
                 description: None,
                 via_machine: None,
+                scope: None,
+                expires_at: None,
             })
             .unwrap();
         profiles.delete("delete-cfg").unwrap();

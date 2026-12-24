@@ -19,9 +19,10 @@ use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use sm_core::platform::private_fs;
 use sm_core::{
     audit_tail, convert_legacy_v1, decode_cluster_key, export_join_package, export_package,
-    generate_cluster_key, import_join_package, import_package, Error, ExportOptions, HubAuthToken,
-    JumpHop, LocalMachineIdentity, MachineStore, Profile, ProfileAuth, SecretKind, SmPaths,
-    SyncConfig, Vault, WorkspaceMode, WorkspaceStore,
+    format_ttl_remaining, format_ttl_remaining_rfc3339, generate_cluster_key, import_join_package,
+    import_package, resolve_expires_at_patch, Error, ExportOptions, HubAuthToken, JumpHop,
+    LocalMachineIdentity, MachineStore, Profile, ProfileAuth, SecretKind, SmPaths, SyncConfig,
+    SyncScope, Vault, WorkspaceMode, WorkspaceStore,
 };
 use sm_rpc::{
     HubOnlineResult, MachineDeleteParams, MachineInitParams, MachineInitResult, MachineListResult,
@@ -265,6 +266,23 @@ struct SecretSetArgs {
     /// Optional non-secret description (never store plaintext credentials here)
     #[arg(short = 'd', long = "desc", alias = "description")]
     desc: Option<String>,
+    /// Optional TTL duration (e.g. 30s, 15m, 2h, 7d); mutually exclusive with --persist
+    #[arg(
+        long = "ttl",
+        value_name = "DURATION",
+        value_parser = parse_duration_ms,
+        conflicts_with = "persist"
+    )]
+    ttl_ms: Option<u64>,
+    /// Clear expiration and keep secret permanently (mutually exclusive with --ttl)
+    #[arg(long, conflicts_with = "ttl_ms")]
+    persist: bool,
+    /// Keep secret local to this machine (never synced to cluster peers)
+    #[arg(long, conflicts_with = "sync")]
+    local: bool,
+    /// Mark secret as cluster-synced (mutually exclusive with --local)
+    #[arg(long, conflicts_with = "local")]
+    sync: bool,
 }
 
 #[derive(Args, Debug)]
@@ -477,6 +495,23 @@ enum ProfileCmd {
         /// Optional default managed machine to relay requests through
         #[arg(long = "via", alias = "via-machine")]
         via: Option<String>,
+        /// Optional TTL duration (e.g. 30s, 15m, 2h, 7d); mutually exclusive with --persist
+        #[arg(
+            long = "ttl",
+            value_name = "DURATION",
+            value_parser = parse_duration_ms,
+            conflicts_with = "persist"
+        )]
+        ttl_ms: Option<u64>,
+        /// Clear expiration and keep profile permanently (mutually exclusive with --ttl)
+        #[arg(long, conflicts_with = "ttl_ms")]
+        persist: bool,
+        /// Keep profile local to this machine (never synced to cluster peers)
+        #[arg(long, conflicts_with = "sync")]
+        local: bool,
+        /// Mark profile as cluster-synced (mutually exclusive with --local)
+        #[arg(long, conflicts_with = "local")]
+        sync: bool,
         #[arg(long)]
         json: bool,
     },
@@ -809,12 +844,12 @@ impl AuthTypeArg {
 
 /// Parse a human-friendly duration string into milliseconds.
 ///
-/// Accepts one or more `<positive-integer><unit>` segments with units `ms`, `s`, `m`, `h`
-/// (e.g. `500ms`, `30s`, `2m`, `1h`, `1m30s`). Rejects bare numbers, zero duration, and overflow.
+/// Accepts one or more `<positive-integer><unit>` segments with units `ms`, `s`, `m`, `h`, `d`
+/// (e.g. `500ms`, `30s`, `2m`, `1h`, `7d`, `1m30s`). Rejects bare numbers, zero duration, and overflow.
 fn parse_duration_ms(raw: &str) -> Result<u64, String> {
     let s = raw.trim();
     if s.is_empty() {
-        return Err("duration must not be empty (expected e.g. 500ms, 30s, 2m, 1h)".into());
+        return Err("duration must not be empty (expected e.g. 500ms, 30s, 2m, 1h, 7d)".into());
     }
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -828,7 +863,7 @@ fn parse_duration_ms(raw: &str) -> Result<u64, String> {
         }
         if i == num_start {
             return Err(format!(
-                "invalid duration '{s}': expected integer followed by unit (ms, s, m, h)"
+                "invalid duration '{s}': expected integer followed by unit (ms, s, m, h, d)"
             ));
         }
         let value: u64 = s[num_start..i]
@@ -845,14 +880,15 @@ fn parse_duration_ms(raw: &str) -> Result<u64, String> {
             "s" => 1_000,
             "m" => 60_000,
             "h" => 3_600_000,
+            "d" => 86_400_000,
             "" => {
                 return Err(format!(
-                    "duration '{s}' is missing a unit (use ms, s, m, or h; e.g. 30s, 2m)"
+                    "duration '{s}' is missing a unit (use ms, s, m, h, or d; e.g. 30s, 2m, 7d)"
                 ));
             }
             other => {
                 return Err(format!(
-                    "unknown duration unit '{other}' in '{s}' (supported: ms, s, m, h)"
+                    "unknown duration unit '{other}' in '{s}' (supported: ms, s, m, h, d)"
                 ));
             }
         };
@@ -1599,6 +1635,16 @@ fn normalize_secret_cmd(command: Commands) -> Result<SecretCmd, Box<Commands>> {
     }
 }
 
+fn resolve_scope_flag(local: bool, sync: bool) -> Option<SyncScope> {
+    if local {
+        Some(SyncScope::Local)
+    } else if sync {
+        Some(SyncScope::Cluster)
+    } else {
+        None
+    }
+}
+
 fn print_secret_describe(d: &SecretDescribeResult, json: bool) -> anyhow::Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(d)?);
@@ -1606,6 +1652,11 @@ fn print_secret_describe(d: &SecretDescribeResult, json: bool) -> anyhow::Result
         println!("name:        {}", d.name);
         println!("id:          {}", d.id);
         println!("kind:        {}", d.kind);
+        println!("scope:       {}", d.scope);
+        println!(
+            "expires_at:  {}",
+            d.expires_at.as_deref().unwrap_or("never")
+        );
         println!("revision:    {}", d.revision);
         if !d.labels.is_empty() {
             println!("labels:      {}", d.labels.join(", "));
@@ -1630,7 +1681,16 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
         let command = match normalize_secret_cmd(command) {
             Ok(secret_cmd) => {
                 match secret_cmd {
-                    SecretCmd::Set(SecretSetArgs { name, kind, desc }) => {
+                    SecretCmd::Set(SecretSetArgs {
+                        name,
+                        kind,
+                        desc,
+                        ttl_ms,
+                        persist,
+                        local,
+                        sync,
+                    }) => {
+                        let scope = resolve_scope_flag(local, sync);
                         let mut value = read_secret_value(kind.into())?;
                         let res: SecretSetResult = client
                             .call(
@@ -1640,10 +1700,16 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                     kind: kind.into(),
                                     value: std::mem::take(&mut *value),
                                     description: desc,
+                                    scope,
+                                    ttl_ms,
+                                    persist,
                                 })?,
                             )
                             .await?;
-                        println!("stored {} ({}) id={}", res.name, res.kind, res.id);
+                        println!(
+                            "stored {} ({}, {}) id={}",
+                            res.name, res.kind, res.scope, res.id
+                        );
                     }
                     SecretCmd::Get(SecretGetArgs { name }) => {
                         let res: SecretGetResult = client
@@ -1662,12 +1728,18 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         } else if res.entries.is_empty() {
                             println!("(no secrets)");
                         } else {
-                            println!("{:<32} {:<12} DESCRIPTION", "NAME", "KIND");
+                            println!(
+                                "{:<32} {:<12} {:<6} {:<10} DESCRIPTION",
+                                "NAME", "KIND", "SCOPE", "TTL"
+                            );
                             for e in res.entries {
+                                let ttl = format_ttl_remaining_rfc3339(e.expires_at.as_deref());
                                 println!(
-                                    "{:<32} {:<12} {}",
+                                    "{:<32} {:<12} {:<6} {:<10} {}",
                                     e.name,
-                                    e.kind,
+                                    e.kind.as_str(),
+                                    e.scope.as_str(),
+                                    ttl,
                                     e.description.as_deref().unwrap_or("-")
                                 );
                             }
@@ -1798,10 +1870,11 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         println!("(no profiles)");
                     } else {
                         println!(
-                            "{:<20} {:<8} {:<18} {:<6} {:<12} {:<12} {:<16} {:<14} DESCRIPTION",
-                            "NAME", "ACTION", "HOST", "PORT", "USER", "AUTH", "SECRET/REFS", "VIA"
+                            "{:<20} {:<8} {:<6} {:<10} {:<18} {:<6} {:<12} {:<12} {:<16} {:<14} DESCRIPTION",
+                            "NAME", "ACTION", "SCOPE", "TTL", "HOST", "PORT", "USER", "AUTH", "SECRET/REFS", "VIA"
                         );
                         for p in res.profiles {
+                            let ttl = format_ttl_remaining_rfc3339(p.expires_at.as_deref());
                             let via = p.via_machine.as_deref().unwrap_or("-");
                             let desc = p.description.as_deref().unwrap_or("-");
                             if p.action == "config" {
@@ -1811,14 +1884,16 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                     p.secret_refs.join(",")
                                 };
                                 println!(
-                                    "{:<20} {:<8} {:<18} {:<6} {:<12} {:<12} {:<16} {:<14} {}",
-                                    p.name, p.action, "-", "-", "-", "-", refs, via, desc
+                                    "{:<20} {:<8} {:<6} {:<10} {:<18} {:<6} {:<12} {:<12} {:<16} {:<14} {}",
+                                    p.name, p.action, p.scope.as_str(), ttl, "-", "-", "-", "-", refs, via, desc
                                 );
                             } else {
                                 println!(
-                                    "{:<20} {:<8} {:<18} {:<6} {:<12} {:<12} {:<16} {:<14} {}",
+                                    "{:<20} {:<8} {:<6} {:<10} {:<18} {:<6} {:<12} {:<12} {:<16} {:<14} {}",
                                     p.name,
                                     p.action,
+                                    p.scope.as_str(),
+                                    ttl,
                                     p.host,
                                     p.port,
                                     p.user,
@@ -1843,6 +1918,13 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                 println!("name:       {}", p.name);
                                 println!("id:         {}", p.id);
                                 println!("action:     {}", p.action.as_str());
+                                println!("scope:      {}", p.scope);
+                                println!(
+                                    "expires_at: {}",
+                                    p.expires_at
+                                        .map(|t| t.to_rfc3339())
+                                        .unwrap_or_else(|| "never".into())
+                                );
                                 println!("host:       {}", p.host);
                                 println!("port:       {}", p.port);
                                 println!("user:       {}", p.user);
@@ -1871,6 +1953,13 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                 println!("name:       {}", p.name);
                                 println!("id:         {}", p.id);
                                 println!("action:     {}", p.action.as_str());
+                                println!("scope:      {}", p.scope);
+                                println!(
+                                    "expires_at: {}",
+                                    p.expires_at
+                                        .map(|t| t.to_rfc3339())
+                                        .unwrap_or_else(|| "never".into())
+                                );
                                 if !p.labels.is_empty() {
                                     println!("labels:     {}", p.labels.join(", "));
                                 }
@@ -1904,8 +1993,13 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     labels,
                     desc,
                     via,
+                    ttl_ms,
+                    persist,
+                    local,
+                    sync,
                     json,
                 } => {
+                    let scope = resolve_scope_flag(local, sync);
                     let params = if let Some(path) = file {
                         let raw = std::fs::read_to_string(&path)?;
                         let mut v: serde_json::Value = serde_json::from_str(&raw)?;
@@ -1920,6 +2014,18 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         }
                         if let Some(vm) = via {
                             v["via_machine"] = serde_json::Value::String(vm);
+                        }
+                        if let Some(s) = scope {
+                            v["scope"] = serde_json::to_value(s)?;
+                        }
+                        if let Some(ms) = ttl_ms {
+                            v["ttl_ms"] = serde_json::json!(ms);
+                            v["persist"] = serde_json::Value::Bool(false);
+                        } else if persist {
+                            v["persist"] = serde_json::Value::Bool(true);
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.remove("ttl_ms");
+                            }
                         }
                         let p: ProfileSetParams = serde_json::from_value(v)?;
                         p
@@ -1972,6 +2078,9 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                 labels: labels_v,
                                 description: desc,
                                 via_machine: via,
+                                scope,
+                                ttl_ms,
+                                persist,
                             }
                         } else {
                             let host = host.ok_or_else(|| {
@@ -1999,6 +2108,9 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                 labels: vec![],
                                 description: desc,
                                 via_machine: via,
+                                scope,
+                                ttl_ms,
+                                persist,
                             }
                         }
                     };
@@ -2703,15 +2815,31 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
     let command = match normalize_secret_cmd(command) {
         Ok(secret_cmd) => {
             match secret_cmd {
-                SecretCmd::Set(SecretSetArgs { name, kind, desc }) => {
+                SecretCmd::Set(SecretSetArgs {
+                    name,
+                    kind,
+                    desc,
+                    ttl_ms,
+                    persist,
+                    local,
+                    sync,
+                }) => {
+                    let scope = resolve_scope_flag(local, sync);
+                    let expires_patch = resolve_expires_at_patch(ttl_ms, persist)?;
+                    let desc_patch = desc.map(Some);
                     let mut value = read_secret_value(kind.into())?;
-                    let meta = vault.set_with_description(
+                    let meta = vault.set_entry_with_options(
                         &name,
                         kind.into(),
                         std::mem::take(&mut *value),
-                        desc,
+                        desc_patch,
+                        scope,
+                        expires_patch,
                     )?;
-                    println!("stored {} ({}) id={}", meta.name, meta.kind, meta.id);
+                    println!(
+                        "stored {} ({}, {}) id={}",
+                        meta.name, meta.kind, meta.scope, meta.id
+                    );
                 }
                 SecretCmd::Get(SecretGetArgs { name }) => {
                     let payload = vault.get(&name)?;
@@ -2727,12 +2855,18 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     } else if entries.is_empty() {
                         println!("(no secrets)");
                     } else {
-                        println!("{:<32} {:<12} {:<36} DESCRIPTION", "NAME", "KIND", "ID");
+                        println!(
+                            "{:<32} {:<12} {:<6} {:<10} {:<36} DESCRIPTION",
+                            "NAME", "KIND", "SCOPE", "TTL", "ID"
+                        );
                         for e in entries {
+                            let ttl = format_ttl_remaining(e.expires_at);
                             println!(
-                                "{:<32} {:<12} {:<36} {}",
+                                "{:<32} {:<12} {:<6} {:<10} {:<36} {}",
                                 e.name,
-                                e.kind,
+                                e.kind.as_str(),
+                                e.scope.as_str(),
+                                ttl,
                                 e.id,
                                 e.description.as_deref().unwrap_or("-")
                             );
@@ -3183,13 +3317,14 @@ mod tests {
         assert_eq!(parse_duration_ms("30s").unwrap(), 30_000);
         assert_eq!(parse_duration_ms("2m").unwrap(), 120_000);
         assert_eq!(parse_duration_ms("1h").unwrap(), 3_600_000);
+        assert_eq!(parse_duration_ms("7d").unwrap(), 7 * 86_400_000);
         assert_eq!(parse_duration_ms("1m30s").unwrap(), 90_000);
         assert_eq!(parse_duration_ms(" 1h2m3s4ms ").unwrap(), 3_723_004);
 
         assert!(parse_duration_ms("").is_err());
         assert!(parse_duration_ms("1000").is_err());
         assert!(parse_duration_ms("0s").is_err());
-        assert!(parse_duration_ms("5d").is_err());
+        assert!(parse_duration_ms("5w").is_err());
         assert!(parse_duration_ms("abc").is_err());
         assert!(parse_duration_ms("-5s").is_err());
         assert!(parse_duration_ms("999999999999999999h").is_err());

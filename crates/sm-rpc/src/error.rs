@@ -23,6 +23,7 @@ pub enum RpcErrorCode {
     SyncAuthFailed,
     SyncConflict,
     WorkspaceConflict,
+    Expired,
 }
 
 impl RpcErrorCode {
@@ -46,6 +47,7 @@ impl RpcErrorCode {
             Self::SyncAuthFailed => "sync_auth_failed",
             Self::SyncConflict => "sync_conflict",
             Self::WorkspaceConflict => "workspace_conflict",
+            Self::Expired => "expired",
         }
     }
 
@@ -70,6 +72,7 @@ impl RpcErrorCode {
             Self::SyncAuthFailed => -32013,
             Self::SyncConflict => -32014,
             Self::WorkspaceConflict => -32015,
+            Self::Expired => -32016,
         }
     }
 
@@ -93,6 +96,7 @@ impl RpcErrorCode {
             "sync_auth_failed" => Some(Self::SyncAuthFailed),
             "sync_conflict" => Some(Self::SyncConflict),
             "workspace_conflict" => Some(Self::WorkspaceConflict),
+            "expired" => Some(Self::Expired),
             _ => None,
         }
     }
@@ -171,6 +175,10 @@ impl RpcError {
         Self::new(RpcErrorCode::WorkspaceConflict, msg)
     }
 
+    pub fn expired(msg: impl Into<String>) -> Self {
+        Self::new(RpcErrorCode::Expired, msg)
+    }
+
     pub fn method_not_found(method: &str) -> Self {
         Self::new(
             RpcErrorCode::MethodNotFound,
@@ -186,6 +194,7 @@ impl RpcError {
             E::Locked => Self::locked(),
             E::UnlockFailed => Self::new(RpcErrorCode::UnlockFailed, err.to_string()),
             E::NotFound(n) => Self::not_found(format!("secret not found: {n}")),
+            E::Expired(_) => Self::expired(err.to_string()),
             E::AlreadyExists(n) => {
                 Self::new(RpcErrorCode::AlreadyExists, format!("already exists: {n}"))
             }

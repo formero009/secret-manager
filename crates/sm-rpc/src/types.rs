@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0 wire types and method params/results for P1.
 
 use serde::{Deserialize, Serialize};
-use sm_core::{EntryMeta, SecretKind};
+use sm_core::{EntryMeta, SecretKind, SyncScope};
 use zeroize::Zeroize;
 
 use crate::error::RpcError;
@@ -87,6 +87,10 @@ pub struct SecretListEntry {
     pub description: Option<String>,
     #[serde(default = "sm_core::default_revision")]
     pub revision: u64,
+    #[serde(default)]
+    pub scope: SyncScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 impl From<&EntryMeta> for SecretListEntry {
@@ -97,6 +101,8 @@ impl From<&EntryMeta> for SecretListEntry {
             labels: m.labels.clone(),
             description: m.description.clone(),
             revision: m.revision,
+            scope: m.scope,
+            expires_at: m.expires_at.map(|t| t.to_rfc3339()),
         }
     }
 }
@@ -116,6 +122,10 @@ pub struct SecretDescribeResult {
     pub description: Option<String>,
     #[serde(default = "sm_core::default_revision")]
     pub revision: u64,
+    #[serde(default)]
+    pub scope: SyncScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
     pub id: String,
     pub created_at: String,
     pub updated_at: String,
@@ -129,6 +139,8 @@ impl From<&EntryMeta> for SecretDescribeResult {
             labels: m.labels.clone(),
             description: m.description.clone(),
             revision: m.revision,
+            scope: m.scope,
+            expires_at: m.expires_at.map(|t| t.to_rfc3339()),
             id: m.id.clone(),
             created_at: m.created_at.to_rfc3339(),
             updated_at: m.updated_at.to_rfc3339(),
@@ -149,6 +161,12 @@ pub struct SecretSetParams {
     pub value: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SyncScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persist: bool,
 }
 
 impl Drop for SecretSetParams {
@@ -162,6 +180,10 @@ pub struct SecretSetResult {
     pub name: String,
     pub kind: SecretKind,
     pub id: String,
+    #[serde(default)]
+    pub scope: SyncScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,6 +354,10 @@ pub struct ProfileListItem {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via_machine: Option<String>,
+    #[serde(default)]
+    pub scope: SyncScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 impl From<&sm_core::SshProfile> for ProfileListItem {
@@ -349,6 +375,8 @@ impl From<&sm_core::SshProfile> for ProfileListItem {
             labels: vec![],
             description: p.description.clone(),
             via_machine: p.via_machine.clone(),
+            scope: p.scope,
+            expires_at: p.expires_at.map(|t| t.to_rfc3339()),
         }
     }
 }
@@ -370,6 +398,8 @@ impl From<&sm_core::ConfigProfile> for ProfileListItem {
             labels: p.labels.clone(),
             description: p.description.clone(),
             via_machine: p.via_machine.clone(),
+            scope: p.scope,
+            expires_at: p.expires_at.map(|t| t.to_rfc3339()),
         }
     }
 }
@@ -422,6 +452,12 @@ pub struct ProfileSetParams {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via_machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SyncScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persist: bool,
 }
 
 fn default_ssh_port() -> u16 {
@@ -437,6 +473,10 @@ pub struct ProfileSetResult {
     pub name: String,
     pub id: String,
     pub action: String,
+    #[serde(default)]
+    pub scope: SyncScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 /// Create an SSH profile from an existing SSH profile while reusing its auth and jumps.

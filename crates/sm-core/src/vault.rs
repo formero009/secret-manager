@@ -1,6 +1,6 @@
 //! Vault lifecycle: init, unlock, CRUD for secrets.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -14,7 +14,10 @@ use crate::paths::SmPaths;
 use crate::platform::private_fs;
 use crate::session::Session;
 use crate::tombstone::{SyncItemKind, TombstoneRecord, TombstoneStore};
-use crate::types::{default_revision, normalize_description, EntryMeta, SecretKind, SecretPayload};
+use crate::types::{
+    default_revision, normalize_description, EntryMeta, SecretKind, SecretPayload, SweepSummary,
+    SyncScope,
+};
 
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -190,12 +193,23 @@ impl Vault {
     }
 
     pub fn status(&self) -> VaultStatus {
+        let now = Utc::now();
         VaultStatus {
             home: self.paths.root().display().to_string(),
             initialized: self.is_initialized(),
             unlocked: self.is_unlocked(),
-            entry_count: self.load_manifest().map(|m| m.entries.len()).unwrap_or(0),
+            entry_count: self
+                .load_manifest()
+                .map(|m| m.entries.iter().filter(|e| !e.is_expired_at(now)).count())
+                .unwrap_or(0),
         }
+    }
+
+    /// Return the stored sync scope for `name` without decrypting or filtering expiry.
+    pub fn entry_scope(&self, name: &str) -> Option<SyncScope> {
+        self.load_manifest()
+            .ok()
+            .and_then(|m| m.find_by_name(name).map(|e| e.scope))
     }
 
     fn load_manifest(&self) -> Result<Manifest> {
@@ -244,6 +258,28 @@ impl Vault {
         value: String,
         description: Option<Option<String>>,
     ) -> Result<EntryMeta> {
+        self.set_entry_with_options(name, kind, value, description, None, None)
+    }
+
+    /// Create or update a secret entry with explicit tri-state metadata controls:
+    /// - `description`: `None` preserve, `Some(None)` clear, `Some(Some(text))` set
+    /// - `scope`: `None` preserve (default `Cluster` on create), `Some(s)` set
+    /// - `expires_at`: `None` preserve (`None` on create), `Some(None)` clear to permanent,
+    ///   `Some(Some(ts))` set expiry timestamp
+    ///
+    /// Transitioning `Cluster -> Local` records a `Cluster` tombstone so peers delete
+    /// the old replicated copy while the local `Local` entry remains intact.
+    /// Transitioning `Local -> Cluster` allocates a revision strictly greater than
+    /// any historical tombstone for the same name.
+    pub fn set_entry_with_options(
+        &self,
+        name: &str,
+        kind: SecretKind,
+        value: String,
+        description: Option<Option<String>>,
+        scope: Option<SyncScope>,
+        expires_at: Option<Option<DateTime<Utc>>>,
+    ) -> Result<EntryMeta> {
         validate_name(name)?;
         if value.is_empty() {
             return Err(Error::InvalidInput("secret value must not be empty".into()));
@@ -267,13 +303,35 @@ impl Vault {
                 .map_err(|e| Error::Internal(format!("serialize payload: {e}")))?,
         );
 
+        let mut scope_downgrade_tombstone: Option<TombstoneRecord> = None;
         let meta = if let Some(existing) = manifest.find_by_name_mut(name) {
-            // Update in place; preserve existing description unless explicitly patched.
+            let prev_scope = existing.scope;
+            let next_scope = scope.unwrap_or(prev_scope);
+            let next_expires = match expires_at {
+                Some(opt) => opt,
+                None => existing.expires_at,
+            };
             existing.kind = kind;
             if let Some(new_desc) = normalized_desc_patch {
                 existing.description = new_desc;
             }
-            existing.revision = existing.revision.max(max_tomb_rev).saturating_add(1);
+            existing.scope = next_scope;
+            existing.expires_at = next_expires;
+            if prev_scope == SyncScope::Cluster && next_scope == SyncScope::Local {
+                let tomb_rev = existing.revision.max(max_tomb_rev).saturating_add(1);
+                scope_downgrade_tombstone = Some(TombstoneRecord {
+                    kind: SyncItemKind::Secret,
+                    id: existing.id.clone(),
+                    name: existing.name.clone(),
+                    revision: tomb_rev,
+                    deleted_at: now,
+                    deleted_by: actor.clone(),
+                });
+                // Keep the local entry strictly newer than the emitted cluster tombstone.
+                existing.revision = tomb_rev.saturating_add(1);
+            } else {
+                existing.revision = existing.revision.max(max_tomb_rev).saturating_add(1);
+            }
             existing.updated_by = actor;
             existing.updated_at = now;
             let id = existing.id.clone();
@@ -295,6 +353,8 @@ impl Vault {
                 description: normalized_desc_patch.flatten(),
                 revision,
                 updated_by: actor,
+                scope: scope.unwrap_or(SyncScope::Cluster),
+                expires_at: expires_at.flatten(),
                 created_at: now,
                 updated_at: now,
             };
@@ -305,6 +365,9 @@ impl Vault {
         };
 
         self.save_manifest(&manifest)?;
+        if let Some(tombstone) = scope_downgrade_tombstone {
+            TombstoneStore::record_locked(&self.paths, tombstone)?;
+        }
         Ok(meta)
     }
 
@@ -323,9 +386,13 @@ impl Vault {
         let existing = manifest
             .find_by_name_mut(name)
             .ok_or_else(|| Error::NotFound(name.to_string()))?;
+        let now = Utc::now();
+        if existing.is_expired_at(now) {
+            return Err(Error::Expired(name.to_string()));
+        }
         existing.description = normalized;
         existing.revision = existing.revision.max(max_tomb_rev).saturating_add(1);
-        existing.updated_at = Utc::now();
+        existing.updated_at = now;
         existing.updated_by = actor;
         let updated = existing.clone();
         self.save_manifest(&manifest)?;
@@ -335,10 +402,13 @@ impl Vault {
     /// Return metadata for a single secret entry (never returns plaintext).
     pub fn describe(&self, name: &str) -> Result<EntryMeta> {
         let manifest = self.load_manifest()?;
-        manifest
+        let meta = manifest
             .find_by_name(name)
-            .cloned()
-            .ok_or_else(|| Error::NotFound(name.to_string()))
+            .ok_or_else(|| Error::NotFound(name.to_string()))?;
+        if meta.is_expired() {
+            return Err(Error::Expired(name.to_string()));
+        }
+        Ok(meta.clone())
     }
 
     pub fn get(&self, name: &str) -> Result<SecretPayload> {
@@ -347,6 +417,9 @@ impl Vault {
         let meta = manifest
             .find_by_name(name)
             .ok_or_else(|| Error::NotFound(name.to_string()))?;
+        if meta.is_expired() {
+            return Err(Error::Expired(name.to_string()));
+        }
         let entry_path = self.paths.entry_path(&meta.id);
         private_fs().validate_private_regular_file(&entry_path)?;
         let blob = fs::read(entry_path)?;
@@ -359,7 +432,12 @@ impl Vault {
     pub fn list(&self) -> Result<Vec<EntryMeta>> {
         // List metadata does not require unlock per SPEC agent list; P0 human path: allow locked list of names from manifest
         let manifest = self.load_manifest()?;
-        let mut entries = manifest.entries;
+        let now = Utc::now();
+        let mut entries: Vec<EntryMeta> = manifest
+            .entries
+            .into_iter()
+            .filter(|e| !e.is_expired_at(now))
+            .collect();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
     }
@@ -374,21 +452,124 @@ impl Vault {
             .position(|e| e.name == name)
             .ok_or_else(|| Error::NotFound(name.to_string()))?;
         let meta = manifest.entries.remove(idx);
+        let max_tomb_rev = if meta.scope == SyncScope::Cluster {
+            TombstoneStore::max_revision_for_paths(&self.paths, SyncItemKind::Secret, &meta.name)?
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let path = self.paths.entry_path(&meta.id);
         if path.is_file() {
             private_fs().remove_private(&path)?;
         }
         self.save_manifest(&manifest)?;
-        let tombstone = TombstoneRecord {
-            kind: SyncItemKind::Secret,
-            id: meta.id,
-            name: meta.name,
-            revision: meta.revision.saturating_add(1),
-            deleted_at: Utc::now(),
-            deleted_by: current_machine_id(&self.paths),
-        };
-        TombstoneStore::record_locked(&self.paths, tombstone)?;
+        if meta.scope == SyncScope::Cluster {
+            let tombstone = TombstoneRecord {
+                kind: SyncItemKind::Secret,
+                id: meta.id,
+                name: meta.name,
+                revision: meta.revision.max(max_tomb_rev).saturating_add(1),
+                deleted_at: Utc::now(),
+                deleted_by: current_machine_id(&self.paths),
+            };
+            TombstoneStore::record_locked(&self.paths, tombstone)?;
+        }
         Ok(())
+    }
+
+    /// Physically remove expired secrets (works locked or unlocked).
+    ///
+    /// Local-scoped secrets are deleted without writing a tombstone; cluster-scoped
+    /// secrets emit a monotonically increasing tombstone so peers clean up too.
+    pub fn sweep_expired(&self) -> Result<SweepSummary> {
+        let _mutation_lock = acquire_mutation_lock(&self.paths)?;
+        Self::sweep_expired_locked(&self.paths, Utc::now())
+    }
+
+    pub(crate) fn sweep_expired_locked(
+        paths: &SmPaths,
+        now: DateTime<Utc>,
+    ) -> Result<SweepSummary> {
+        if !paths.manifest().is_file() {
+            return Ok(SweepSummary::default());
+        }
+        let mut manifest = Manifest::load_from(paths)?;
+        if !manifest.entries.iter().any(|e| e.is_expired_at(now)) {
+            return Ok(SweepSummary::default());
+        }
+
+        let mut kept = Vec::with_capacity(manifest.entries.len());
+        let mut expired = Vec::new();
+        for entry in manifest.entries.drain(..) {
+            if entry.is_expired_at(now) {
+                expired.push(entry);
+            } else {
+                kept.push(entry);
+            }
+        }
+        manifest.entries = kept;
+
+        let mut summary = SweepSummary::default();
+        let needs_tombstones = expired.iter().any(|e| e.scope == SyncScope::Cluster);
+        let mut tombstones = if needs_tombstones {
+            TombstoneStore::load_all(paths)?
+        } else {
+            Vec::new()
+        };
+        let mut max_tomb_by_name: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
+        if needs_tombstones {
+            for t in &tombstones {
+                if t.kind == SyncItemKind::Secret {
+                    max_tomb_by_name
+                        .entry(t.name.clone())
+                        .and_modify(|r| *r = (*r).max(t.revision))
+                        .or_insert(t.revision);
+                }
+            }
+        }
+        let actor = if needs_tombstones {
+            current_machine_id(paths)
+        } else {
+            None
+        };
+        let mut new_tombstones = Vec::new();
+
+        for meta in &expired {
+            match meta.scope {
+                SyncScope::Local => {
+                    summary.removed_local += 1;
+                }
+                SyncScope::Cluster => {
+                    summary.removed_cluster += 1;
+                    let prev_max = max_tomb_by_name.get(&meta.name).copied().unwrap_or(0);
+                    let rev = meta.revision.max(prev_max).saturating_add(1);
+                    max_tomb_by_name.insert(meta.name.clone(), rev);
+                    new_tombstones.push(TombstoneRecord {
+                        kind: SyncItemKind::Secret,
+                        id: meta.id.clone(),
+                        name: meta.name.clone(),
+                        revision: rev,
+                        deleted_at: now,
+                        deleted_by: actor.clone(),
+                    });
+                    summary.tombstones_written += 1;
+                }
+            }
+        }
+
+        manifest.save_to(paths)?;
+        for meta in &expired {
+            let path = paths.entry_path(&meta.id);
+            if path.is_file() {
+                private_fs().remove_private(&path)?;
+            }
+        }
+        if !new_tombstones.is_empty() {
+            tombstones = crate::tombstone::merge_tombstone_lists(&tombstones, &new_tombstones);
+            TombstoneStore::save_all_locked(paths, &tombstones)?;
+        }
+        Ok(summary)
     }
 
     /// Alias for [`Self::rm`].
@@ -789,6 +970,167 @@ mod tests {
         assert_eq!(meta.description, None);
         assert_eq!(meta.revision, 1);
         assert_eq!(meta.updated_by, None);
+        assert_eq!(meta.scope, SyncScope::Cluster);
+        assert_eq!(meta.expires_at, None);
+    }
+
+    #[test]
+    fn ttl_expiry_intercepts_before_decrypt_and_sweep_respects_scope() {
+        let (_dir, v) = temp_vault();
+        v.init("pw").unwrap();
+        let past = Utc::now() - chrono::Duration::seconds(5);
+        let future = Utc::now() + chrono::Duration::hours(2);
+
+        let exp_cluster = v
+            .set_entry_with_options(
+                "exp/cluster",
+                SecretKind::Token,
+                "cluster-val".into(),
+                None,
+                Some(SyncScope::Cluster),
+                Some(Some(past)),
+            )
+            .unwrap();
+        let exp_local = v
+            .set_entry_with_options(
+                "exp/local",
+                SecretKind::Token,
+                "local-val".into(),
+                None,
+                Some(SyncScope::Local),
+                Some(Some(past)),
+            )
+            .unwrap();
+        v.set_entry_with_options(
+            "live/temp",
+            SecretKind::Token,
+            "live-val".into(),
+            None,
+            None,
+            Some(Some(future)),
+        )
+        .unwrap();
+
+        // Corrupt the ciphertext file of the expired entry to prove `get` never decrypts it.
+        fs::write(v.paths().entry_path(&exp_cluster.id), b"corrupt").unwrap();
+        assert!(matches!(v.get("exp/cluster"), Err(Error::Expired(_))));
+        assert!(matches!(v.describe("exp/cluster"), Err(Error::Expired(_))));
+        assert!(matches!(v.get("exp/local"), Err(Error::Expired(_))));
+        assert!(matches!(
+            v.update_description("exp/cluster", Some("note".into())),
+            Err(Error::Expired(_))
+        ));
+
+        // `list` and `status` hide expired entries.
+        let listed = v.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "live/temp");
+        assert_eq!(v.status().entry_count, 1);
+
+        // Preserve expires_at when omitted, clear to permanent with Some(None).
+        let updated = v
+            .set_entry_with_options(
+                "live/temp",
+                SecretKind::Token,
+                "live-val-2".into(),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(updated.expires_at, Some(future));
+        let persisted = v
+            .set_entry_with_options(
+                "live/temp",
+                SecretKind::Token,
+                "live-val-3".into(),
+                None,
+                None,
+                Some(None),
+            )
+            .unwrap();
+        assert_eq!(persisted.expires_at, None);
+
+        // Sweep deletes both files; only the cluster item writes a tombstone.
+        let sweep = v.sweep_expired().unwrap();
+        assert_eq!(sweep.removed_local, 1);
+        assert_eq!(sweep.removed_cluster, 1);
+        assert_eq!(sweep.tombstones_written, 1);
+        assert!(!v.paths().entry_path(&exp_cluster.id).exists());
+        assert!(!v.paths().entry_path(&exp_local.id).exists());
+
+        let tombs = TombstoneStore::new(v.paths().clone()).list().unwrap();
+        assert_eq!(tombs.len(), 1);
+        assert_eq!(tombs[0].name, "exp/cluster");
+        assert_eq!(tombs[0].id, exp_cluster.id);
+    }
+
+    #[test]
+    fn scope_transitions_and_local_delete_tombstone_rules() {
+        let (_dir, v) = temp_vault();
+        v.init("pw").unwrap();
+
+        let created = v
+            .set_entry_with_options(
+                "svc/key",
+                SecretKind::Token,
+                "v1".into(),
+                None,
+                Some(SyncScope::Cluster),
+                None,
+            )
+            .unwrap();
+        assert_eq!(created.scope, SyncScope::Cluster);
+        assert_eq!(created.revision, 1);
+
+        // Cluster -> Local writes a cluster tombstone while keeping the local entry newer.
+        let downgraded = v
+            .set_entry_with_options(
+                "svc/key",
+                SecretKind::Token,
+                "v2-local".into(),
+                None,
+                Some(SyncScope::Local),
+                None,
+            )
+            .unwrap();
+        assert_eq!(downgraded.scope, SyncScope::Local);
+        assert_eq!(downgraded.id, created.id);
+        assert_eq!(v.get("svc/key").unwrap().value(), "v2-local");
+        let tombs = TombstoneStore::new(v.paths().clone()).list().unwrap();
+        assert_eq!(tombs.len(), 1);
+        assert_eq!(tombs[0].name, "svc/key");
+        assert_eq!(tombs[0].revision, 2);
+        assert!(downgraded.revision > tombs[0].revision);
+
+        // Local -> Cluster allocates a revision strictly higher than the historical tombstone.
+        let upgraded = v
+            .set_entry_with_options(
+                "svc/key",
+                SecretKind::Token,
+                "v3-cluster".into(),
+                None,
+                Some(SyncScope::Cluster),
+                None,
+            )
+            .unwrap();
+        assert_eq!(upgraded.scope, SyncScope::Cluster);
+        assert!(upgraded.revision > tombs[0].revision);
+
+        // Deleting a Local secret must never emit a tombstone.
+        v.set_entry_with_options(
+            "only/local",
+            SecretKind::Token,
+            "local-secret".into(),
+            None,
+            Some(SyncScope::Local),
+            None,
+        )
+        .unwrap();
+        v.rm("only/local").unwrap();
+        let tombs_after = TombstoneStore::new(v.paths().clone()).list().unwrap();
+        assert_eq!(tombs_after.len(), 1);
+        assert_eq!(tombs_after[0].name, "svc/key");
     }
 
     #[test]

@@ -18,11 +18,11 @@ use sm_actions::{
 };
 use sm_core::platform::private_fs;
 use sm_core::{
-    audit_append, current_platform, derive_cluster_id, validate_ssh_host, validate_ssh_user,
-    validate_strict_host_key_checking, AuditEvent, ConfigProfileInput, HubAuthToken,
-    LocalMachineIdentity, MachineRecord, MachineStore, Policy, Profile, ProfileAction, ProfileAuth,
-    ProfileStore, SecretKind, SmPaths, SshProfileInput, SyncConfig, Vault, WorkspaceMode,
-    WorkspaceStore,
+    audit_append, current_platform, derive_cluster_id, resolve_expires_at_patch, validate_ssh_host,
+    validate_ssh_user, validate_strict_host_key_checking, AuditEvent, ConfigProfileInput,
+    HubAuthToken, LocalMachineIdentity, MachineRecord, MachineStore, Policy, Profile,
+    ProfileAction, ProfileAuth, ProfileStore, SecretKind, SmPaths, SshProfileInput, SyncConfig,
+    SyncScope, Vault, WorkspaceMode, WorkspaceStore,
 };
 use sm_rpc::{
     allowed, AuthParams, HelloResult, HubOnlinePeerItem, HubOnlineResult, JsonRpcRequest,
@@ -76,6 +76,7 @@ struct ActiveHubTunnel {
 }
 
 const AUTO_SYNC_DEBOUNCE: Duration = Duration::from_millis(150);
+const EXPIRED_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Default)]
 struct AutoSyncController {
@@ -144,6 +145,39 @@ async fn trigger_auto_sync_if_enabled(state: &Arc<Mutex<DaemonState>>) {
         st.auto_sync.clone()
     };
     controller.trigger();
+}
+
+fn spawn_expired_sweep_worker(state: Arc<Mutex<DaemonState>>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(EXPIRED_SWEEP_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let (removed_local, removed_cluster, tombstones_written) = {
+                let st = state.lock().await;
+                let s1 = st.vault.sweep_expired().unwrap_or_default();
+                let s2 = ProfileStore::new(st.paths.clone())
+                    .sweep_expired()
+                    .unwrap_or_default();
+                (
+                    s1.removed_local + s2.removed_local,
+                    s1.removed_cluster + s2.removed_cluster,
+                    s1.tombstones_written + s2.tombstones_written,
+                )
+            };
+            if removed_local > 0 || removed_cluster > 0 {
+                tracing::info!(
+                    removed_local,
+                    removed_cluster,
+                    tombstones_written,
+                    "background expired item sweep completed"
+                );
+            }
+            if tombstones_written > 0 {
+                trigger_auto_sync_if_enabled(&state).await;
+            }
+        }
+    })
 }
 
 fn spawn_auto_sync_worker(
@@ -566,6 +600,7 @@ pub async fn run_foreground(paths: SmPaths) -> anyhow::Result<()> {
         Arc::clone(&state),
         auto_sync_controller,
     ));
+    let _expired_sweep_worker = AbortOnDrop(spawn_expired_sweep_worker(Arc::clone(&state)));
     // Auto-start Hub reverse tunnel if session is already unlocked and hub.enabled == true.
     refresh_hub_tunnel_if_configured(&state).await;
 
@@ -768,13 +803,12 @@ async fn handle_method(
             let st = state.lock().await;
             let p: NameParams = serde_json::from_value(params)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-            let entries = st.vault.list().map_err(|e| RpcError::from_core(&e))?;
-            let meta = entries
-                .iter()
-                .find(|e| e.name == p.name)
-                .ok_or_else(|| RpcError::not_found(format!("secret not found: {}", p.name)))?;
+            let meta = st
+                .vault
+                .describe(&p.name)
+                .map_err(|e| RpcError::from_core(&e))?;
             let known_secrets = collect_known_secrets(&st.vault);
-            let mut res = SecretDescribeResult::from(meta);
+            let mut res = SecretDescribeResult::from(&meta);
             res.description = redact_optional_str(res.description, &known_secrets);
             drop(known_secrets);
             Ok(serde_json::to_value(res).unwrap())
@@ -791,34 +825,58 @@ async fn handle_method(
             Ok(serde_json::to_value(result).unwrap())
         }
         Method::SecretSet => {
-            let result = {
+            let (result, should_sync) = {
                 let st = state.lock().await;
                 let mut p: SecretSetParams = serde_json::from_value(params)
                     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                let expires_patch = resolve_expires_at_patch(p.ttl_ms, p.persist)
+                    .map_err(|e| RpcError::from_core(&e))?;
+                let desc_patch = p.description.clone().map(Some);
+                let prev_scope = st.vault.entry_scope(&p.name);
                 let value = std::mem::take(&mut p.value);
                 let meta = st
                     .vault
-                    .set_with_description(&p.name, p.kind, value, p.description.clone())
+                    .set_entry_with_options(
+                        &p.name,
+                        p.kind,
+                        value,
+                        desc_patch,
+                        p.scope,
+                        expires_patch,
+                    )
                     .map_err(|e| RpcError::from_core(&e))?;
-                SecretSetResult {
-                    name: meta.name,
-                    kind: meta.kind,
-                    id: meta.id,
-                }
+                let should_sync =
+                    prev_scope == Some(SyncScope::Cluster) || meta.scope == SyncScope::Cluster;
+                (
+                    SecretSetResult {
+                        name: meta.name,
+                        kind: meta.kind,
+                        id: meta.id,
+                        scope: meta.scope,
+                        expires_at: meta.expires_at.map(|t| t.to_rfc3339()),
+                    },
+                    should_sync,
+                )
             };
             refresh_hub_tunnel_if_configured(state).await;
-            trigger_auto_sync_if_enabled(state).await;
+            if should_sync {
+                trigger_auto_sync_if_enabled(state).await;
+            }
             Ok(serde_json::to_value(result).unwrap())
         }
         Method::SecretDelete => {
-            {
+            let should_sync = {
                 let st = state.lock().await;
                 let p: NameParams = serde_json::from_value(params)
                     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                let prev_scope = st.vault.entry_scope(&p.name);
                 st.vault.rm(&p.name).map_err(|e| RpcError::from_core(&e))?;
-            }
+                prev_scope == Some(SyncScope::Cluster)
+            };
             refresh_hub_tunnel_if_configured(state).await;
-            trigger_auto_sync_if_enabled(state).await;
+            if should_sync {
+                trigger_auto_sync_if_enabled(state).await;
+            }
             Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
         }
         Method::ProfileList => {
@@ -863,17 +921,20 @@ async fn handle_method(
             Ok(serde_json::to_value(ProfileGetResult { profile }).unwrap())
         }
         Method::ProfileSet => {
-            let result = {
+            let (result, should_sync) = {
                 let st = state.lock().await;
                 let p: ProfileSetParams = serde_json::from_value(params)
                     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                let expires_patch = resolve_expires_at_patch(p.ttl_ms, p.persist)
+                    .map_err(|e| RpcError::from_core(&e))?;
                 let store = ProfileStore::new(st.paths.clone());
+                let prev_scope = store.profile_scope(&p.name);
                 let action = p
                     .action
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .unwrap_or("ssh");
-                match action {
+                let res = match action {
                     "ssh" => {
                         let host = p.host.filter(|s| !s.is_empty()).ok_or_else(|| {
                             RpcError::invalid_params("host is required for ssh profile")
@@ -896,12 +957,16 @@ async fn handle_method(
                                 options: p.options,
                                 description: p.description,
                                 via_machine: p.via_machine,
+                                scope: p.scope,
+                                expires_at: expires_patch,
                             })
                             .map_err(|e| RpcError::from_core(&e))?;
                         ProfileSetResult {
                             name: profile.name,
                             id: profile.id,
                             action: profile.action.as_str().into(),
+                            scope: profile.scope,
+                            expires_at: profile.expires_at.map(|t| t.to_rfc3339()),
                         }
                     }
                     "config" => {
@@ -917,12 +982,16 @@ async fn handle_method(
                                 labels: p.labels,
                                 description: p.description,
                                 via_machine: p.via_machine,
+                                scope: p.scope,
+                                expires_at: expires_patch,
                             })
                             .map_err(|e| RpcError::from_core(&e))?;
                         ProfileSetResult {
                             name: profile.name,
                             id: profile.id,
                             action: profile.action.as_str().into(),
+                            scope: profile.scope,
+                            expires_at: profile.expires_at.map(|t| t.to_rfc3339()),
                         }
                     }
                     other => {
@@ -930,13 +999,18 @@ async fn handle_method(
                             "unknown profile action '{other}' (expected ssh|config)"
                         )));
                     }
-                }
+                };
+                let should_sync =
+                    prev_scope == Some(SyncScope::Cluster) || res.scope == SyncScope::Cluster;
+                (res, should_sync)
             };
-            trigger_auto_sync_if_enabled(state).await;
+            if should_sync {
+                trigger_auto_sync_if_enabled(state).await;
+            }
             Ok(serde_json::to_value(result).unwrap())
         }
         Method::ProfileClone => {
-            let result = {
+            let (result, should_sync) = {
                 let st = state.lock().await;
                 let p: ProfileCloneParams = serde_json::from_value(params)
                     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
@@ -945,6 +1019,7 @@ async fn handle_method(
                     sm_core::Error::NotFound(n) => RpcError::not_found(n),
                     other => RpcError::from_core(&other),
                 })?;
+                let prev_scope = store.profile_scope(&p.name);
                 let profile = store
                     .set_ssh(SshProfileInput {
                         name: p.name,
@@ -956,29 +1031,44 @@ async fn handle_method(
                         options: source.options,
                         description: source.description,
                         via_machine: source.via_machine,
+                        scope: Some(source.scope),
+                        expires_at: Some(source.expires_at),
                     })
                     .map_err(|e| RpcError::from_core(&e))?;
-                ProfileSetResult {
-                    name: profile.name,
-                    id: profile.id,
-                    action: profile.action.as_str().into(),
-                }
+                let should_sync =
+                    prev_scope == Some(SyncScope::Cluster) || profile.scope == SyncScope::Cluster;
+                (
+                    ProfileSetResult {
+                        name: profile.name,
+                        id: profile.id,
+                        action: profile.action.as_str().into(),
+                        scope: profile.scope,
+                        expires_at: profile.expires_at.map(|t| t.to_rfc3339()),
+                    },
+                    should_sync,
+                )
             };
-            trigger_auto_sync_if_enabled(state).await;
+            if should_sync {
+                trigger_auto_sync_if_enabled(state).await;
+            }
             Ok(serde_json::to_value(result).unwrap())
         }
         Method::ProfileDelete => {
-            {
+            let should_sync = {
                 let st = state.lock().await;
                 let p: NameParams = serde_json::from_value(params)
                     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
                 let store = ProfileStore::new(st.paths.clone());
+                let prev_scope = store.profile_scope(&p.name);
                 store.delete(&p.name).map_err(|e| match e {
                     sm_core::Error::NotFound(n) => RpcError::not_found(n),
                     other => RpcError::from_core(&other),
                 })?;
+                prev_scope == Some(SyncScope::Cluster)
+            };
+            if should_sync {
+                trigger_auto_sync_if_enabled(state).await;
             }
-            trigger_auto_sync_if_enabled(state).await;
             Ok(serde_json::to_value(OkResult { ok: true }).unwrap())
         }
         Method::UseRun => handle_use_run(state, principal, params).await,
@@ -1208,12 +1298,14 @@ async fn handle_use_ssh(
     // Check via_machine relay before resolving local credentials.
     let via_relay = {
         let st = state.lock().await;
-        let profile_via = p
-            .profile
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .and_then(|name| ProfileStore::new(st.paths.clone()).get_ssh(name).ok())
-            .and_then(|prof| prof.via_machine);
+        let profile_via = match p.profile.as_deref().filter(|s| !s.is_empty()) {
+            Some(name) => match ProfileStore::new(st.paths.clone()).get_ssh(name) {
+                Ok(prof) => prof.via_machine,
+                Err(e @ sm_core::Error::Expired(_)) => return Err(RpcError::from_core(&e)),
+                Err(_) => None,
+            },
+            None => None,
+        };
         let target_machine = resolve_via_target(
             &st.paths,
             p.via.as_deref(),
@@ -1659,12 +1751,14 @@ async fn handle_use_transfer(
     // Check via_machine relay for transfer (path-level secure staging, no file body in RPC).
     let via_relay = {
         let st = state.lock().await;
-        let profile_via = p
-            .profile
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .and_then(|name| ProfileStore::new(st.paths.clone()).get_ssh(name).ok())
-            .and_then(|prof| prof.via_machine);
+        let profile_via = match p.profile.as_deref().filter(|s| !s.is_empty()) {
+            Some(name) => match ProfileStore::new(st.paths.clone()).get_ssh(name) {
+                Ok(prof) => prof.via_machine,
+                Err(e @ sm_core::Error::Expired(_)) => return Err(RpcError::from_core(&e)),
+                Err(_) => None,
+            },
+            None => None,
+        };
         let target_machine = resolve_via_target(
             &st.paths,
             p.via.as_deref(),
@@ -2030,12 +2124,14 @@ async fn handle_use_http(
     // Check via_machine relay BEFORE expanding any `{{secret:name}}` placeholders on this host.
     let via_relay = {
         let st = state.lock().await;
-        let profile_via = p
-            .profile
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .and_then(|name| ProfileStore::new(st.paths.clone()).get(name).ok())
-            .and_then(|prof| prof.via_machine().map(str::to_string));
+        let profile_via = match p.profile.as_deref().filter(|s| !s.is_empty()) {
+            Some(name) => match ProfileStore::new(st.paths.clone()).get(name) {
+                Ok(prof) => prof.via_machine().map(str::to_string),
+                Err(e @ sm_core::Error::Expired(_)) => return Err(RpcError::from_core(&e)),
+                Err(_) => None,
+            },
+            None => None,
+        };
         let target_machine = resolve_via_target(
             &st.paths,
             p.via.as_deref(),

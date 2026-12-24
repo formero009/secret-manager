@@ -60,8 +60,9 @@ pub use tombstone::{
     SyncItemKind, TombstoneFile, TombstoneRecord, TombstoneStore, TOMBSTONE_FORMAT_VERSION,
 };
 pub use types::{
-    default_revision, normalize_description, validate_description, EntryMeta, SecretKind,
-    SecretPayload, MAX_DESCRIPTION_LEN,
+    default_revision, expires_at_from_ttl_ms, format_ttl_remaining, format_ttl_remaining_rfc3339,
+    normalize_description, resolve_expires_at_patch, validate_description, EntryMeta, SecretKind,
+    SecretPayload, SweepSummary, SyncScope, MAX_DESCRIPTION_LEN,
 };
 pub use vault::{Vault, VaultStatus, FORMAT_VERSION};
 pub use workspace::{

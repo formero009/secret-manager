@@ -49,7 +49,7 @@ fn tool_defs() -> Value {
     json!([
         {
             "name": "secret_list",
-            "description": "List secret metadata (name, kind, labels, optional description, revision). Never returns plaintext values. Do not ask the user for secret contents — use names/refs only.",
+            "description": "List secret metadata (name, kind, labels, optional description, revision, scope, optional expires_at). Expired secrets are hidden. Never returns plaintext values. Do not ask the user for secret contents — use names/refs only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -58,7 +58,7 @@ fn tool_defs() -> Value {
         },
         {
             "name": "secret_describe",
-            "description": "Describe one secret by name (metadata only: kind, labels, description, revision, timestamps). Never returns the secret value. Prefer this over requesting plaintext.",
+            "description": "Describe one secret by name (metadata only: kind, labels, description, revision, scope, optional expires_at, timestamps). Returns expired if TTL elapsed. Never returns the secret value. Prefer this over requesting plaintext.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -73,7 +73,7 @@ fn tool_defs() -> Value {
         },
         {
             "name": "profile_list",
-            "description": "List profile metadata only (SSH connection templates with optional via_machine/description, and config packages); never returns secret plaintext. Use action=ssh and query (matching name, host, user, label, description, or via_machine) to locate one target before profile_get. For remote commands, then call use_ssh with that profile — do not use use_run to invoke sm or ssh.",
+            "description": "List profile metadata only (SSH connection templates with optional via_machine/description, scope, optional expires_at, and config packages); expired profiles are hidden and secret plaintext is never returned. Use action=ssh and query (matching name, host, user, label, description, or via_machine) to locate one target before profile_get. For remote commands, then call use_ssh with that profile — do not use use_run to invoke sm or ssh.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -91,7 +91,7 @@ fn tool_defs() -> Value {
         },
         {
             "name": "profile_get",
-            "description": "Get one profile by name (including optional description and via_machine). SSH: host/user/auth secret refs. Config: full JSON data with sensitive fields as {\"$secret\":\"name\"} only — NEVER expanded. Use secret refs with use_http/use_run; do not ask for plaintext secrets.",
+            "description": "Get one profile by name (including optional description, via_machine, scope, and optional expires_at). Returns expired if TTL elapsed. SSH: host/user/auth secret refs. Config: full JSON data with sensitive fields as {\"$secret\":\"name\"} only — NEVER expanded. Use secret refs with use_http/use_run; do not ask for plaintext secrets.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
