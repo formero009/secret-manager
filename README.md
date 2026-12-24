@@ -28,16 +28,18 @@ sm 的答案：**保管与使用分离，Agent 可用而不可见。**
 
 ## 核心能力
 
-- 🔐 **加密保管** — 口令 + base32 恢复密钥解锁；Argon2id 密钥派生，XChaCha20-Poly1305 认证加密
-- 🙅 **Agent 永远读不到明文** — human/agent 双通道，服务端权限矩阵；agent 调用 `secret.get` 恒为 `permission_denied`
+- 🔐 **三层分片容灾加密** — `S_hub`（Hub 在线分片）+ `K_keychain`（本机系统钥匙串）+ `emergency_slot`（离线应急胶囊）+ 256-bit `disaster_slot`（离线灾难恢复槽）；Argon2id + XChaCha20-Poly1305 认证加密
+- 🙅 **Agent 永远读不到明文 & 防拖库** — human/agent 双通道，废除 daemon 免密 `secret.get` RPC；人工查看明文必须真实物理 TTY + Hub 根密码单次交互核验（在线防爆破限流）；agent 调用 `secret.get` 恒为 `permission_denied`
 - ▶️ **代执行，不交明文**
-  - `run`：把 secret 注入子进程环境变量，本轮输出自动脱敏
-  - `ssh`：密码 / 私钥 / 跳板链执行远程命令；密码不进 argv，私钥临时文件 0600 用完即删
+  - `run`：把 secret 注入子进程环境变量，默认禁止任意解释器/环境转储，`policy.json` 受 `policy.sig` HMAC 签名防篡改，本轮输出自动脱敏
+  - `ssh`：外部服务器密码 / 私钥 / 跳板链执行远程命令，或直接 `sm ssh <machine> -- <cmd>` 按受控机器名无感跨机执行
+  - `transfer`：外部服务器 `scp` 风格传输，或 `sm transfer put/get <machine>:<path>` 受控机器间流式加密传文件
   - `http`：`{{secret:name}}` 模板展开 + 主机白名单策略
+- ⏱️ **TTL 过期与本机隔离** — 条目支持 `--ttl` 自动过期与 `--local` 纯本机隔离作用域（绝不跨机同步）
 - 👤 **Config profile** — 整套非敏感配置（如 LLM 的 base_url/model）统一托管，敏感字段只存
   `{"$secret":"…"}` 引用：Agent 可读、不可展开
 - 🔌 **MCP 即插即用** — `sm mcp` 直接接入 Claude Code / Claude Desktop 等 MCP 客户端
-- 🌐 **多机密文同步与跨机安全协作** — 支持 `Direct SSH` / `Git` / `S3 (SigV4)` / 内置零信任 `sm hub` 四种通道同步 `SMSYNC1\0` 密文包；通过授权代码工作区与 OS 沙箱安全跨机读写/执行代码，并支持 `via` 借道触达仅内网可达的外部服务器
+- 🌐 **双轨多机密文同步与跨机安全协作** — 唯一多机互联路线：**LAN 加密自动发现直连（优先） + 零信任 `sm hub`（异地穿透与离线盲存兜底）**，同步 `SMSYNC1\0` 密文包；通过授权代码工作区与 OS 沙箱安全跨机读写/执行代码，并支持 `via` 借道触达仅内网可达的外部服务器
 - 📦 **跨机安全迁移** — 独立迁移密钥的 `.smpkg` 加密包，整目录原子导入；运行时状态不出本机
 - 🖥️ **本地优先** — 数据与 daemon 全部在本机，零云依赖
 
@@ -117,12 +119,12 @@ Agent ──MCP/RPC（agent token）▶ │  sm daemon  │ ── run / ssh / h
 |------|------|
 | `sm init [--password-stdin]` | 创建 vault，口令 + base32 恢复密钥（不接受明文 `--password` 参数） |
 | `sm unlock [--password-stdin]` / `lock` / `status` | 会话管理 |
-| `sm secret set\|get\|ls\|describe\|rm`（顶层亦有 `set`/`get`/`ls`/`describe`/`rm`） | 人用 CRUD（支持 `-k private-key`、`-d` 非敏感备注、`-y` 跳过删除确认；get 仅 human） |
-| `sm run -w NAME[=ENV] [-t 1m] -- cmd…` | 注入 env 后执行（策略 allowlist） |
-| `sm profile …` / `sm ssh` / `sm http` / `sm transfer` | profile 管理（`-d`/`--via`）、`curl` 风格 HTTP、`scp` 风格传输（`-r`、`-t 2m`） |
-| `sm machine init\|export\|join\|set\|show\|ls\|rm\|keygen\|export-key` | 多机集群身份、单文件一键入群与受控机名册管理 |
+| `sm secret set\|get\|ls\|describe\|rm`（顶层亦有 `set`/`get`/`ls`/`describe`/`rm`） | 人用 CRUD（支持 `-k private-key`、`-d` 非敏感备注、`--ttl`、`--local`、`-y` 跳过删除确认；`get` 强制物理 TTY + Hub 根密码单次核验） |
+| `sm run -w NAME[=ENV] [-t 1m] -- cmd…` | 注入 env 后执行（默认禁任意解释器/环境转储，受 `policy.sig` 签名保护） |
+| `sm profile …` / `sm ssh` / `sm http` / `sm transfer` | 外部 profile 管理（`-d`/`--via`）、按受控机名无感跨机 `sm ssh <machine> -- <cmd>` 与流式 `sm transfer put/get <machine>:<path>` |
+| `sm machine init\|invite\|export\|join\|set\|show\|ls\|rm\|keygen\|export-key` | 多机集群身份、一次性配对码免传文件入群（`join.smpkg` 离线兜底）与受控机名册管理 |
 | `sm workspace add\|show\|ls\|rm` | 本机授权代码工作区与沙箱档位管理 |
-| `sm sync [status\|config <show\|auto\|direct\|git\|s3\|hub>]` | 多机密文增量同步（支持变更后自动后台同步） |
+| `sm sync [status\|config <show\|auto\|lan\|hub>]` | 多机密文增量同步（LAN 直连优先 + Hub 兜底，支持变更后自动后台同步） |
 | `sm hub keygen\|run\|online` | 内置零信任中控服务与在线受控机查看 |
 | `sm migrate keygen\|export\|import\|convert-v1` | 安全迁移（`.smpkg`，`-k/--key-file`） |
 | `sm passwd [--password-stdin]` | 改口令（保留恢复密钥 slot） |
@@ -171,63 +173,62 @@ MCP 工具集：`secret_list`、`secret_describe`、`profile_list`、`profile_ge
 
 在多台个人电脑 / 开发机（均安装 `sm` 的「受控机」）之间，`sm` 可以在**不暴露任何明文秘钥给第三方存储或中转节点**的前提下，实现密文增量同步、跨机改代码/跑测试，以及借道内网受控机触达没有安装 `sm` 的外部服务器。
 
-### 四种同步与互联通道
+### 双轨多机互联路线
+
+已移除受控机器之间的 `git`、`s3` 与 `direct SSH`（`sm peer-rpc`）同步与传输实现；面向外部普通业务服务器的 `SshProfile`、`use.ssh`、`use.transfer`、`use.http`、`use.run` 完整保留。
 
 | 通道 | 适用场景 | 实时跨机 / `via` | 零信任保障 |
 |------|----------|------------------|------------|
-| **Direct SSH** | 两台受控机之间可 SSH 直连（含局域网/Tailscale） | 支持 | 经现有 OpenSSH 调对端 `sm peer-rpc`，强制 `agent` 边界 |
-| **Git** | 离线/异步跨设备同步（私有 Git 仓库） | 仅同步 | 仅存 `bundles/<machine_id>.smsync`（`SMSYNC1\0` AEAD），无明文条目名/备注 |
-| **S3 (SigV4)** | AWS S3 / MinIO / R2 / OSS 离线同步 | 仅同步 | AK/SK 仅存 secret ref，不落盘于 `sync.json`，对象全密文 |
-| **`sm hub`** | **双端都在内网（无公网 IP / 无 Tailscale）** | **支持（反向长连接）** | Hub v2 双向挑战-响应认证 + 全连接 `XChaCha20-Poly1305` 传输加密；仅持 `smhub1_` 接入令牌，无 `cluster_key`；跨机 RPC 叠加 `SME2EE1\0` 端到端加密 |
+| **LAN 加密自动发现直连（优先）** | 同一局域网 / 内网段多台受控机（`lan_enabled = true` 默认开启） | 支持 | 自动发现后建立端到端 `XChaCha20-Poly1305` 加密 TCP 会话，零中转低延迟，无需配置 OpenSSH |
+| **`sm hub`（兜底）** | **异地 / 双端都在内网（无公网 IP）与离线盲存同步** | **支持（反向长连接）** | Hub v2 双向挑战-响应认证 + 全连接 `XChaCha20-Poly1305` 传输加密；仅持 `smhub1_` 接入令牌，无 `cluster_key`；跨机 RPC 叠加 `SME2EE1\0` 端到端加密 |
 
-### 1. 组建多机集群（单包一键入群）
+### 1. 组建多机集群（配对码首选，`join.smpkg` 离线兜底）
 
 ```bash
-# 机器 A：初始化集群、配置好同步后端（如 Hub/S3），然后导出单个加密入群包
+# 机器 A：初始化集群并生成一次性配对码（免传文件入群）
 sm machine init mac-office --hub
-sm machine export /secure/join.smpkg
-# （终端一次性显示 smk1_ 迁移密钥；自动化场景可传 -k /secure/migration.key）
+sm machine invite
 
-# 机器 B（空的 SM_HOME）：凭单个 .smpkg 与迁移密钥一键入群并解锁
+# 机器 B（空的 SM_HOME）：凭一次性配对码免传文件入群
+sm machine join linux-home --code <CODE> --hub
+
+# 离线兜底：导出单个加密入群包 join.smpkg
+sm machine export /secure/join.smpkg
 sm machine join linux-home /secure/join.smpkg --hub
 sm unlock
 ```
 
 - **同源校验防混库**：集群内所有节点基于主密钥指纹（`lineage_id`）强制校验同源性，误用独立 `sm init` 产生的新库会被自动拦截，不会污染已有 vault。
-- **变更后无感自动同步**：`auto_sync_on_change` 默认开启——在任一节点执行 `sm set`/`rm`/`profile set`/`machine` 变更落盘后，daemon 会在后台防抖（~150ms 合并批量写入）自动异步推送密文同步，无需每次手动敲 `sm sync`（可用 `sm sync config auto off` 关闭）。Agent 也可经 MCP `sync_now` / `sync_status` 按需拉齐最新密文，但无权修改同步配置。
-- **退役节点自动 GC**：使用 `sm machine rm <name>` 退役机器后，旧机器的滞留同步包会被忽略，Git / S3 / `sm hub` 会在同步时自动物理清理退役机器的孤儿密文包。
+- **变更后无感自动同步**：`auto_sync_on_change` 默认开启——在任一节点执行共享 `sm set`/`rm`/`profile set`/`machine` 变更落盘后（`--local` 条目除外），daemon 会在后台防抖（~150ms 合并批量写入）自动异步推送密文同步，无需每次手动敲 `sm sync`（可用 `sm sync config auto off` 关闭）。Agent 也可经 MCP `sync_now` / `sync_status` 按需拉齐最新密文，但无权修改同步配置。
+- **退役节点自动 GC**：使用 `sm machine rm <name>` 退役机器后，旧机器的滞留同步包会被忽略，`sm hub` 会在同步时自动物理清理退役机器的孤儿密文包。
 - （如需手动拆分迁移包与集群密钥，可执行 `sm machine join <name> [pkg] --cluster-key-file /secure/cluster.key -k /secure/migration.key`。）
 
-### 2. 配置同步后端并执行 `sm sync`
+### 2. 配置同步通道并执行 `sm sync`
 
 ```bash
-# 方式 A：私有 Git 仓库（locked 状态也可直接密文同步）
-sm sync config git --enable \
-  --repo ~/.sm-sync-repo \
-  --remote git@example.com:you/sm-vault-sync.git \
-  --branch main
-sm sync
+# 开关局域网加密自动发现直连（默认开启）
+sm sync config lan on
 
-# 方式 B：S3 兼容对象存储（凭据仅存 secret ref）
-printf '%s' "$AK" | sm set s3/ak -k token
-printf '%s' "$SK" | sm set s3/sk -k password
-sm sync config s3 --enable \
-  --endpoint https://s3.example.com --region us-east-1 \
-  --bucket my-sm-bucket --prefix prod --path-style \
-  --access-key-secret s3/ak --secret-key-secret s3/sk
-sm sync
-
-# 方式 C：自托管零信任 sm hub（公网小机运行，双内网机器出站反向建连）
+# 自托管零信任 sm hub（公网小机运行，异地/内网机器出站反向建连）
 sm hub keygen /etc/sm-hub/hub.token
 sm hub run -l 0.0.0.0:8443 --data-dir /var/lib/sm-hub -k /etc/sm-hub/hub.token
 
-# 在每台内网受控机上导入 hub token 并启用（解锁后自动建立反向长连接）
+# 在每台受控机上导入 hub token 并启用（解锁后自动建立反向长连接）
 sm set hub/token -k token < /secure/hub.token
 sm sync config hub --enable \
   --url smhub://hub.example.com:8443 \
   --token-secret hub/token
 sm hub online       # 查看当前在线受控机（由 daemon 代查，CLI 不读取明文 token）
 sm sync             # 经 Hub 盲存储完成双向增量密文同步
+```
+
+### 3. 按受控机器名无感跨机执行与流式传文件
+
+```bash
+# 免配 OpenSSH 端点，按受控机器名无感跨机执行命令与流式传文件
+sm ssh linux-home -- uname -a
+sm transfer put ./dist.tgz linux-home:/opt/dist.tgz
+sm transfer get linux-home:/var/log/app.log ./app.log
 ```
 
 ### 3. 授权代码工作区与安全沙箱
@@ -247,7 +248,7 @@ sm workspace show my-app
 
 ### 4. 外部服务器 `via` 借道触达
 
-当某台外部服务器仅能从受控机 `linux-home` 所在内网访问时，可直接在 Profile 或命令中指定 `--via`（支持经 Direct SSH 或 `sm hub` E2EE 反向隧道自动路由，强制 `max_hops = 1` 防环）：
+当某台外部服务器仅能从受控机 `linux-home` 所在内网访问时，可直接在 Profile 或命令中指定 `--via`（经 LAN 加密直连或 `sm hub` E2EE 反向隧道自动路由，强制 `max_hops = 1` 防环）：
 
 ```bash
 # 为外部服务器 Profile 绑定默认借道受控机
@@ -313,9 +314,9 @@ sm completions powershell > sm.ps1
 
 需要当前登录口令验证后重写 password slot；**恢复密钥 slot 保留**，主密钥不变，条目无需重加密。
 
-## 策略（`vault/policy.json`）
+## 策略（`vault/policy.json` + `policy.sig`）
 
-`sm init` 写入默认模板，主要字段：
+`sm init` 写入默认模板与独立 HMAC 签名文件 `policy.sig`（未签名篡改将被 daemon 拒绝），主要字段：
 
 | 字段 | 含义 |
 |------|------|

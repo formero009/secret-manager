@@ -349,7 +349,7 @@ async fn reverse_tunnel_e2ee_peer_calls_by_id_name_and_concurrent_requests() {
     // Register node B in node A's trusted MachineStore to also verify local resolution.
     MachineStore::new(paths_a.clone())
         .upsert(
-            id_b.to_machine_record(Some("Internal node B".into()), None, true)
+            id_b.to_machine_record(Some("Internal node B".into()), true)
                 .unwrap(),
         )
         .unwrap();
@@ -1528,10 +1528,10 @@ async fn hub_blind_storage_gc_prunes_retired_machine_zombie_bundles() {
 
     // Register both machines in shared MachineStore and sync both to Hub.
     MachineStore::new(paths_a.clone())
-        .upsert(id_a.to_machine_record(None, None, true).unwrap())
+        .upsert(id_a.to_machine_record(None, true).unwrap())
         .unwrap();
     MachineStore::new(paths_b.clone())
-        .upsert(id_b.to_machine_record(None, None, true).unwrap())
+        .upsert(id_b.to_machine_record(None, true).unwrap())
         .unwrap();
 
     sync_via_hub(&paths_a, &hub_addr, &token).await.unwrap();

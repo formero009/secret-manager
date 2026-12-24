@@ -381,7 +381,7 @@ fn tool_defs() -> Value {
         },
         {
             "name": "sync_now",
-            "description": "Trigger encrypted vault synchronization across human-configured backends (direct SSH, Git, S3, or sm hub) to pull or push ciphertext updates. Returns non-sensitive merge counts only — never returns secret plaintext and never modifies sync configuration.",
+            "description": "Trigger encrypted vault synchronization across human-configured backends (LAN or sm hub) to pull or push ciphertext updates. Returns non-sensitive merge counts only — never returns secret plaintext and never modifies sync configuration.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -395,7 +395,7 @@ fn tool_defs() -> Value {
         },
         {
             "name": "sync_status",
-            "description": "Show local multi-machine sync status (enabled backends, auto_sync_on_change, peer count, and hub tunnel connectivity). Metadata only — never returns tokens, keys, or secret plaintext.",
+            "description": "Show local multi-machine sync status (lan_enabled, hub_enabled, auto_sync_on_change, peer count, and hub tunnel connectivity). Metadata only — never returns tokens, keys, or secret plaintext.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},

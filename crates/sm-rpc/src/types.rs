@@ -14,7 +14,7 @@ pub const JSONRPC_VERSION: &str = "2.0";
 pub struct AuthParams {
     pub principal: Principal,
     pub token: String,
-    /// Optional internal token used strictly by `sm peer-rpc` to prove authenticated peer forwarding.
+    /// Optional internal token used strictly by authenticated peer forwarding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_forward_token: Option<String>,
 }
@@ -642,14 +642,6 @@ pub struct MachineListItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default)]
-    pub has_ssh: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ssh_host: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ssh_port: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ssh_user: Option<String>,
-    #[serde(default)]
     pub hub_enabled: bool,
     #[serde(default)]
     pub is_local: bool,
@@ -664,10 +656,6 @@ impl MachineListItem {
             name: r.name.clone(),
             platform: r.platform.clone(),
             description: r.description.clone(),
-            has_ssh: r.ssh.is_some(),
-            ssh_host: r.ssh.as_ref().map(|s| s.host.clone()),
-            ssh_port: r.ssh.as_ref().map(|s| s.port),
-            ssh_user: r.ssh.as_ref().map(|s| s.user.clone()),
             hub_enabled: r.hub_enabled,
             is_local,
             revision: r.revision,
@@ -692,8 +680,6 @@ pub struct MachineInitParams {
     pub cluster_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ssh: Option<sm_core::MachineSshEndpoint>,
     #[serde(default)]
     pub hub_enabled: bool,
 }
@@ -721,10 +707,6 @@ pub struct MachineSetParams {
     pub platform: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ssh: Option<sm_core::MachineSshEndpoint>,
-    #[serde(default)]
-    pub clear_ssh: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_enabled: Option<bool>,
 }
@@ -995,6 +977,10 @@ fn default_auto_sync_on_change() -> bool {
     true
 }
 
+fn default_lan_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncStatusResult {
     pub machine_initialized: bool,
@@ -1004,11 +990,8 @@ pub struct SyncStatusResult {
     pub local_machine_name: Option<String>,
     #[serde(default = "default_auto_sync_on_change")]
     pub auto_sync_on_change: bool,
-    pub direct_enabled: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub direct_peers: Vec<String>,
-    pub git_enabled: bool,
-    pub s3_enabled: bool,
+    #[serde(default = "default_lan_enabled")]
+    pub lan_enabled: bool,
     pub hub_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_url: Option<String>,
@@ -1079,10 +1062,11 @@ mod tests {
         assert!(sr.pruned_bundles.is_empty());
 
         let ss: SyncStatusResult = serde_json::from_str(
-            r#"{"machine_initialized":true,"direct_enabled":false,"git_enabled":false,"s3_enabled":false,"hub_enabled":false,"peer_count":0}"#,
+            r#"{"machine_initialized":true,"hub_enabled":false,"peer_count":0}"#,
         )
         .unwrap();
         assert!(ss.auto_sync_on_change);
+        assert!(ss.lan_enabled);
         assert!(ss.hub_url.is_none());
         assert!(!ss.hub_tunnel_connected);
     }

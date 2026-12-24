@@ -199,7 +199,6 @@ const BLOCKED_SM_SUBCOMMANDS: &[&str] = &[
     "sync",
     "profile",
     "hub",
-    "peer-rpc",
 ];
 
 /// Specification for executing a command or shell script inside the workspace sandbox.

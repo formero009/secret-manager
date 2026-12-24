@@ -67,50 +67,8 @@ fn default_auto_sync() -> bool {
     true
 }
 
-/// Direct peer-to-peer SSH sync configuration.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DirectSyncConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    /// Optional filter of peer machine names or IDs. Empty means all peers with SSH endpoints.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub peers: Vec<String>,
-}
-
-/// Encrypted Git repository store backend configuration.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GitSyncConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-}
-
-/// S3-compatible object store backend configuration (credentials stored as secret refs only).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct S3SyncConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub region: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bucket: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefix: Option<String>,
-    /// Vault secret reference name for the S3 access key ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access_key_secret: Option<String>,
-    /// Vault secret reference name for the S3 secret access key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret_key_secret: Option<String>,
-    #[serde(default)]
-    pub path_style: bool,
+fn default_lan_enabled() -> bool {
+    true
 }
 
 /// Zero-trust Hub relay & blind storage backend configuration (secret ref only).
@@ -132,12 +90,8 @@ pub struct SyncConfig {
     pub format_version: u32,
     #[serde(default = "default_auto_sync")]
     pub auto_sync_on_change: bool,
-    #[serde(default)]
-    pub direct: DirectSyncConfig,
-    #[serde(default)]
-    pub git: GitSyncConfig,
-    #[serde(default)]
-    pub s3: S3SyncConfig,
+    #[serde(default = "default_lan_enabled")]
+    pub lan_enabled: bool,
     #[serde(default)]
     pub hub: HubSyncConfig,
 }
@@ -147,9 +101,7 @@ impl Default for SyncConfig {
         Self {
             format_version: SYNC_CONFIG_FORMAT_VERSION,
             auto_sync_on_change: default_auto_sync(),
-            direct: DirectSyncConfig::default(),
-            git: GitSyncConfig::default(),
-            s3: S3SyncConfig::default(),
+            lan_enabled: default_lan_enabled(),
             hub: HubSyncConfig::default(),
         }
     }
@@ -162,51 +114,6 @@ impl SyncConfig {
                 "unsupported sync config format version: {}",
                 self.format_version
             )));
-        }
-        if self.git.enabled
-            && self
-                .git
-                .repo_path
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-        {
-            return Err(Error::InvalidInput(
-                "git sync requires non-empty repo_path when enabled".into(),
-            ));
-        }
-        if self.s3.enabled {
-            if self
-                .s3
-                .endpoint
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-            {
-                return Err(Error::InvalidInput(
-                    "s3 sync requires non-empty endpoint when enabled".into(),
-                ));
-            }
-            if self
-                .s3
-                .bucket
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-            {
-                return Err(Error::InvalidInput(
-                    "s3 sync requires non-empty bucket when enabled".into(),
-                ));
-            }
-        }
-        if let Some(ref ak) = self.s3.access_key_secret {
-            validate_secret_ref_name(ak)?;
-        }
-        if let Some(ref sk) = self.s3.secret_key_secret {
-            validate_secret_ref_name(sk)?;
         }
         if self.hub.enabled
             && self
@@ -1184,7 +1091,7 @@ fn derive_sync_key(cluster_key: &[u8; 32], salt: &[u8]) -> Result<Zeroizing<[u8;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::machine::{LocalMachineIdentity, MachineSshEndpoint, MachineStore};
+    use crate::machine::{LocalMachineIdentity, MachineStore};
     use crate::migrate::{export_package, import_package, ExportOptions, MigrationKey};
     use crate::profile::{
         ConfigProfileInput, ProfileAuth, ProfileStore, SshOptions, SshProfileInput,
@@ -1240,26 +1147,7 @@ mod tests {
         let cfg = SyncConfig {
             format_version: SYNC_CONFIG_FORMAT_VERSION,
             auto_sync_on_change: false,
-            direct: DirectSyncConfig {
-                enabled: true,
-                peers: vec!["linux-b".into()],
-            },
-            git: GitSyncConfig {
-                enabled: true,
-                repo_path: Some("/tmp/sm-sync-repo".into()),
-                remote: Some("origin".into()),
-                branch: Some("main".into()),
-            },
-            s3: S3SyncConfig {
-                enabled: true,
-                endpoint: Some("https://s3.example.com".into()),
-                region: Some("us-east-1".into()),
-                bucket: Some("my-sm-vault".into()),
-                prefix: Some("cluster-1/".into()),
-                access_key_secret: Some("s3/access_key".into()),
-                secret_key_secret: Some("s3/secret_key".into()),
-                path_style: true,
-            },
+            lan_enabled: true,
             hub: HubSyncConfig {
                 enabled: true,
                 url: Some("https://hub.example.com".into()),
@@ -1269,9 +1157,9 @@ mod tests {
         cfg.save(&paths).unwrap();
         assert_eq!(SyncConfig::load(&paths).unwrap(), cfg);
 
-        // Enabled S3 without bucket fails validation.
+        // Enabled Hub without URL fails validation.
         let mut bad = cfg.clone();
-        bad.s3.bucket = None;
+        bad.hub.url = None;
         assert!(matches!(bad.save(&paths), Err(Error::InvalidInput(_))));
 
         // Invalid secret ref name fails validation.
@@ -1367,26 +1255,12 @@ mod tests {
 
         mach_a
             .upsert(
-                id_a.to_machine_record(
-                    Some("Node A".into()),
-                    Some(MachineSshEndpoint {
-                        host: "100.64.0.1".into(),
-                        port: 22,
-                        user: "alice".into(),
-                        auth: None,
-                        jumps: vec![],
-                        remote_sm_bin: None,
-                    }),
-                    false,
-                )
-                .unwrap(),
+                id_a.to_machine_record(Some("Node A".into()), false)
+                    .unwrap(),
             )
             .unwrap();
         mach_b
-            .upsert(
-                id_b.to_machine_record(Some("Node B".into()), None, true)
-                    .unwrap(),
-            )
+            .upsert(id_b.to_machine_record(Some("Node B".into()), true).unwrap())
             .unwrap();
 
         // Lock node B before syncing: export + merge must succeed without master key!
@@ -1623,17 +1497,14 @@ mod tests {
     }
 
     #[test]
-    fn legacy_sync_config_json_defaults_auto_sync_on_change_to_true() {
+    fn legacy_sync_config_json_defaults_auto_sync_and_lan_enabled_to_true() {
         let legacy_json = r#"{
             "format_version": 1,
-            "direct": { "enabled": true },
-            "git": { "enabled": false },
-            "s3": { "enabled": false },
             "hub": { "enabled": false }
         }"#;
         let cfg: SyncConfig = serde_json::from_str(legacy_json).unwrap();
         assert!(cfg.auto_sync_on_change);
-        assert!(cfg.direct.enabled);
+        assert!(cfg.lan_enabled);
     }
 
     #[test]
@@ -1724,10 +1595,10 @@ mod tests {
         let mach_b = MachineStore::new(paths_b.clone());
 
         mach_a
-            .upsert(id_a.to_machine_record(None, None, false).unwrap())
+            .upsert(id_a.to_machine_record(None, false).unwrap())
             .unwrap();
         let rec_b = mach_b
-            .upsert(id_b.to_machine_record(None, None, false).unwrap())
+            .upsert(id_b.to_machine_record(None, false).unwrap())
             .unwrap();
 
         // Machine B creates a secret and a profile, then exports an old bundle (6 months ago).

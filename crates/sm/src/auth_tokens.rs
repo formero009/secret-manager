@@ -54,6 +54,7 @@ pub fn read_agent_token(paths: &SmPaths) -> anyhow::Result<SecretText> {
     read_token(&paths.agent_token_file())
 }
 
+#[allow(dead_code)]
 pub fn read_peer_forward_token(paths: &SmPaths) -> anyhow::Result<SecretText> {
     ensure_tokens(paths)?;
     read_token(&paths.peer_forward_token_file())

@@ -1,4 +1,4 @@
-//! Action executors for sm (P2: use.run; P3/P4: use.ssh; P5: use.http; P11: transfer; MM2: workspace; MM4: sync_git / sync_s3).
+//! Action executors for sm (P2: use.run; P3/P4: use.ssh; P5: use.http; P11: transfer; MM2: workspace).
 
 pub mod http;
 pub mod platform_ssh;
@@ -6,8 +6,6 @@ pub mod redact;
 pub mod run;
 pub mod sandbox;
 pub mod ssh;
-pub mod sync_git;
-pub mod sync_s3;
 pub mod workspace_fs;
 
 pub use http::{
@@ -33,23 +31,14 @@ pub use ssh::{
     render_remote_command, run_scp, run_ssh, write_temp_key, ScpArgvPlan, ScpDirection, ScpOutput,
     ScpSpec, SshArgvPlan, SshAuthMaterial, SshHop, SshSpec,
 };
-pub use sync_git::{
-    sync_via_git, GitSyncReport, SyncStoreError, SyncStoreResult, DEFAULT_GIT_BRANCH,
-    DEFAULT_GIT_TIMEOUT_MS, MAX_GIT_PUSH_RETRIES, SYNC_BUNDLES_DIR, SYNC_BUNDLE_EXT,
-};
-pub use sync_s3::{
-    build_canonical_query_string, hex_encode, hmac_sha256, normalize_s3_prefix, sha256_digest,
-    sha256_hex, sign_s3_request, sign_s3_request_at, sync_via_s3, uri_encode, S3Credentials,
-    S3SyncReport, SigV4SignedRequest, DEFAULT_S3_REGION, DEFAULT_S3_TIMEOUT_MS, S3_SIGV4_SERVICE,
-};
 pub use workspace_fs::{
-    canonicalize_workspace_root, collect_sensitive_dirs, is_sensitive_filename, workspace_edit,
-    workspace_ls, workspace_read, workspace_search, workspace_search_fallback, workspace_write,
-    SandboxMode, WorkspaceContext, WorkspaceEditResult, WorkspaceError, WorkspaceLsEntry,
-    WorkspaceLsResult, WorkspaceReadResult, WorkspaceResult, WorkspaceSearchMatch,
-    WorkspaceSearchResult, WorkspaceWriteResult, DEFAULT_LS_MAX_DEPTH, DEFAULT_LS_MAX_ENTRIES,
-    DEFAULT_READ_MAX_BYTES, DEFAULT_READ_MAX_LINES, DEFAULT_SEARCH_MAX_RESULTS,
-    HARD_MAX_EDIT_FILE_BYTES, HARD_MAX_LS_DEPTH, HARD_MAX_LS_ENTRIES, HARD_MAX_READ_BYTES,
-    HARD_MAX_SEARCH_CONTEXT_LINES, HARD_MAX_SEARCH_MAX_RESULTS, HARD_MAX_TEXT_FILE_BYTES,
-    MAX_SEARCH_FILE_BYTES,
+    canonicalize_workspace_root, collect_sensitive_dirs, is_sensitive_filename, sha256_digest,
+    sha256_hex, workspace_edit, workspace_ls, workspace_read, workspace_search,
+    workspace_search_fallback, workspace_write, SandboxMode, WorkspaceContext, WorkspaceEditResult,
+    WorkspaceError, WorkspaceLsEntry, WorkspaceLsResult, WorkspaceReadResult, WorkspaceResult,
+    WorkspaceSearchMatch, WorkspaceSearchResult, WorkspaceWriteResult, DEFAULT_LS_MAX_DEPTH,
+    DEFAULT_LS_MAX_ENTRIES, DEFAULT_READ_MAX_BYTES, DEFAULT_READ_MAX_LINES,
+    DEFAULT_SEARCH_MAX_RESULTS, HARD_MAX_EDIT_FILE_BYTES, HARD_MAX_LS_DEPTH, HARD_MAX_LS_ENTRIES,
+    HARD_MAX_READ_BYTES, HARD_MAX_SEARCH_CONTEXT_LINES, HARD_MAX_SEARCH_MAX_RESULTS,
+    HARD_MAX_TEXT_FILE_BYTES, MAX_SEARCH_FILE_BYTES,
 };

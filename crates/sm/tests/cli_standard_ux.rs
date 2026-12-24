@@ -58,6 +58,11 @@ fn legacy_cli_flags_and_old_subcommands_are_rejected() {
         &["machine", "keygen-cluster", "k"],
         &["machine", "export-cluster-key", "k"],
         &["sync", "config", "--git-enabled", "true"],
+        &["sync", "config", "git", "--enable"],
+        &["sync", "config", "s3", "--enable"],
+        &["sync", "config", "direct", "--enable"],
+        &["peer-rpc"],
+        &["machine", "init", "box-a", "--host", "10.0.0.2"],
         &["migrate", "export", "a.smpkg", "--migration-key-file", "k"],
         &["workspace", "add", "/tmp", "--overwrite"],
         &["ssh", "p", "-t", "1000", "--", "true"],
@@ -263,60 +268,16 @@ fn password_stdin_secret_group_aliases_describe_and_show_commands() {
         .stdout(predicate::str::contains("auto_sync_on_change: false"));
     sm_cmd()
         .env("SM_HOME", &home)
-        .args([
-            "sync",
-            "config",
-            "direct",
-            "--enable",
-            "--peers",
-            "box-a,box-b",
-        ])
+        .args(["sync", "config", "lan", "off"])
         .assert()
         .success()
-        .stdout(predicate::str::contains(
-            "direct: enabled=true peers=box-a,box-b",
-        ));
+        .stdout(predicate::str::contains("lan_enabled:         false"));
     sm_cmd()
         .env("SM_HOME", &home)
-        .args(["sync", "config", "direct", "--all-peers"])
+        .args(["sync", "config", "lan", "on"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("direct: enabled=true peers=*"));
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .args([
-            "sync", "config", "git", "--enable", "--repo", "/tmp/r", "--remote", "origin",
-            "--branch", "main",
-        ])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "git:    enabled=true repo=/tmp/r remote=origin branch=main",
-        ));
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .args([
-            "sync",
-            "config",
-            "s3",
-            "--enable",
-            "--endpoint",
-            "https://s3.example",
-            "--region",
-            "us-east-1",
-            "--bucket",
-            "bkt",
-            "--prefix",
-            "p",
-            "--access-key-secret",
-            "s3/ak",
-            "--secret-key-secret",
-            "s3/sk",
-            "--path-style",
-        ])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("path_style=true"));
+        .stdout(predicate::str::contains("lan_enabled:         true"));
     sm_cmd()
         .env("SM_HOME", &home)
         .args([
@@ -339,7 +300,8 @@ fn password_stdin_secret_group_aliases_describe_and_show_commands() {
         .args(["sync", "config", "show", "--json"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("\"auto_sync_on_change\": false"));
+        .stdout(predicate::str::contains("\"auto_sync_on_change\": false"))
+        .stdout(predicate::str::contains("\"lan_enabled\": true"));
 
     // Aliases delete / remove + -y flag
     sm_cmd()

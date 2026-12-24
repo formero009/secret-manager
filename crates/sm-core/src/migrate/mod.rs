@@ -64,10 +64,8 @@ impl ClusterJoinBootstrap {
     /// Build a portable [`ClusterJoinBootstrap`] from a source cluster node's
     /// local identity (`machine.json`) and sync configuration (`sync.json`).
     ///
-    /// Preserves portable sync settings (`hub`, `s3`, `direct.enabled`,
-    /// `auto_sync_on_change`, and `git.remote`/`git.branch` metadata), while
-    /// disabling machine-local git paths (`git.enabled = false`,
-    /// `git.repo_path = None`) and clearing source-specific `direct.peers`.
+    /// Preserves portable sync settings (`lan_enabled`, `hub`, and
+    /// `auto_sync_on_change`).
     pub fn from_source_paths(paths: &SmPaths) -> Result<Self> {
         let identity = LocalMachineIdentity::load(paths).map_err(|err| match err {
             Error::NotFound(_) => Error::NotFound(
@@ -75,10 +73,7 @@ impl ClusterJoinBootstrap {
             ),
             other => other,
         })?;
-        let mut sync_template = SyncConfig::load(paths)?;
-        sync_template.git.enabled = false;
-        sync_template.git.repo_path = None;
-        sync_template.direct.peers.clear();
+        let sync_template = SyncConfig::load(paths)?;
         sync_template.validate()?;
 
         Ok(Self {
@@ -271,8 +266,6 @@ pub fn import_join_package(
     private_fs().atomic_write_private(&stage_paths.machine_file(), &identity_bytes)?;
 
     let mut sync_cfg = bootstrap.sync_template.clone().unwrap_or_default();
-    sync_cfg.git.enabled = false;
-    sync_cfg.git.repo_path = None;
     let has_hub_url = sync_cfg
         .hub
         .url
@@ -287,7 +280,7 @@ pub fn import_join_package(
         .map_err(|e| Error::Internal(format!("sync config encode: {e}")))?;
     private_fs().atomic_write_private(&stage_paths.sync_config_file(), &sync_bytes)?;
 
-    let mut record = identity.to_machine_record(normalized_description, None, hub_enabled)?;
+    let mut record = identity.to_machine_record(normalized_description, hub_enabled)?;
     if let Some(max_tomb_rev) =
         TombstoneStore::max_revision_for_paths(&stage_paths, SyncItemKind::Machine, machine_name)?
     {
@@ -961,8 +954,8 @@ mod tests {
 
     #[test]
     fn package_v2_roundtrip_after_removals_preserves_tombstones_and_machines_not_local_files() {
-        use crate::machine::{LocalMachineIdentity, MachineSshEndpoint, MachineStore};
-        use crate::sync::{DirectSyncConfig, SyncConfig};
+        use crate::machine::{LocalMachineIdentity, MachineStore};
+        use crate::sync::SyncConfig;
         use crate::tombstone::{SyncItemKind, TombstoneStore};
         use crate::workspace::{WorkspaceMode, WorkspaceStore};
 
@@ -993,10 +986,7 @@ mod tests {
             )
             .unwrap();
         let sync_cfg = SyncConfig {
-            direct: DirectSyncConfig {
-                enabled: true,
-                peers: vec!["peer-a".into()],
-            },
+            lan_enabled: true,
             ..SyncConfig::default()
         };
         sync_cfg.save(&source).unwrap();
@@ -1044,20 +1034,7 @@ mod tests {
 
         let machines = MachineStore::new(source.clone());
         let rec = local_id
-            .to_machine_record(
-                Some("Source laptop".into()),
-                Some(MachineSshEndpoint {
-                    host: "100.64.0.1".into(),
-                    port: 22,
-                    user: "dev".into(),
-                    auth: Some(ProfileAuth::Password {
-                        secret: "keep/secret".into(),
-                    }),
-                    jumps: vec![],
-                    remote_sm_bin: None,
-                }),
-                false,
-            )
+            .to_machine_record(Some("Source laptop".into()), false)
             .unwrap();
         machines.upsert(rec).unwrap();
 
@@ -1110,7 +1087,7 @@ mod tests {
     fn single_file_cluster_join_roundtrip_syncs_bidirectionally_and_wipes_bootstrap() {
         use crate::sync::{
             export_sync_bundle, merge_sync_bundle, open_sync_bundle, seal_sync_bundle,
-            DirectSyncConfig, GitSyncConfig, HubSyncConfig, S3SyncConfig, SyncConfig,
+            HubSyncConfig, SyncConfig,
         };
 
         let source_dir = tempdir().unwrap();
@@ -1155,40 +1132,21 @@ mod tests {
         source_machines
             .upsert(
                 source_id
-                    .to_machine_record(Some("Primary workstation".into()), None, true)
+                    .to_machine_record(Some("Primary workstation".into()), true)
                     .unwrap(),
             )
             .unwrap();
         // Record a retired machine tombstone for `linux-worker` to verify join supersedes it.
         let old_worker = LocalMachineIdentity::for_cluster("linux-worker", &source_id.cluster_key)
             .unwrap()
-            .to_machine_record(None, None, false)
+            .to_machine_record(None, false)
             .unwrap();
         source_machines.upsert(old_worker).unwrap();
         source_machines.remove("linux-worker").unwrap();
 
         let source_sync_cfg = SyncConfig {
             auto_sync_on_change: false,
-            direct: DirectSyncConfig {
-                enabled: true,
-                peers: vec!["some-peer".into()],
-            },
-            git: GitSyncConfig {
-                enabled: true,
-                repo_path: Some("/Users/alice/private/sm-sync".into()),
-                remote: Some("origin".into()),
-                branch: Some("main".into()),
-            },
-            s3: S3SyncConfig {
-                enabled: true,
-                endpoint: Some("https://s3.example.com".into()),
-                region: Some("us-east-1".into()),
-                bucket: Some("sm-cluster".into()),
-                prefix: Some("team/".into()),
-                access_key_secret: Some("s3/ak".into()),
-                secret_key_secret: Some("s3/sk".into()),
-                path_style: true,
-            },
+            lan_enabled: true,
             hub: HubSyncConfig {
                 enabled: true,
                 url: Some("hub.example.com:8443".into()),
@@ -1256,13 +1214,7 @@ mod tests {
         // Verify portable sync.json template was written cleanly.
         let target_sync_cfg = SyncConfig::load(&target).unwrap();
         assert!(!target_sync_cfg.auto_sync_on_change);
-        assert!(target_sync_cfg.direct.enabled);
-        assert!(target_sync_cfg.direct.peers.is_empty());
-        assert!(!target_sync_cfg.git.enabled);
-        assert_eq!(target_sync_cfg.git.repo_path, None);
-        assert_eq!(target_sync_cfg.git.remote.as_deref(), Some("origin"));
-        assert_eq!(target_sync_cfg.git.branch.as_deref(), Some("main"));
-        assert_eq!(target_sync_cfg.s3, source_sync_cfg.s3);
+        assert!(target_sync_cfg.lan_enabled);
         assert!(target_sync_cfg.hub.enabled);
         assert_eq!(
             target_sync_cfg.hub.url.as_deref(),

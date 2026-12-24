@@ -1,45 +1,35 @@
-//! Direct SSH peer transport, `sm peer-rpc` bridge, bidirectional ciphertext sync
-//! (`sync_exchange`), and private transfer staging for `via_machine` relays.
+//! Shared peer wire protocol, `PEER_RPC_ALLOWLIST`, E2EE Hub tunnel transport,
+//! bidirectional ciphertext sync (`sync_exchange`) helpers for Hub/LAN TCP,
+//! and private transfer staging for `via_machine` relays.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
 use fs_err as fs;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sm_actions::{
-    open_ssh_environment, open_ssh_environment_with_tools, redact_bytes, redact_str,
-    render_remote_command, run_scp, run_ssh, sha256_hex, OpenSshEnvironment,
-    PlatformOpenSshEnvironment, ScpDirection, ScpOutput, ScpSpec, SecretText, SshAuthMaterial,
-    SshHop, SshSpec,
+    open_ssh_environment, open_ssh_environment_with_tools, sha256_hex, PlatformOpenSshEnvironment,
 };
 use sm_core::platform::private_fs;
 use sm_core::{
-    audit_append, export_sync_bundle, merge_sync_bundle, new_hub_request_id, open_e2ee_frame,
-    open_sync_bundle, seal_e2ee_frame, seal_sync_bundle, validate_machine_id, AuditEvent,
-    HubAuthToken, LocalMachineIdentity, MachineRecord, MachineSshEndpoint, ProfileAuth, SmPaths,
-    SyncConfig, SyncMergeSummary, Vault, MAX_SYNC_BUNDLE_BYTES,
+    audit_append, export_sync_bundle, merge_sync_bundle, open_sync_bundle, seal_sync_bundle,
+    AuditEvent, HubAuthToken, LocalMachineIdentity, MachineRecord, SmPaths, SyncConfig,
+    SyncMergeSummary, Vault, MAX_SYNC_BUNDLE_BYTES,
 };
-use sm_rpc::{RpcError, RpcErrorCode, SyncPeerReport};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
-use tokio::time::timeout;
-use zeroize::Zeroizing;
+use sm_rpc::{RpcError, RpcErrorCode};
 
-use crate::auth_tokens;
-use crate::rpc_client::RpcClient;
-
-/// Hard frame size limit for a single `sm peer-rpc` JSON frame (covers base64-encoded sync bundles).
+/// Hard frame size limit for a single peer JSON frame (covers base64-encoded sync bundles).
+#[allow(dead_code)]
 pub const MAX_PEER_FRAME_BYTES: usize = MAX_SYNC_BUNDLE_BYTES * 2;
 
-/// Default timeout for peer RPC calls over SSH or Hub (ms).
+/// Default timeout for peer RPC calls over Hub or LAN TCP (ms).
+#[allow(dead_code)]
 pub const DEFAULT_PEER_TIMEOUT_MS: u64 = 120_000;
 
 /// Maximum single-file payload size permitted when relaying `use.transfer` over the
-/// Hub E2EE tunnel without a direct SSH link (16 MiB). Larger transfers require a
-/// direct SSH endpoint on the relay machine.
+/// Hub E2EE tunnel (16 MiB).
 pub const HUB_TRANSFER_STAGE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Chunk size (raw bytes) per E2EE Hub staging RPC frame (4 MiB raw ~= 5.3 MiB base64,
@@ -49,7 +39,7 @@ pub const HUB_TRANSFER_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum lifetime (seconds) for orphaned staging directories under `$SM_HOME/runtime/transfer-stage/`.
 pub const TRANSFER_STAGE_TTL_SECS: u64 = 600;
 
-/// Strict allowlist of non-privileged RPC methods permitted across `sm peer-rpc`.
+/// Strict allowlist of non-privileged RPC methods permitted across peer RPC transports (Hub / LAN).
 ///
 /// Privileged operations (`secret.get`, `secret.set`, `secret.delete`, `profile.set`,
 /// `workspace.add`, `workspace.remove`, `machine.init`, `machine.set`, `machine.delete`,
@@ -68,16 +58,17 @@ pub const PEER_RPC_ALLOWLIST: &[&str] = &[
     "use.transfer",
 ];
 
-/// Returns true if `method` is permitted to be invoked through `sm peer-rpc`.
+/// Returns true if `method` is permitted to be invoked through peer RPC transports.
 pub fn is_peer_rpc_allowed(method: &str) -> bool {
     PEER_RPC_ALLOWLIST.contains(&method)
 }
 
-/// Wire request read from stdin by `sm peer-rpc`.
+/// Wire request shared across Hub E2EE tunnel and future LAN TCP peer transport.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PeerWireRequest {
     /// End-to-end cluster-key authenticated & encrypted peer wire envelope (`SME2EE1\0`).
+    #[allow(dead_code)]
     Sealed {
         from_machine_id: String,
         to_machine_id: String,
@@ -93,6 +84,7 @@ pub enum PeerWireRequest {
         from_machine: Option<String>,
     },
     /// Bidirectional zero-plaintext ciphertext sync exchange (`SMSYNC1\0` envelope).
+    #[allow(dead_code)]
     SyncExchange {
         sealed_bundle_b64: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,7 +116,7 @@ pub enum PeerWireRequest {
     TransferStageCleanup { stage_id: String },
 }
 
-/// Wire response written to stdout by `sm peer-rpc`.
+/// Wire response shared across Hub E2EE tunnel and future LAN TCP peer transport.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PeerWireResponse {
     pub ok: bool,
@@ -178,7 +170,6 @@ pub struct TransferStageGetChunkResult {
 /// Transport actually used when reaching a managed peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerTransportUsed {
-    DirectSsh,
     HubTunnel,
 }
 
@@ -681,6 +672,7 @@ pub fn sanitize_forwarded_params(
 
 /// Local handler for `sync_exchange`: authenticate with local `cluster_key`, merge incoming
 /// bundle into local vault (works even when vault is locked), re-export and seal the merged state.
+#[allow(dead_code)]
 pub fn handle_sync_exchange_local(
     paths: &SmPaths,
     sealed_bundle_b64: &str,
@@ -730,574 +722,7 @@ pub fn handle_sync_exchange_local(
     })
 }
 
-/// Entrypoint for hidden `sm peer-rpc` subcommand.
-///
-/// Reads one JSON [`PeerWireRequest`] frame from stdin and writes one single-line
-/// JSON [`PeerWireResponse`] to stdout.
-pub async fn run_peer_rpc_stdio(paths: SmPaths) -> anyhow::Result<()> {
-    let mut buf = Zeroizing::new(Vec::new());
-    {
-        let stdin = io::stdin();
-        let mut handle = stdin.lock().take((MAX_PEER_FRAME_BYTES as u64) + 1);
-        handle.read_to_end(&mut buf)?;
-    }
-
-    let response = if buf.len() > MAX_PEER_FRAME_BYTES {
-        PeerWireResponse::failure(RpcError::invalid_params(
-            "peer-rpc request exceeds maximum frame size",
-        ))
-    } else {
-        match serde_json::from_slice::<PeerWireRequest>(&buf) {
-            Ok(req) => handle_peer_wire_request(&paths, req).await,
-            Err(e) => PeerWireResponse::failure(RpcError::invalid_params(format!(
-                "invalid peer-rpc request: {e}"
-            ))),
-        }
-    };
-
-    let mut out = io::stdout().lock();
-    let encoded = serde_json::to_vec(&response)?;
-    out.write_all(&encoded)?;
-    out.write_all(b"\n")?;
-    out.flush()?;
-    Ok(())
-}
-
-async fn handle_peer_wire_request(paths: &SmPaths, req: PeerWireRequest) -> PeerWireResponse {
-    let local_identity = LocalMachineIdentity::load_optional(paths).ok().flatten();
-    match req {
-        PeerWireRequest::Sealed {
-            from_machine_id,
-            to_machine_id,
-            request_id,
-            e2ee_frame,
-        } => {
-            let Some(local) = local_identity else {
-                return PeerWireResponse::failure(RpcError::new(
-                    RpcErrorCode::NotInitialized,
-                    "peer local machine identity is not initialized",
-                ));
-            };
-            if validate_machine_id(&from_machine_id).is_err() || to_machine_id != local.machine_id {
-                return PeerWireResponse::failure(RpcError::sync_auth_failed(
-                    "sealed peer-rpc target machine mismatch",
-                ));
-            }
-            let cluster_key = match local.cluster_key_bytes() {
-                Ok(k) => k,
-                Err(e) => return PeerWireResponse::failure(RpcError::from_core(&e)),
-            };
-            let plaintext = match open_e2ee_frame(
-                &cluster_key,
-                &request_id,
-                &from_machine_id,
-                &local.machine_id,
-                false,
-                &e2ee_frame,
-            ) {
-                Ok(pt) => pt,
-                Err(_) => {
-                    return PeerWireResponse::failure(RpcError::sync_auth_failed(
-                        "peer-rpc E2EE authentication failed",
-                    ));
-                }
-            };
-            let inner_req: PeerWireRequest = match serde_json::from_slice(&plaintext) {
-                Ok(r) => r,
-                Err(e) => {
-                    return PeerWireResponse::failure(RpcError::invalid_params(format!(
-                        "invalid inner peer-rpc request: {e}"
-                    )));
-                }
-            };
-            if matches!(inner_req, PeerWireRequest::Sealed { .. }) {
-                return PeerWireResponse::failure(RpcError::invalid_params(
-                    "nested sealed peer-rpc envelopes are forbidden",
-                ));
-            }
-            let inner_resp =
-                handle_authenticated_peer_wire_request(paths, inner_req, Some(&local)).await;
-            let resp_bytes = match serde_json::to_vec(&inner_resp) {
-                Ok(b) => b,
-                Err(e) => {
-                    return PeerWireResponse::failure(RpcError::new(
-                        RpcErrorCode::Internal,
-                        format!("encode inner peer response: {e}"),
-                    ));
-                }
-            };
-            match seal_e2ee_frame(
-                &cluster_key,
-                &request_id,
-                &local.machine_id,
-                &from_machine_id,
-                true,
-                &resp_bytes,
-            ) {
-                Ok(sealed) => {
-                    PeerWireResponse::success(serde_json::json!({ "sealed_e2ee_frame": sealed }))
-                }
-                Err(e) => PeerWireResponse::failure(RpcError::from_core(&e)),
-            }
-        }
-        // `SyncExchange` is self-authenticated via `SMSYNC1\0` AEAD envelope.
-        PeerWireRequest::SyncExchange {
-            sealed_bundle_b64,
-            from_machine,
-        } => match handle_sync_exchange_local(paths, &sealed_bundle_b64, from_machine.as_deref()) {
-            Ok(res) => PeerWireResponse::success(serde_json::to_value(res).unwrap()),
-            Err(e) => PeerWireResponse::failure(e),
-        },
-        PeerWireRequest::PeerRpc {
-            method,
-            params,
-            from_machine,
-        } => {
-            // Always reject non-allowlisted privileged methods with `permission_denied` first.
-            if !is_peer_rpc_allowed(&method) {
-                let denied_method = format!("peer-rpc:{method}");
-                let mut ev = AuditEvent::new("agent", &denied_method)
-                    .with_result("permission_denied")
-                    .with_error_code("permission_denied");
-                if let Some(from) = from_machine {
-                    ev = ev.with_host(from);
-                }
-                let _ = audit_append(paths, &ev);
-                return PeerWireResponse::failure(RpcError::permission_denied(format!(
-                    "method '{method}' is not allowed over peer-rpc"
-                )));
-            }
-            // When local cluster identity exists, require cluster_key E2EE envelope authentication.
-            if local_identity.is_some() {
-                return PeerWireResponse::failure(RpcError::sync_auth_failed(
-                    "unauthenticated peer-rpc rejected; cluster_key E2EE envelope required",
-                ));
-            }
-            handle_authenticated_peer_wire_request(
-                paths,
-                PeerWireRequest::PeerRpc {
-                    method,
-                    params,
-                    from_machine,
-                },
-                None,
-            )
-            .await
-        }
-        other => {
-            if local_identity.is_some() {
-                return PeerWireResponse::failure(RpcError::sync_auth_failed(
-                    "unauthenticated transfer-stage peer-rpc rejected; cluster_key E2EE envelope required",
-                ));
-            }
-            handle_authenticated_peer_wire_request(paths, other, None).await
-        }
-    }
-}
-
-async fn handle_authenticated_peer_wire_request(
-    paths: &SmPaths,
-    req: PeerWireRequest,
-    local_identity: Option<&LocalMachineIdentity>,
-) -> PeerWireResponse {
-    match req {
-        PeerWireRequest::Sealed { .. } => {
-            PeerWireResponse::failure(RpcError::invalid_params("unexpected sealed frame"))
-        }
-        PeerWireRequest::PeerRpc {
-            method,
-            params,
-            from_machine,
-        } => {
-            if !is_peer_rpc_allowed(&method) {
-                let denied_method = format!("peer-rpc:{method}");
-                let mut ev = AuditEvent::new("agent", &denied_method)
-                    .with_result("permission_denied")
-                    .with_error_code("permission_denied");
-                if let Some(from) = from_machine {
-                    ev = ev.with_host(from);
-                }
-                let _ = audit_append(paths, &ev);
-                return PeerWireResponse::failure(RpcError::permission_denied(format!(
-                    "method '{method}' is not allowed over peer-rpc"
-                )));
-            }
-
-            let sanitized_params = match sanitize_forwarded_params(&method, params, local_identity)
-            {
-                Ok(p) => p,
-                Err(e) => return PeerWireResponse::failure(e),
-            };
-
-            if let Err(e) = crate::daemon::ensure_daemon_running(paths) {
-                return PeerWireResponse::failure(RpcError::exec_failed(format!(
-                    "peer daemon unavailable: {e}"
-                )));
-            }
-
-            let token = match auth_tokens::read_agent_token(paths) {
-                Ok(t) => t,
-                Err(e) => {
-                    return PeerWireResponse::failure(RpcError::exec_failed(format!(
-                        "read peer agent token: {e}"
-                    )));
-                }
-            };
-            let peer_fwd_token = match auth_tokens::read_peer_forward_token(paths) {
-                Ok(t) => t,
-                Err(e) => {
-                    return PeerWireResponse::failure(RpcError::exec_failed(format!(
-                        "read peer forward token: {e}"
-                    )));
-                }
-            };
-
-            let mut client = match RpcClient::connect_peer_forwarded(
-                &paths.socket_path(),
-                token.as_str(),
-                peer_fwd_token.as_str(),
-            )
-            .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    return PeerWireResponse::failure(RpcError::exec_failed(format!(
-                        "connect peer daemon: {e}"
-                    )));
-                }
-            };
-
-            match client.call_raw(&method, sanitized_params).await {
-                Ok(result) => PeerWireResponse::success(result),
-                Err(e) => {
-                    if let Some(rpc_err) = e.downcast_ref::<RpcError>() {
-                        PeerWireResponse::failure(rpc_err.clone())
-                    } else {
-                        PeerWireResponse::failure(RpcError::exec_failed(e.to_string()))
-                    }
-                }
-            }
-        }
-        PeerWireRequest::SyncExchange {
-            sealed_bundle_b64,
-            from_machine,
-        } => match handle_sync_exchange_local(paths, &sealed_bundle_b64, from_machine.as_deref()) {
-            Ok(res) => PeerWireResponse::success(serde_json::to_value(res).unwrap()),
-            Err(e) => PeerWireResponse::failure(e),
-        },
-        PeerWireRequest::TransferStagePrepare {
-            recursive,
-            file_name,
-        } => match handle_stage_prepare(paths, recursive, file_name.as_deref()) {
-            Ok(res) => PeerWireResponse::success(res),
-            Err(e) => PeerWireResponse::failure(e),
-        },
-        PeerWireRequest::TransferStagePutChunk {
-            stage_id,
-            file_name,
-            chunk_b64,
-            append,
-        } => match handle_stage_put_chunk(paths, &stage_id, &file_name, &chunk_b64, append) {
-            Ok(res) => PeerWireResponse::success(res),
-            Err(e) => PeerWireResponse::failure(e),
-        },
-        PeerWireRequest::TransferStageGetChunk {
-            stage_id,
-            file_name,
-            offset,
-            max_bytes,
-        } => match handle_stage_get_chunk(paths, &stage_id, &file_name, offset, max_bytes) {
-            Ok(res) => PeerWireResponse::success(res),
-            Err(e) => PeerWireResponse::failure(e),
-        },
-        PeerWireRequest::TransferStageCleanup { stage_id } => {
-            match handle_stage_cleanup(paths, &stage_id) {
-                Ok(res) => PeerWireResponse::success(res),
-                Err(e) => PeerWireResponse::failure(e),
-            }
-        }
-    }
-}
-
-// --- Initiator-side PeerClient ---
-
-fn resolve_profile_auth(
-    vault: &Vault,
-    auth: &ProfileAuth,
-) -> Result<(SshAuthMaterial, SecretText), RpcError> {
-    if !vault.is_unlocked() {
-        return Err(RpcError::locked());
-    }
-    let (secret_name, is_key) = match auth {
-        ProfileAuth::Password { secret } => (secret.as_str(), false),
-        ProfileAuth::PrivateKey { secret } => (secret.as_str(), true),
-    };
-    let payload = vault
-        .get(secret_name)
-        .map_err(|e| RpcError::from_core(&e))?;
-    let val = SecretText::from(payload.value());
-    let material = if is_key {
-        SshAuthMaterial::PrivateKey { pem: val.clone() }
-    } else {
-        SshAuthMaterial::Password(val.clone())
-    };
-    Ok((material, val))
-}
-
-fn require_ssh_endpoint(machine: &MachineRecord) -> Result<&MachineSshEndpoint, RpcError> {
-    machine.ssh.as_ref().ok_or_else(|| {
-        RpcError::peer_unreachable(format!(
-            "managed machine '{}' has no SSH endpoint configured",
-            machine.name
-        ))
-    })
-}
-
-/// Send a single [`PeerWireRequest`] to a managed peer over SSH (`<remote_sm_bin> peer-rpc`)
-/// and parse its [`PeerWireResponse`].
-pub async fn send_peer_wire_request(
-    paths: &SmPaths,
-    vault: &Vault,
-    machine: &MachineRecord,
-    request: &PeerWireRequest,
-    timeout_ms: u64,
-) -> Result<serde_json::Value, RpcError> {
-    let endpoint = require_ssh_endpoint(machine)?;
-    endpoint.validate().map_err(|e| RpcError::from_core(&e))?;
-    let environment = resolve_ssh_environment(paths)?;
-    let remote_bin = endpoint
-        .remote_sm_bin
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("sm")
-        .to_string();
-    let command = vec![remote_bin, "peer-rpc".to_string()];
-
-    // When local cluster identity is initialized, authenticate & encrypt all non-SyncExchange
-    // peer wire frames end-to-end with `cluster_key` (`SME2EE1\0`).
-    let sealed_ctx: Option<(Zeroizing<[u8; 32]>, String, String)> = if !matches!(
-        request,
-        PeerWireRequest::SyncExchange { .. } | PeerWireRequest::Sealed { .. }
-    ) {
-        if let Some(local) =
-            LocalMachineIdentity::load_optional(paths).map_err(|e| RpcError::from_core(&e))?
-        {
-            let ck = local
-                .cluster_key_bytes()
-                .map_err(|e| RpcError::from_core(&e))?;
-            let req_id = new_hub_request_id();
-            Some((ck, local.machine_id.clone(), req_id))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let stdin_bytes = if let Some((ref ck, ref from_id, ref req_id)) = sealed_ctx {
-        let inner = Zeroizing::new(serde_json::to_vec(request).map_err(|e| {
-            RpcError::new(RpcErrorCode::Internal, format!("encode peer request: {e}"))
-        })?);
-        let frame = seal_e2ee_frame(ck, req_id, from_id, &machine.machine_id, false, &inner)
-            .map_err(|e| RpcError::from_core(&e))?;
-        let envelope = PeerWireRequest::Sealed {
-            from_machine_id: from_id.clone(),
-            to_machine_id: machine.machine_id.clone(),
-            request_id: req_id.clone(),
-            e2ee_frame: frame,
-        };
-        serde_json::to_vec(&envelope).map_err(|e| {
-            RpcError::new(
-                RpcErrorCode::Internal,
-                format!("encode sealed peer request: {e}"),
-            )
-        })?
-    } else {
-        serde_json::to_vec(request).map_err(|e| {
-            RpcError::new(RpcErrorCode::Internal, format!("encode peer request: {e}"))
-        })?
-    };
-
-    let (stdout_bytes, stderr_bytes, exit_code, timed_out, secret_values) = if let Some(auth) =
-        &endpoint.auth
-    {
-        let mut secret_values = Vec::new();
-        let mut jump_hops = Vec::with_capacity(endpoint.jumps.len());
-        for j in &endpoint.jumps {
-            let (mat, sec) = resolve_profile_auth(vault, &j.auth)?;
-            secret_values.push(sec);
-            jump_hops.push(SshHop {
-                host: j.host.clone(),
-                port: j.port,
-                user: j.user.clone(),
-                auth: mat,
-            });
-        }
-        let (target_mat, target_sec) = resolve_profile_auth(vault, auth)?;
-        secret_values.push(target_sec);
-        let target_hop = SshHop {
-            host: endpoint.host.clone(),
-            port: endpoint.port,
-            user: endpoint.user.clone(),
-            auth: target_mat,
-        };
-        let output = run_ssh(SshSpec {
-            target: target_hop,
-            jumps: jump_hops,
-            command,
-            stdin: Some(stdin_bytes),
-            timeout_ms,
-            max_output_bytes: MAX_PEER_FRAME_BYTES,
-            environment,
-            strict_host_key_checking: "accept-new".to_string(),
-        })
-        .await
-        .map_err(|e| {
-            let (clean_err, _) = redact_str(&e.to_string(), &secret_values);
-            RpcError::peer_unreachable(format!(
-                "failed to reach peer '{}' over SSH: {clean_err}",
-                machine.name
-            ))
-        })?;
-        (
-            output.stdout,
-            output.stderr,
-            output.exit_code,
-            output.timed_out,
-            secret_values,
-        )
-    } else {
-        if !endpoint.jumps.is_empty() {
-            return Err(RpcError::invalid_params(format!(
-                "peer '{}' configures SSH jumps without target auth; set ssh.auth on the machine record",
-                machine.name
-            )));
-        }
-        let output = run_ssh_default_auth(
-            &environment,
-            endpoint,
-            &command,
-            &stdin_bytes,
-            timeout_ms,
-            MAX_PEER_FRAME_BYTES,
-        )
-        .await
-        .map_err(|e| {
-            RpcError::peer_unreachable(format!(
-                "failed to reach peer '{}' over SSH: {e}",
-                machine.name
-            ))
-        })?;
-        (
-            output.stdout,
-            output.stderr,
-            output.exit_code,
-            output.timed_out,
-            Vec::new(),
-        )
-    };
-
-    let (stderr_redacted, _) = redact_bytes(&stderr_bytes, &secret_values);
-    let (stdout_redacted, _) = redact_bytes(&stdout_bytes, &secret_values);
-    drop(secret_values);
-
-    if timed_out {
-        return Err(RpcError::peer_unreachable(format!(
-            "peer '{}' timed out after {timeout_ms}ms",
-            machine.name
-        )));
-    }
-
-    // Even if ssh exited non-zero, check whether peer-rpc wrote a structured PeerWireResponse first.
-    let stdout_str = String::from_utf8_lossy(&stdout_bytes);
-    let trimmed = stdout_str.trim();
-    if let Ok(wire_resp) = serde_json::from_str::<PeerWireResponse>(trimmed) {
-        if let Some((ck, from_id, req_id)) = sealed_ctx {
-            if !wire_resp.ok {
-                return Err(wire_resp.error.unwrap_or_else(|| {
-                    RpcError::exec_failed(format!(
-                        "peer '{}' returned error without details",
-                        machine.name
-                    ))
-                }));
-            }
-            let frame = wire_resp
-                .result
-                .as_ref()
-                .and_then(|v| v.get("sealed_e2ee_frame"))
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    RpcError::sync_auth_failed(format!(
-                        "peer '{}' returned unauthenticated response to sealed request",
-                        machine.name
-                    ))
-                })?;
-            let inner_bytes =
-                open_e2ee_frame(&ck, &req_id, &machine.machine_id, &from_id, true, frame).map_err(
-                    |_| {
-                        RpcError::sync_auth_failed(format!(
-                            "peer '{}' response E2EE verification failed",
-                            machine.name
-                        ))
-                    },
-                )?;
-            let inner_resp: PeerWireResponse =
-                serde_json::from_slice(&inner_bytes).map_err(|e| {
-                    RpcError::new(
-                        RpcErrorCode::Internal,
-                        format!("invalid inner peer response from '{}': {e}", machine.name),
-                    )
-                })?;
-            if inner_resp.ok {
-                return inner_resp.result.ok_or_else(|| {
-                    RpcError::new(
-                        RpcErrorCode::Internal,
-                        format!("peer '{}' returned empty result", machine.name),
-                    )
-                });
-            }
-            return Err(inner_resp.error.unwrap_or_else(|| {
-                RpcError::exec_failed(format!(
-                    "peer '{}' returned error without details",
-                    machine.name
-                ))
-            }));
-        }
-
-        if wire_resp.ok {
-            return wire_resp.result.ok_or_else(|| {
-                RpcError::new(
-                    RpcErrorCode::Internal,
-                    format!("peer '{}' returned empty result", machine.name),
-                )
-            });
-        }
-        return Err(wire_resp.error.unwrap_or_else(|| {
-            RpcError::exec_failed(format!(
-                "peer '{}' returned error without details",
-                machine.name
-            ))
-        }));
-    }
-
-    let safe_stdout_snippet: String = stdout_redacted
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control() || *c == ' ')
-        .take(256)
-        .collect();
-    let detail = if !stderr_redacted.trim().is_empty() {
-        stderr_redacted.trim().chars().take(512).collect()
-    } else if !safe_stdout_snippet.is_empty() {
-        format!("non-JSON peer output (exit_code={exit_code:?}): {safe_stdout_snippet}")
-    } else {
-        format!("exit_code={exit_code:?}")
-    };
-    Err(RpcError::peer_unreachable(format!(
-        "peer '{}' SSH bridge failed: {detail}",
-        machine.name
-    )))
-}
+// --- Initiator-side Hub PeerClient ---
 
 /// Resolve Hub client URL, authenticated token from unlocked vault, and local cluster identity.
 ///
@@ -1428,12 +853,7 @@ pub async fn send_peer_wire_request_via_hub(
     }
 }
 
-/// Smart dual-channel peer wire transport:
-/// 1. If `machine` has an SSH endpoint, try direct SSH first. If direct SSH fails with
-///    `peer_unreachable` and both local `sync.json` (`hub.enabled`) and `machine.hub_enabled`
-///    are true, automatically fall back to the E2EE Hub tunnel.
-/// 2. If `machine` has no SSH endpoint (private NAT machine), route directly over the
-///    E2EE Hub tunnel when `machine.hub_enabled` and local `hub.enabled` are true.
+/// Peer wire transport router (currently Hub E2EE tunnel; stage 4 will add LAN TCP priority).
 pub async fn send_peer_wire_request_auto(
     paths: &SmPaths,
     vault: &Vault,
@@ -1441,44 +861,9 @@ pub async fn send_peer_wire_request_auto(
     request: &PeerWireRequest,
     timeout_ms: u64,
 ) -> Result<(serde_json::Value, PeerTransportUsed), RpcError> {
-    if machine.ssh.is_some() {
-        match send_peer_wire_request(paths, vault, machine, request, timeout_ms).await {
-            Ok(v) => return Ok((v, PeerTransportUsed::DirectSsh)),
-            Err(ssh_err) => {
-                let can_fallback_hub = ssh_err.code == RpcErrorCode::PeerUnreachable
-                    && machine.hub_enabled
-                    && SyncConfig::load(paths)
-                        .map(|cfg| cfg.hub.enabled)
-                        .unwrap_or(false);
-                if !can_fallback_hub {
-                    return Err(ssh_err);
-                }
-                tracing::debug!(
-                    peer = %machine.name,
-                    "direct SSH unreachable, falling back to Hub E2EE tunnel: {}",
-                    ssh_err.message
-                );
-                match send_peer_wire_request_via_hub(paths, vault, machine, request, timeout_ms)
-                    .await
-                {
-                    Ok(v) => return Ok((v, PeerTransportUsed::HubTunnel)),
-                    Err(hub_err) => {
-                        if hub_err.code != RpcErrorCode::PeerUnreachable {
-                            return Err(hub_err);
-                        }
-                        return Err(RpcError::peer_unreachable(format!(
-                            "peer '{}' unreachable via direct SSH ({}) and Hub tunnel ({})",
-                            machine.name, ssh_err.message, hub_err.message
-                        )));
-                    }
-                }
-            }
-        }
-    }
-
     if !machine.hub_enabled {
         return Err(RpcError::peer_unreachable(format!(
-            "managed machine '{}' has no SSH endpoint configured and hub_enabled is false",
+            "managed machine '{}' has hub_enabled=false (LAN peer transport not yet enabled)",
             machine.name
         )));
     }
@@ -1486,7 +871,7 @@ pub async fn send_peer_wire_request_auto(
     Ok((val, PeerTransportUsed::HubTunnel))
 }
 
-/// Forward an allowlisted RPC call to a managed peer using automatic Direct SSH / Hub E2EE routing.
+/// Forward an allowlisted RPC call to a managed peer using automatic peer routing.
 pub async fn call_remote_rpc_auto(
     paths: &SmPaths,
     vault: &Vault,
@@ -1528,16 +913,13 @@ pub async fn call_remote_rpc_with_transport(
         from_machine,
     };
     match transport {
-        PeerTransportUsed::DirectSsh => {
-            send_peer_wire_request(paths, vault, machine, &req, timeout_ms).await
-        }
         PeerTransportUsed::HubTunnel => {
             send_peer_wire_request_via_hub(paths, vault, machine, &req, timeout_ms).await
         }
     }
 }
 
-/// Allocate a private staging path on a managed peer via automatic Direct SSH / Hub routing.
+/// Allocate a private staging path on a managed peer via automatic peer routing.
 pub async fn prepare_remote_stage_auto(
     paths: &SmPaths,
     vault: &Vault,
@@ -1576,9 +958,6 @@ pub async fn cleanup_remote_stage_with_transport(
         stage_id: stage_id.to_string(),
     };
     match transport {
-        PeerTransportUsed::DirectSsh => {
-            let _ = send_peer_wire_request(paths, vault, machine, &req, 15_000).await?;
-        }
         PeerTransportUsed::HubTunnel => {
             let _ = send_peer_wire_request_via_hub(paths, vault, machine, &req, 15_000).await?;
         }
@@ -1728,422 +1107,6 @@ pub async fn download_stage_file_via_hub(
 
     let digest = sha256_hex(&out);
     Ok((out.len() as u64, digest))
-}
-
-/// Forward an allowlisted RPC call to a managed peer over SSH (`sm peer-rpc`).
-#[allow(dead_code)]
-pub async fn call_remote_rpc(
-    paths: &SmPaths,
-    vault: &Vault,
-    machine: &MachineRecord,
-    method: &str,
-    params: serde_json::Value,
-    timeout_ms: u64,
-) -> Result<serde_json::Value, RpcError> {
-    let from_machine = LocalMachineIdentity::load_optional(paths)
-        .ok()
-        .flatten()
-        .map(|id| id.machine_id.clone());
-    let req = PeerWireRequest::PeerRpc {
-        method: method.to_string(),
-        params,
-        from_machine,
-    };
-    send_peer_wire_request(paths, vault, machine, &req, timeout_ms).await
-}
-
-/// Allocate a private staging path on a managed peer for `via_machine` `use.transfer`.
-#[allow(dead_code)]
-pub async fn prepare_remote_stage(
-    paths: &SmPaths,
-    vault: &Vault,
-    machine: &MachineRecord,
-    recursive: bool,
-    file_name: Option<String>,
-    timeout_ms: u64,
-) -> Result<TransferStageInfo, RpcError> {
-    let req = PeerWireRequest::TransferStagePrepare {
-        recursive,
-        file_name,
-    };
-    let val = send_peer_wire_request(paths, vault, machine, &req, timeout_ms).await?;
-    serde_json::from_value(val).map_err(|e| {
-        RpcError::new(
-            RpcErrorCode::Internal,
-            format!(
-                "invalid transfer stage response from '{}': {e}",
-                machine.name
-            ),
-        )
-    })
-}
-
-/// Clean up a staging directory on a managed peer (best-effort; errors are returned to caller).
-#[allow(dead_code)]
-pub async fn cleanup_remote_stage(
-    paths: &SmPaths,
-    vault: &Vault,
-    machine: &MachineRecord,
-    stage_id: &str,
-) -> Result<(), RpcError> {
-    let req = PeerWireRequest::TransferStageCleanup {
-        stage_id: stage_id.to_string(),
-    };
-    let _ = send_peer_wire_request(paths, vault, machine, &req, 15_000).await?;
-    Ok(())
-}
-
-/// Execute SCP directly between this local host and a managed peer's SSH endpoint.
-#[allow(clippy::too_many_arguments)]
-pub async fn scp_with_machine(
-    paths: &SmPaths,
-    vault: &Vault,
-    machine: &MachineRecord,
-    direction: ScpDirection,
-    local_path: &Path,
-    remote_path: &str,
-    recursive: bool,
-    timeout_ms: u64,
-) -> Result<(ScpOutput, String, bool), RpcError> {
-    let endpoint = require_ssh_endpoint(machine)?;
-    let environment = resolve_ssh_environment(paths)?;
-    let tmp_dir = environment.temp_dir().to_path_buf();
-
-    let (output, secret_values) = if let Some(auth) = &endpoint.auth {
-        let mut secret_values = Vec::new();
-        let mut jump_hops = Vec::with_capacity(endpoint.jumps.len());
-        for j in &endpoint.jumps {
-            let (mat, sec) = resolve_profile_auth(vault, &j.auth)?;
-            secret_values.push(sec);
-            jump_hops.push(SshHop {
-                host: j.host.clone(),
-                port: j.port,
-                user: j.user.clone(),
-                auth: mat,
-            });
-        }
-        let (target_mat, target_sec) = resolve_profile_auth(vault, auth)?;
-        secret_values.push(target_sec);
-        let target_hop = SshHop {
-            host: endpoint.host.clone(),
-            port: endpoint.port,
-            user: endpoint.user.clone(),
-            auth: target_mat,
-        };
-        let out = run_scp(ScpSpec {
-            target: target_hop,
-            jumps: jump_hops,
-            direction,
-            local_path: local_path.to_path_buf(),
-            remote_path: remote_path.to_string(),
-            recursive,
-            timeout_ms,
-            environment,
-            strict_host_key_checking: "accept-new".to_string(),
-        })
-        .await
-        .map_err(|e| {
-            RpcError::peer_unreachable(format!(
-                "scp relay with peer '{}' failed: {e}",
-                machine.name
-            ))
-        })?;
-        (out, secret_values)
-    } else {
-        if !endpoint.jumps.is_empty() {
-            return Err(RpcError::invalid_params(format!(
-                "peer '{}' configures SSH jumps without target auth; set ssh.auth on the machine record",
-                machine.name
-            )));
-        }
-        let out = run_scp_default_auth(
-            &environment,
-            endpoint,
-            direction,
-            local_path,
-            remote_path,
-            recursive,
-            timeout_ms,
-        )
-        .await
-        .map_err(|e| {
-            RpcError::peer_unreachable(format!(
-                "scp relay with peer '{}' failed: {e}",
-                machine.name
-            ))
-        })?;
-        (out, Vec::new())
-    };
-
-    let (stderr_s, r1) = redact_bytes(&output.stderr, &secret_values);
-    let (stderr_clean, r2) = sm_actions::redact_str(&stderr_s, &[tmp_dir.display().to_string()]);
-    drop(secret_values);
-    Ok((output, stderr_clean, r1 || r2))
-}
-
-/// Perform a single-round bidirectional ciphertext sync with a managed peer over SSH.
-pub async fn sync_with_peer_direct(
-    paths: &SmPaths,
-    vault: &Vault,
-    local_identity: &LocalMachineIdentity,
-    peer: &MachineRecord,
-    audit_actor: &str,
-) -> SyncPeerReport {
-    match sync_with_peer_direct_inner(paths, vault, local_identity, peer).await {
-        Ok((local_merged, remote_merged)) => {
-            let _ = audit_append(
-                paths,
-                &AuditEvent::new(audit_actor, "sync.run")
-                    .with_host(&peer.name)
-                    .with_result("ok"),
-            );
-            SyncPeerReport {
-                backend: "direct".to_string(),
-                target: peer.name.clone(),
-                ok: true,
-                error: None,
-                local_merged: Some(local_merged),
-                remote_merged: Some(remote_merged),
-                pulled_peers: Some(1),
-                pushed: Some(true),
-                bytes_pushed: None,
-                pruned_bundles: Vec::new(),
-            }
-        }
-        Err(err) => {
-            let _ = audit_append(
-                paths,
-                &AuditEvent::new(audit_actor, "sync.run")
-                    .with_host(&peer.name)
-                    .with_result("error")
-                    .with_error_code(err.code.as_str()),
-            );
-            SyncPeerReport {
-                backend: "direct".to_string(),
-                target: peer.name.clone(),
-                ok: false,
-                error: Some(err.to_string()),
-                local_merged: None,
-                remote_merged: None,
-                pulled_peers: None,
-                pushed: Some(false),
-                bytes_pushed: None,
-                pruned_bundles: Vec::new(),
-            }
-        }
-    }
-}
-
-async fn sync_with_peer_direct_inner(
-    paths: &SmPaths,
-    vault: &Vault,
-    local_identity: &LocalMachineIdentity,
-    peer: &MachineRecord,
-) -> Result<(SyncMergeSummary, SyncMergeSummary), RpcError> {
-    let cluster_key = local_identity
-        .cluster_key_bytes()
-        .map_err(|e| RpcError::from_core(&e))?;
-    let local_bundle = export_sync_bundle(paths).map_err(|e| RpcError::from_core(&e))?;
-    let sealed_local =
-        seal_sync_bundle(&local_bundle, &cluster_key).map_err(|e| RpcError::from_core(&e))?;
-    let req = PeerWireRequest::SyncExchange {
-        sealed_bundle_b64: base64_encode(&sealed_local),
-        from_machine: Some(local_identity.machine_id.clone()),
-    };
-
-    let val = send_peer_wire_request(paths, vault, peer, &req, DEFAULT_PEER_TIMEOUT_MS).await?;
-    let resp: SyncExchangeResult = serde_json::from_value(val).map_err(|e| {
-        RpcError::new(
-            RpcErrorCode::Internal,
-            format!("invalid sync_exchange response from '{}': {e}", peer.name),
-        )
-    })?;
-
-    let remote_sealed = base64_decode(&resp.sealed_bundle_b64).map_err(|msg| {
-        RpcError::sync_auth_failed(format!("invalid sync response base64: {msg}"))
-    })?;
-    let remote_bundle = open_sync_bundle(&remote_sealed, &cluster_key).map_err(|e| match e {
-        sm_core::Error::Crypto(msg) => {
-            RpcError::sync_auth_failed(format!("remote sync bundle auth failed: {msg}"))
-        }
-        sm_core::Error::InvalidInput(msg) => {
-            RpcError::sync_auth_failed(format!("invalid remote sync bundle: {msg}"))
-        }
-        other => RpcError::from_core(&other),
-    })?;
-
-    let local_merged =
-        merge_sync_bundle(paths, &remote_bundle).map_err(|e| RpcError::from_core(&e))?;
-    Ok((local_merged, resp.remote_merged))
-}
-
-// --- System default SSH/SCP fallback (when MachineSshEndpoint.auth is None) ---
-
-async fn run_ssh_default_auth(
-    environment: &PlatformOpenSshEnvironment,
-    endpoint: &MachineSshEndpoint,
-    command: &[String],
-    stdin_bytes: &[u8],
-    timeout_ms: u64,
-    max_output_bytes: usize,
-) -> anyhow::Result<sm_actions::RunOutput> {
-    endpoint
-        .validate()
-        .map_err(|e| anyhow::anyhow!("invalid machine ssh endpoint: {e}"))?;
-    let mut cmd = Command::new(environment.ssh_program());
-    cmd.arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new")
-        .arg("-o")
-        .arg(format!(
-            "UserKnownHostsFile={}",
-            environment.known_hosts().display()
-        ))
-        .arg("-o")
-        .arg("ConnectTimeout=15")
-        .arg("-p")
-        .arg(endpoint.port.to_string())
-        .arg("--")
-        .arg(format!("{}@{}", endpoint.user, endpoint.host))
-        .arg(render_remote_command(command))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let bytes = stdin_bytes.to_vec();
-        tokio::spawn(async move {
-            let _ = stdin.write_all(&bytes).await;
-            let _ = stdin.shutdown().await;
-        });
-    }
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let out_task = tokio::spawn(async move { read_capped(stdout_pipe, max_output_bytes).await });
-    let err_task = tokio::spawn(async move { read_capped(stderr_pipe, 1024 * 1024).await });
-
-    let (exit_code, timed_out) =
-        match timeout(Duration::from_millis(timeout_ms), child.wait()).await {
-            Ok(Ok(status)) => (status.code(), false),
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                (None, true)
-            }
-        };
-
-    let stdout = out_task.await.unwrap_or_default();
-    let stderr = err_task.await.unwrap_or_default();
-    Ok(sm_actions::RunOutput {
-        exit_code,
-        stdout,
-        stderr,
-        timed_out,
-    })
-}
-
-fn safe_local_scp_arg(path: &Path) -> String {
-    let s = path.display().to_string();
-    if s.starts_with('-') {
-        format!("./{s}")
-    } else {
-        s
-    }
-}
-
-async fn run_scp_default_auth(
-    environment: &PlatformOpenSshEnvironment,
-    endpoint: &MachineSshEndpoint,
-    direction: ScpDirection,
-    local_path: &Path,
-    remote_path: &str,
-    recursive: bool,
-    timeout_ms: u64,
-) -> anyhow::Result<ScpOutput> {
-    endpoint
-        .validate()
-        .map_err(|e| anyhow::anyhow!("invalid machine ssh endpoint: {e}"))?;
-    if remote_path.trim().is_empty() || remote_path.chars().any(|c| c.is_control()) {
-        anyhow::bail!("remote_path must be non-empty without control characters");
-    }
-    let mut cmd = Command::new(environment.scp_program());
-    cmd.arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new")
-        .arg("-o")
-        .arg(format!(
-            "UserKnownHostsFile={}",
-            environment.known_hosts().display()
-        ))
-        .arg("-o")
-        .arg("ConnectTimeout=15")
-        .arg("-P")
-        .arg(endpoint.port.to_string());
-    if recursive {
-        cmd.arg("-r");
-    }
-    cmd.arg("--");
-    let local_spec = safe_local_scp_arg(local_path);
-    let remote_spec = format!("{}@{}:{}", endpoint.user, endpoint.host, remote_path);
-    match direction {
-        ScpDirection::Put => {
-            cmd.arg(local_spec).arg(remote_spec);
-        }
-        ScpDirection::Get => {
-            cmd.arg(remote_spec).arg(local_spec);
-        }
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let mut child = cmd.spawn()?;
-    let stderr_pipe = child.stderr.take();
-    let err_task = tokio::spawn(async move { read_capped(stderr_pipe, 1024 * 1024).await });
-
-    let (exit_code, timed_out) =
-        match timeout(Duration::from_millis(timeout_ms), child.wait()).await {
-            Ok(Ok(status)) => (status.code(), false),
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                (None, true)
-            }
-        };
-    let stderr = err_task.await.unwrap_or_default();
-    Ok(ScpOutput {
-        exit_code,
-        stderr,
-        timed_out,
-    })
-}
-
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut pipe: Option<R>, cap: usize) -> Vec<u8> {
-    let Some(mut r) = pipe.take() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match r.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if out.len() < cap {
-                    let take = n.min(cap - out.len());
-                    out.extend_from_slice(&buf[..take]);
-                }
-            }
-        }
-    }
-    out
 }
 
 // --- Zero-dependency RFC 4648 standard Base64 encode/decode ---
@@ -2333,7 +1296,7 @@ mod tests {
         vault_c.init("pass-c").unwrap();
 
         let id_a = LocalMachineIdentity::init_cluster(&paths_a, "node-a").unwrap();
-        let rec_a = id_a.to_machine_record(None, None, false).unwrap();
+        let rec_a = id_a.to_machine_record(None, false).unwrap();
         sm_core::MachineStore::new(paths_a.clone())
             .upsert(rec_a)
             .unwrap();

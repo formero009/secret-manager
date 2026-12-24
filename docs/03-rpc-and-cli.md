@@ -32,10 +32,10 @@ MCP adapter ┘         │
 |------|-------|-------|
 | `session.unlock` / `lock` / `status` | ✅ | status 有限 / unlock 否 |
 | `secret.list` / `secret.describe` | ✅ | ✅ |
-| `secret.get` | ✅ | ❌ |
-| `secret.set` / `secret.delete` | ✅ | ❌ |
+| `secret.get` | ⚠️ 废除 daemon 免密 RPC（人工仅物理 TTY + Hub 根密码单次交互核验） | ❌ |
+| `secret.set` / `secret.delete` | ✅（支持 `--ttl`、`--local`） | ❌ |
 | `profile.list` / `get` / `set` / `delete` | ✅ | list/get(meta) ✅；改 ❌ |
-| `use.run` | ✅ | ✅（更严策略） |
+| `use.run` | ✅（默认禁任意解释器/环境转储，受 `policy.sig` 保护） | ✅（更严策略，受 `policy.sig` 保护） |
 | `use.ssh` | ✅ | ✅ |
 | `use.transfer` | ✅ | ✅（可更严：大小/路径） |
 | `use.http` | ✅ | ✅ |
@@ -221,35 +221,35 @@ sm init [--password-stdin]
 sm unlock [--password-stdin] | lock | status [--json]
 sm passwd [--password-stdin]
 
-sm secret set <name> -k password|private-key|token|blob [-d <text>]   # 顶层快捷: sm set
-sm secret get <name>                                                   # 顶层快捷: sm get
-sm secret list|ls [--json]                                             # 顶层快捷: sm list / sm ls
-sm secret describe|info <name> [--json]                                # 顶层快捷: sm describe
-sm secret rm|remove|delete [-y|--yes] <name>                           # 顶层快捷: sm rm
+sm secret set <name> -k password|private-key|token|blob [-d <text>] [--ttl <duration>] [--local]   # 顶层快捷: sm set
+sm secret get <name>                                                                                 # 仅真实物理 TTY + Hub 根密码单次交互核验（顶层快捷: sm get）
+sm secret list|ls [--json]                                                                           # 顶层快捷: sm list / sm ls
+sm secret describe|info <name> [--json]                                                              # 顶层快捷: sm describe
+sm secret rm|remove|delete [-y|--yes] <name>                                                         # 顶层快捷: sm rm
 
-sm profile list|ls|show|set|clone|rm   # SSH / config profiles（-a/-f/-d/--via）
+sm profile list|ls|show|set|clone|rm   # 外部 SSH / config profiles（-a/-f/-d/--via）
 sm run -w <name>[=ENV] [-t <duration>] [-C <cwd>] -- <cmd>...
-sm ssh <profile|--host ...> [-t <duration>] [--via <machine>] -- <remote command...>
-sm transfer put [-r] [-p <profile>] [-t <duration>] [--via <machine>] <local> <remote>
-sm transfer get [-r] [-p <profile>] [-t <duration>] [--via <machine>] <remote> <local>
+sm ssh <profile|machine|--host ...> [-t <duration>] [--via <machine>] -- <remote command...>
+sm transfer put [-r] [-p <profile>] [-t <duration>] [--via <machine>] <local> <remote|machine:path>
+sm transfer get [-r] [-p <profile>] [-t <duration>] [--via <machine>] <remote|machine:path> <local>
 sm http <url> [-X <method>] [-H "Name: Value"] [-d <body>|--data-stdin] [-t <duration>] [-p <profile>] [--via <machine>]
 
 sm workspace add <path> [-n <alias>] [-m readonly|workspace-dev|full] [-d <text>] [-f]
 sm workspace list|ls|show|rm
 
 sm machine init <name> [--hub] [-d <text>] [--cluster-key-out <file>]
+sm machine invite                                                      # 生成一次性配对码（免传文件入群）
+sm machine join <name> --code <code> [--hub] [-d <text>]               # 配对码免传文件入群（首选）
 sm machine export <package.smpkg> [-k <mig-key-file>] [--include-audit]
 sm machine join <name> [package.smpkg] [-k <mig-key-file>] [--cluster-key-file <file>] [--hub]
-sm machine set <name> [--hub|--no-hub] [--host ...] [-d <text>]
+sm machine set <name> [--hub|--no-hub] [-d <text>]
 sm machine list|ls|show|rm|keygen|export-key
 
 sm sync [-p <peer>] [--json]
 sm sync status [--json]
 sm sync config [show] [--json]
 sm sync config auto <on|off>
-sm sync config direct [--enable|--disable] [--peers <csv>|--all-peers]
-sm sync config git [--enable|--disable] [--repo <path>] [--remote <url>] [--branch <branch>]
-sm sync config s3 [--enable|--disable] [--endpoint <url>] [--region <r>] [--bucket <b>] [--prefix <p>] [--access-key-secret <ref>] [--secret-key-secret <ref>] [--path-style|--virtual-hosted-style]
+sm sync config lan <on|off>
 sm sync config hub [--enable|--disable] [--url <url>] [--token-secret <ref>]
 
 sm hub keygen <token-file>
@@ -265,7 +265,7 @@ sm audit [-n <limit>] [--json]
 sm completions <bash|zsh|fish|powershell>
 ```
 
-> 说明：CLI 层统一 `kebab-case`（如 `private-key`）与人性化时长（`-t 30s`/`2m`）；底层 Vault 磁盘存储与 JSON-RPC / MCP 协议字段仍保持 `snake_case`（如 `"private_key"`、`"timeout_ms"`）不变。
+> 说明：CLI 层统一 `kebab-case`（如 `private-key`）与人性化时长（`-t 30s`/`2m`）；底层 Vault 磁盘存储与 JSON-RPC / MCP 协议字段仍保持 `snake_case`（如 `"private_key"`、`"timeout_ms"`）不变。已移除受控机器间的 `git` / `s3` / `direct SSH`（`sm peer-rpc`）同步与传输路径，统一使用 **LAN 加密自动发现直连（优先） + `sm hub`（异地穿透与离线盲存兜底）**；daemon 不再提供免密 `secret.get` RPC，人工查看明文必须经真实物理 TTY + Hub 根密码单次交互核验。
 
 Agent **不提供** `sm get` 的 RPC 等价物；CLI 若检测为 agent 环境亦应拒绝。
 

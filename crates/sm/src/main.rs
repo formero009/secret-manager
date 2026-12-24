@@ -20,8 +20,8 @@ use sm_core::platform::private_fs;
 use sm_core::{
     audit_tail, convert_legacy_v1, decode_cluster_key, export_join_package, export_package,
     generate_cluster_key, import_join_package, import_package, Error, ExportOptions, HubAuthToken,
-    JumpHop, LocalMachineIdentity, MachineSshEndpoint, MachineStore, Profile, ProfileAuth,
-    SecretKind, SmPaths, SyncConfig, Vault, WorkspaceMode, WorkspaceStore,
+    JumpHop, LocalMachineIdentity, MachineStore, Profile, ProfileAuth, SecretKind, SmPaths,
+    SyncConfig, Vault, WorkspaceMode, WorkspaceStore,
 };
 use sm_rpc::{
     HubOnlineResult, MachineDeleteParams, MachineInitParams, MachineInitResult, MachineListResult,
@@ -220,9 +220,6 @@ enum Commands {
         #[command(subcommand)]
         cmd: HubCmd,
     },
-    /// Internal SSH peer-rpc bridge (invoked by remote peers over SSH)
-    #[command(name = "peer-rpc", hide = true)]
-    PeerRpc,
     /// Daemon lifecycle
     Daemon {
         #[command(subcommand)]
@@ -587,22 +584,6 @@ enum MachineCmd {
     Init {
         /// Human-friendly name for this machine
         name: String,
-        /// Optional reachable SSH host for peers to contact this machine
-        #[arg(long)]
-        host: Option<String>,
-        #[arg(long, default_value_t = 22)]
-        port: u16,
-        #[arg(long)]
-        user: Option<String>,
-        /// password | private-key
-        #[arg(long, value_enum)]
-        auth_type: Option<AuthTypeArg>,
-        #[arg(long)]
-        secret: Option<String>,
-        #[arg(long = "jump")]
-        jumps: Vec<String>,
-        #[arg(long)]
-        remote_sm_bin: Option<String>,
         /// Enable zero-trust Hub connectivity on this machine
         #[arg(long)]
         hub: bool,
@@ -638,21 +619,6 @@ enum MachineCmd {
         /// Private 0600 file containing the shared cluster key (manual split-key join)
         #[arg(long)]
         cluster_key_file: Option<PathBuf>,
-        #[arg(long)]
-        host: Option<String>,
-        #[arg(long, default_value_t = 22)]
-        port: u16,
-        #[arg(long)]
-        user: Option<String>,
-        /// password | private-key
-        #[arg(long, value_enum)]
-        auth_type: Option<AuthTypeArg>,
-        #[arg(long)]
-        secret: Option<String>,
-        #[arg(long = "jump")]
-        jumps: Vec<String>,
-        #[arg(long)]
-        remote_sm_bin: Option<String>,
         /// Enable zero-trust Hub connectivity on this machine
         #[arg(long)]
         hub: bool,
@@ -670,24 +636,6 @@ enum MachineCmd {
         machine_id: Option<String>,
         #[arg(long)]
         platform: Option<String>,
-        #[arg(long)]
-        host: Option<String>,
-        #[arg(long, default_value_t = 22)]
-        port: u16,
-        #[arg(long)]
-        user: Option<String>,
-        /// password | private-key
-        #[arg(long, value_enum)]
-        auth_type: Option<AuthTypeArg>,
-        #[arg(long)]
-        secret: Option<String>,
-        #[arg(long = "jump")]
-        jumps: Vec<String>,
-        #[arg(long)]
-        remote_sm_bin: Option<String>,
-        /// Remove the SSH endpoint from the machine record
-        #[arg(long)]
-        clear_ssh: bool,
         /// Enable Hub connectivity for this machine
         #[arg(long, conflicts_with = "no_hub")]
         hub: bool,
@@ -749,75 +697,11 @@ enum SyncConfigCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Configure direct SSH peer-to-peer sync
-    Direct {
-        /// Enable direct sync backend
-        #[arg(long, conflicts_with = "disable")]
-        enable: bool,
-        /// Disable direct sync backend
-        #[arg(long, conflicts_with = "enable")]
-        disable: bool,
-        /// Comma-separated peer names/IDs to restrict direct sync
-        #[arg(long, conflicts_with = "all_peers")]
-        peers: Option<String>,
-        /// Clear peer filter (sync with all registered peers)
-        #[arg(long = "all-peers", conflicts_with = "peers")]
-        all_peers: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Configure encrypted Git repository sync backend
-    Git {
-        /// Enable Git sync backend
-        #[arg(long, conflicts_with = "disable")]
-        enable: bool,
-        /// Disable Git sync backend
-        #[arg(long, conflicts_with = "enable")]
-        disable: bool,
-        /// Local Git repository path
-        #[arg(long)]
-        repo: Option<String>,
-        /// Git remote URL or name
-        #[arg(long)]
-        remote: Option<String>,
-        /// Git branch name
-        #[arg(long)]
-        branch: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Configure S3-compatible object storage sync backend
-    S3 {
-        /// Enable S3 sync backend
-        #[arg(long, conflicts_with = "disable")]
-        enable: bool,
-        /// Disable S3 sync backend
-        #[arg(long, conflicts_with = "enable")]
-        disable: bool,
-        /// S3 endpoint URL
-        #[arg(long)]
-        endpoint: Option<String>,
-        /// S3 region
-        #[arg(long)]
-        region: Option<String>,
-        /// S3 bucket name
-        #[arg(long)]
-        bucket: Option<String>,
-        /// Object key prefix
-        #[arg(long)]
-        prefix: Option<String>,
-        /// Vault secret reference name for access key ID
-        #[arg(long)]
-        access_key_secret: Option<String>,
-        /// Vault secret reference name for secret access key
-        #[arg(long)]
-        secret_key_secret: Option<String>,
-        /// Use path-style S3 URLs
-        #[arg(long = "path-style", conflicts_with = "virtual_hosted_style")]
-        path_style: bool,
-        /// Use virtual-hosted-style S3 URLs
-        #[arg(long = "virtual-hosted-style", conflicts_with = "path_style")]
-        virtual_hosted_style: bool,
+    /// Enable or disable LAN encrypted discovery and direct peer sync
+    Lan {
+        /// Target state: on | off
+        #[arg(value_enum)]
+        state: AutoSyncState,
         #[arg(long)]
         json: bool,
     },
@@ -1081,7 +965,6 @@ fn run() -> anyhow::Result<()> {
         Commands::Completions { .. } => unreachable!(),
         Commands::Daemon { cmd } => return run_daemon_cmd(paths, cmd),
         Commands::Mcp => return run_mcp(paths),
-        Commands::PeerRpc => return run_peer_rpc(paths),
         Commands::Init { password_stdin } => {
             let password = resolve_vault_password(password_stdin, "New vault password: ", true)?;
             let vault = Vault::new(paths.clone());
@@ -1116,34 +999,17 @@ fn run() -> anyhow::Result<()> {
                     package,
                     key_file,
                     cluster_key_file,
-                    host,
-                    port,
-                    user,
-                    auth_type,
-                    secret,
-                    jumps,
-                    remote_sm_bin,
                     hub,
                     desc,
                     json,
                 },
         } => {
-            let ssh = build_machine_ssh_endpoint(
-                host,
-                port,
-                user,
-                auth_type,
-                secret,
-                &jumps,
-                remote_sm_bin,
-            )?;
             return run_machine_join(
                 &paths,
                 name,
                 package.as_deref(),
                 key_file.as_deref(),
                 cluster_key_file.as_deref(),
-                ssh,
                 hub,
                 desc,
                 json,
@@ -1411,66 +1277,6 @@ fn notify_running_daemon_refresh(paths: &SmPaths) {
     });
 }
 
-fn run_peer_rpc(paths: SmPaths) -> anyhow::Result<()> {
-    // peer-rpc speaks single-frame JSON on stdout; keep logs on stderr only.
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("sm=warn".parse().unwrap()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(peer::run_peer_rpc_stdio(paths))
-}
-
-fn build_machine_ssh_endpoint(
-    host: Option<String>,
-    port: u16,
-    user: Option<String>,
-    auth_type: Option<AuthTypeArg>,
-    secret: Option<String>,
-    jumps: &[String],
-    remote_sm_bin: Option<String>,
-) -> anyhow::Result<Option<MachineSshEndpoint>> {
-    let auth = match (auth_type, secret) {
-        (Some(t), Some(s)) => Some(t.to_profile_auth(s)),
-        (None, None) => None,
-        _ => {
-            anyhow::bail!(Error::InvalidInput(
-                "--auth-type and --secret must be provided together".into()
-            ))
-        }
-    };
-    let parsed_jumps: Vec<JumpHop> = jumps
-        .iter()
-        .map(|s| parse_jump(s))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| anyhow::anyhow!(Error::InvalidInput(format!("--jump parse error: {e}"))))?;
-
-    let Some(host) = host.filter(|s| !s.trim().is_empty()) else {
-        if user.is_some() || auth.is_some() || !parsed_jumps.is_empty() || remote_sm_bin.is_some() {
-            anyhow::bail!(Error::InvalidInput(
-                "--host is required when configuring machine SSH options".into()
-            ));
-        }
-        return Ok(None);
-    };
-    let user = user.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-        anyhow::anyhow!(Error::InvalidInput("--user is required with --host".into()))
-    })?;
-    let endpoint = MachineSshEndpoint {
-        host,
-        port,
-        user,
-        auth,
-        jumps: parsed_jumps,
-        remote_sm_bin,
-    };
-    endpoint.validate()?;
-    Ok(Some(endpoint))
-}
-
 fn write_cluster_key_file(key_file: &Path, key: &str) -> anyhow::Result<()> {
     if fs_err::symlink_metadata(key_file).is_ok() {
         anyhow::bail!(Error::InvalidInput(format!(
@@ -1535,7 +1341,6 @@ fn run_machine_join(
     package: Option<&Path>,
     key_file: Option<&Path>,
     cluster_key_file: Option<&Path>,
-    ssh: Option<MachineSshEndpoint>,
     hub_enabled: bool,
     desc: Option<String>,
     json: bool,
@@ -1560,7 +1365,7 @@ fn run_machine_join(
         }
         private_fs().ensure_private_dir(paths.root())?;
         let identity = LocalMachineIdentity::join_cluster(paths, &name, &cluster_key)?;
-        let rec = identity.to_machine_record(desc, ssh, hub_enabled)?;
+        let rec = identity.to_machine_record(desc, hub_enabled)?;
         MachineStore::new(paths.clone()).upsert(rec)?;
         notify_running_daemon_refresh(paths);
         let res = MachineInitResult {
@@ -1587,12 +1392,7 @@ fn run_machine_join(
         ));
     };
     let key = migration_cli::key_for_import(key_file)?;
-    let (summary, mut record) =
-        import_join_package(pkg_path, paths, &key, &name, hub_enabled, desc)?;
-    if let Some(ssh_endpoint) = ssh {
-        record.ssh = Some(ssh_endpoint);
-        record = MachineStore::new(paths.clone()).upsert(record)?;
-    }
+    let (summary, record) = import_join_package(pkg_path, paths, &key, &name, hub_enabled, desc)?;
     auth_tokens::ensure_tokens(paths)?;
     notify_running_daemon_refresh(paths);
     if json {
@@ -1649,31 +1449,7 @@ fn print_sync_config(cfg: &SyncConfig, json: bool) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(cfg)?);
     } else {
         println!("auto_sync_on_change: {}", cfg.auto_sync_on_change);
-        println!(
-            "direct: enabled={} peers={}",
-            cfg.direct.enabled,
-            if cfg.direct.peers.is_empty() {
-                "*".to_string()
-            } else {
-                cfg.direct.peers.join(",")
-            }
-        );
-        println!(
-            "git:    enabled={} repo={} remote={} branch={}",
-            cfg.git.enabled,
-            cfg.git.repo_path.as_deref().unwrap_or("-"),
-            cfg.git.remote.as_deref().unwrap_or("-"),
-            cfg.git.branch.as_deref().unwrap_or("-")
-        );
-        println!(
-            "s3:     enabled={} endpoint={} region={} bucket={} prefix={} path_style={}",
-            cfg.s3.enabled,
-            cfg.s3.endpoint.as_deref().unwrap_or("-"),
-            cfg.s3.region.as_deref().unwrap_or("-"),
-            cfg.s3.bucket.as_deref().unwrap_or("-"),
-            cfg.s3.prefix.as_deref().unwrap_or("-"),
-            cfg.s3.path_style
-        );
+        println!("lan_enabled:         {}", cfg.lan_enabled);
         println!(
             "hub:    enabled={} url={} token_secret={}",
             cfg.hub.enabled,
@@ -1703,115 +1479,10 @@ fn run_sync_config(
                 cfg.auto_sync_on_change = matches!(state, AutoSyncState::On);
                 mutated = true;
             }
-            SyncConfigCmd::Direct {
-                enable,
-                disable,
-                peers,
-                all_peers,
-                json,
-            } => {
+            SyncConfigCmd::Lan { state, json } => {
                 sub_json = json;
-                if enable {
-                    cfg.direct.enabled = true;
-                    mutated = true;
-                } else if disable {
-                    cfg.direct.enabled = false;
-                    mutated = true;
-                }
-                if all_peers {
-                    cfg.direct.peers.clear();
-                    mutated = true;
-                } else if let Some(raw_peers) = peers {
-                    cfg.direct.peers = raw_peers
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect();
-                    mutated = true;
-                }
-            }
-            SyncConfigCmd::Git {
-                enable,
-                disable,
-                repo,
-                remote,
-                branch,
-                json,
-            } => {
-                sub_json = json;
-                if enable {
-                    cfg.git.enabled = true;
-                    mutated = true;
-                } else if disable {
-                    cfg.git.enabled = false;
-                    mutated = true;
-                }
-                if let Some(v) = repo {
-                    cfg.git.repo_path = opt_string_patch(v);
-                    mutated = true;
-                }
-                if let Some(v) = remote {
-                    cfg.git.remote = opt_string_patch(v);
-                    mutated = true;
-                }
-                if let Some(v) = branch {
-                    cfg.git.branch = opt_string_patch(v);
-                    mutated = true;
-                }
-            }
-            SyncConfigCmd::S3 {
-                enable,
-                disable,
-                endpoint,
-                region,
-                bucket,
-                prefix,
-                access_key_secret,
-                secret_key_secret,
-                path_style,
-                virtual_hosted_style,
-                json,
-            } => {
-                sub_json = json;
-                if enable {
-                    cfg.s3.enabled = true;
-                    mutated = true;
-                } else if disable {
-                    cfg.s3.enabled = false;
-                    mutated = true;
-                }
-                if let Some(v) = endpoint {
-                    cfg.s3.endpoint = opt_string_patch(v);
-                    mutated = true;
-                }
-                if let Some(v) = region {
-                    cfg.s3.region = opt_string_patch(v);
-                    mutated = true;
-                }
-                if let Some(v) = bucket {
-                    cfg.s3.bucket = opt_string_patch(v);
-                    mutated = true;
-                }
-                if let Some(v) = prefix {
-                    cfg.s3.prefix = opt_string_patch(v);
-                    mutated = true;
-                }
-                if let Some(v) = access_key_secret {
-                    cfg.s3.access_key_secret = opt_string_patch(v);
-                    mutated = true;
-                }
-                if let Some(v) = secret_key_secret {
-                    cfg.s3.secret_key_secret = opt_string_patch(v);
-                    mutated = true;
-                }
-                if path_style {
-                    cfg.s3.path_style = true;
-                    mutated = true;
-                } else if virtual_hosted_style {
-                    cfg.s3.path_style = false;
-                    mutated = true;
-                }
+                cfg.lan_enabled = matches!(state, AutoSyncState::On);
+                mutated = true;
             }
             SyncConfigCmd::Hub {
                 enable,
@@ -2759,13 +2430,6 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
             Commands::Machine { cmd } => match cmd {
                 MachineCmd::Init {
                     name,
-                    host,
-                    port,
-                    user,
-                    auth_type,
-                    secret,
-                    jumps,
-                    remote_sm_bin,
                     hub,
                     desc,
                     cluster_key_out,
@@ -2779,15 +2443,6 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                             )));
                         }
                     }
-                    let ssh = build_machine_ssh_endpoint(
-                        host,
-                        port,
-                        user,
-                        auth_type,
-                        secret,
-                        &jumps,
-                        remote_sm_bin,
-                    )?;
                     let res: MachineInitResult = client
                         .call(
                             "machine.init",
@@ -2795,7 +2450,6 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                 name,
                                 cluster_key: None,
                                 description: desc,
-                                ssh,
                                 hub_enabled: hub,
                             })?,
                         )
@@ -2817,14 +2471,6 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     name,
                     machine_id,
                     platform,
-                    host,
-                    port,
-                    user,
-                    auth_type,
-                    secret,
-                    jumps,
-                    remote_sm_bin,
-                    clear_ssh,
                     hub,
                     no_hub,
                     desc,
@@ -2837,15 +2483,6 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     } else {
                         None
                     };
-                    let ssh = build_machine_ssh_endpoint(
-                        host,
-                        port,
-                        user,
-                        auth_type,
-                        secret,
-                        &jumps,
-                        remote_sm_bin,
-                    )?;
                     let res: MachineSetResult = client
                         .call(
                             "machine.set",
@@ -2854,8 +2491,6 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                 machine_id,
                                 platform,
                                 description: desc,
-                                ssh,
-                                clear_ssh,
                                 hub_enabled,
                             })?,
                         )
@@ -2885,10 +2520,6 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         println!("platform:    {}", m.platform);
                         println!("is_local:    {}", m.is_local);
                         println!("hub_enabled: {}", m.hub_enabled);
-                        if let (Some(u), Some(h), Some(p)) = (&m.ssh_user, &m.ssh_host, m.ssh_port)
-                        {
-                            println!("ssh:         {u}@{h}:{p}");
-                        }
                         if let Some(desc) = &m.description {
                             println!("description: {desc}");
                         }
@@ -2903,20 +2534,16 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         println!("(no managed machines)");
                     } else {
                         println!(
-                            "{:<20} {:<10} {:<6} {:<24} DESCRIPTION",
-                            "NAME", "PLATFORM", "LOCAL", "SSH"
+                            "{:<20} {:<10} {:<6} {:<6} DESCRIPTION",
+                            "NAME", "PLATFORM", "LOCAL", "HUB"
                         );
                         for m in res.machines {
-                            let ssh_summary = match (&m.ssh_user, &m.ssh_host, m.ssh_port) {
-                                (Some(u), Some(h), Some(p)) => format!("{u}@{h}:{p}"),
-                                _ => "-".to_string(),
-                            };
                             println!(
-                                "{:<20} {:<10} {:<6} {:<24} {}",
+                                "{:<20} {:<10} {:<6} {:<6} {}",
                                 m.name,
                                 m.platform,
                                 if m.is_local { "yes" } else { "no" },
-                                ssh_summary,
+                                if m.hub_enabled { "yes" } else { "no" },
                                 m.description.as_deref().unwrap_or("-")
                             );
                         }
@@ -2955,9 +2582,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         );
                         println!("peers:    {}", res.peer_count);
                         println!("auto_sync_on_change: {}", res.auto_sync_on_change);
-                        println!("direct:   {}", res.direct_enabled);
-                        println!("git:      {}", res.git_enabled);
-                        println!("s3:       {}", res.s3_enabled);
+                        println!("lan_enabled:         {}", res.lan_enabled);
                         if res.hub_enabled {
                             println!(
                                 "hub:      true (url={} tunnel_connected={})",
@@ -2986,37 +2611,25 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                                     .as_ref()
                                     .map(|s| s.total_changes())
                                     .unwrap_or(0);
-                                if r.backend == "direct" {
-                                    let remote_n = r
-                                        .remote_merged
-                                        .as_ref()
-                                        .map(|s| s.total_changes())
-                                        .unwrap_or(0);
+                                let pulled = r.pulled_peers.unwrap_or(0);
+                                let pushed = r.pushed.unwrap_or(false);
+                                let bytes = r.bytes_pushed.unwrap_or(0);
+                                if r.pruned_bundles.is_empty() {
                                     println!(
-                                        "[{}] {} ok (local_changes={} remote_changes={})",
-                                        r.backend, r.target, local_n, remote_n
+                                        "[{}] {} ok (pulled_peers={} merged_changes={} pushed={} bytes={})",
+                                        r.backend, r.target, pulled, local_n, pushed, bytes
                                     );
                                 } else {
-                                    let pulled = r.pulled_peers.unwrap_or(0);
-                                    let pushed = r.pushed.unwrap_or(false);
-                                    let bytes = r.bytes_pushed.unwrap_or(0);
-                                    if r.pruned_bundles.is_empty() {
-                                        println!(
-                                            "[{}] {} ok (pulled_peers={} merged_changes={} pushed={} bytes={})",
-                                            r.backend, r.target, pulled, local_n, pushed, bytes
-                                        );
-                                    } else {
-                                        println!(
-                                            "[{}] {} ok (pulled_peers={} merged_changes={} pushed={} bytes={} pruned={})",
-                                            r.backend,
-                                            r.target,
-                                            pulled,
-                                            local_n,
-                                            pushed,
-                                            bytes,
-                                            r.pruned_bundles.len()
-                                        );
-                                    }
+                                    println!(
+                                        "[{}] {} ok (pulled_peers={} merged_changes={} pushed={} bytes={} pruned={})",
+                                        r.backend,
+                                        r.target,
+                                        pulled,
+                                        local_n,
+                                        pushed,
+                                        bytes,
+                                        r.pruned_bundles.len()
+                                    );
                                 }
                             } else {
                                 eprintln!(
@@ -3071,7 +2684,6 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
             | Commands::Completions { .. }
             | Commands::Daemon { .. }
             | Commands::Mcp
-            | Commands::PeerRpc
             | Commands::Migrate { .. }
             | Commands::Passwd { .. }
             | Commands::Audit { .. }
@@ -3259,13 +2871,6 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
         Commands::Machine { cmd } => match cmd {
             MachineCmd::Init {
                 name,
-                host,
-                port,
-                user,
-                auth_type,
-                secret,
-                jumps,
-                remote_sm_bin,
                 hub,
                 desc,
                 cluster_key_out,
@@ -3279,17 +2884,8 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         )));
                     }
                 }
-                let ssh = build_machine_ssh_endpoint(
-                    host,
-                    port,
-                    user,
-                    auth_type,
-                    secret,
-                    &jumps,
-                    remote_sm_bin,
-                )?;
                 let identity = LocalMachineIdentity::init_cluster(&paths, &name)?;
-                let rec = identity.to_machine_record(desc, ssh, hub)?;
+                let rec = identity.to_machine_record(desc, hub)?;
                 MachineStore::new(paths.clone()).upsert(rec)?;
                 if let Some(out_file) = cluster_key_out {
                     write_cluster_key_file(&out_file, &identity.cluster_key)?;
@@ -3318,9 +2914,6 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     println!("machine_id:  {}", m.machine_id);
                     println!("platform:    {}", m.platform);
                     println!("hub_enabled: {}", m.hub_enabled);
-                    if let Some(ssh) = &m.ssh {
-                        println!("ssh:         {}@{}:{}", ssh.user, ssh.host, ssh.port);
-                    }
                     if let Some(desc) = &m.description {
                         println!("description: {desc}");
                     }
@@ -3382,7 +2975,6 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
         | Commands::Completions { .. }
         | Commands::Daemon { .. }
         | Commands::Mcp
-        | Commands::PeerRpc
         | Commands::Migrate { .. }
         | Commands::Passwd { .. }
         | Commands::Audit { .. }

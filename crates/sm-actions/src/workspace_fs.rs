@@ -2102,8 +2102,8 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Zero-dependency FIPS 180-4 SHA-256 hex digest (avoids modifying Cargo.toml).
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
+/// Zero-dependency FIPS 180-4 SHA-256 raw digest (avoids modifying Cargo.toml).
+pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -2183,10 +2183,20 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
         h[7] = h[7].wrapping_add(hh);
     }
 
+    let mut digest = [0u8; 32];
+    for (i, word) in h.into_iter().enumerate() {
+        digest[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+/// Zero-dependency FIPS 180-4 SHA-256 lowercase hex digest.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let digest = sha256_digest(data);
     let mut out = String::with_capacity(64);
-    for word in h {
+    for b in digest {
         use std::fmt::Write as _;
-        let _ = write!(&mut out, "{word:08x}");
+        let _ = write!(&mut out, "{b:02x}");
     }
     out
 }

@@ -543,15 +543,38 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
 fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
     let dir = tempdir().unwrap();
 
-    let bare_repo = dir.path().join("lineage-bare.git");
-    std::fs::create_dir_all(&bare_repo).unwrap();
-    let git_init = Command::new("git")
-        .arg("-C")
-        .arg(&bare_repo)
-        .args(["init", "--bare"])
-        .output()
-        .expect("git init --bare");
-    assert!(git_init.status.success());
+    // Start real `sm hub run` subprocess as the shared blind store.
+    let token_file = dir.path().join("hub-lineage.token");
+    sm_cmd()
+        .args(["hub", "keygen", token_file.to_str().unwrap()])
+        .assert()
+        .success();
+    let hub_token = std::fs::read_to_string(&token_file)
+        .unwrap()
+        .trim()
+        .to_string();
+    let hub_port = reserve_free_port();
+    let hub_addr = format!("127.0.0.1:{hub_port}");
+    let hub_url = format!("smhub://{hub_addr}");
+    let hub_data = dir.path().join("hub-lineage-data");
+    let _hub_guard = ChildGuard::new(
+        Command::new(sm_bin())
+            .args([
+                "hub",
+                "run",
+                "--listen",
+                &hub_addr,
+                "--data-dir",
+                hub_data.to_str().unwrap(),
+                "--token-file",
+                token_file.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sm hub run"),
+    );
+    wait_tcp_ready(&hub_addr, Duration::from_secs(5));
 
     let home_a = dir.path().join("node-a");
     let home_c = dir.path().join("node-c-foreign");
@@ -560,7 +583,7 @@ fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
 
     let cluster_key_file = dir.path().join("cluster.key");
 
-    // Node A initializes its own vault and cluster, adds a secret, and pushes to Git.
+    // Node A initializes its own vault and cluster, adds a secret, and pushes to Hub.
     sm_cmd()
         .env("SM_HOME", &home_a)
         .env("SM_PASSWORD", "node-a-pass")
@@ -579,9 +602,16 @@ fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
             "machine",
             "init",
             "node-a",
+            "--hub",
             "--cluster-key-out",
             cluster_key_file.to_str().unwrap(),
         ])
+        .assert()
+        .success();
+    sm_cmd()
+        .env("SM_HOME", &home_a)
+        .args(["set", "hub/token", "--kind", "token"])
+        .write_stdin(hub_token.clone())
         .assert()
         .success();
     sm_cmd()
@@ -600,14 +630,12 @@ fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
         .args([
             "sync",
             "config",
-            "git",
+            "hub",
             "--enable",
-            "--repo",
-            dir.path().join("git-a").to_str().unwrap(),
-            "--remote",
-            bare_repo.to_str().unwrap(),
-            "--branch",
-            "main",
+            "--url",
+            &hub_url,
+            "--token-secret",
+            "hub/token",
         ])
         .assert()
         .success();
@@ -618,7 +646,7 @@ fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
         .success();
 
     // Node C mistakenly runs an independent `sm init` (DIFFERENT master key!)
-    // yet copies Node A's cluster.key to join the same cluster and attempts to sync.
+    // yet copies Node A's cluster.key and hub token to join the same cluster and attempts to sync.
     sm_cmd()
         .env("SM_HOME", &home_c)
         .env("SM_PASSWORD", "node-c-pass")
@@ -637,9 +665,16 @@ fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
             "machine",
             "join",
             "node-c",
+            "--hub",
             "--cluster-key-file",
             cluster_key_file.to_str().unwrap(),
         ])
+        .assert()
+        .success();
+    sm_cmd()
+        .env("SM_HOME", &home_c)
+        .args(["set", "hub/token", "--kind", "token"])
+        .write_stdin(hub_token)
         .assert()
         .success();
     sm_cmd()
@@ -652,14 +687,12 @@ fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
         .args([
             "sync",
             "config",
-            "git",
+            "hub",
             "--enable",
-            "--repo",
-            dir.path().join("git-c").to_str().unwrap(),
-            "--remote",
-            bare_repo.to_str().unwrap(),
-            "--branch",
-            "main",
+            "--url",
+            &hub_url,
+            "--token-secret",
+            "hub/token",
         ])
         .assert()
         .success();
@@ -684,7 +717,7 @@ fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
         "expected 'vault lineage mismatch' error, got: {sync_c_json}"
     );
 
-    // Node C's secret_list must remain clean (zero foreign undecryptable entries imported).
+    // Node C's secret_list must remain clean (only its own `hub/token`, zero foreign entries imported).
     let list_c = sm_cmd()
         .env("SM_HOME", &home_c)
         .args(["list", "--json"])
@@ -692,8 +725,15 @@ fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
         .unwrap();
     assert!(list_c.status.success());
     let entries_c: serde_json::Value = serde_json::from_slice(&list_c.stdout).unwrap();
-    assert!(
-        entries_c.as_array().unwrap().is_empty(),
+    let names_c: Vec<&str> = entries_c
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    assert_eq!(
+        names_c,
+        vec!["hub/token"],
         "Node C vault must not be polluted by foreign entries: {entries_c}"
     );
 }

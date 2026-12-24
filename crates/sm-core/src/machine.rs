@@ -1,9 +1,9 @@
 //! Managed machine identity (`$SM_HOME/machine.json`, local-only) and
 //! cluster-shared machine roster (`$SM_HOME/vault/machines/<machine_id>.json`).
 //!
-//! `LocalMachineIdentity` never lives under `vault/`, so sync and migration
+//! LocalMachineIdentity never lives under `vault/`, so sync and migration
 //! packages never overwrite a peer's identity or cluster key. `MachineRecord`
-//! never contains secret plaintext—SSH endpoints store secret references only.
+//! never contains secret plaintext or direct SSH endpoints.
 
 use chrono::{DateTime, Utc};
 use data_encoding::{BASE32_NOPAD, BASE64, BASE64URL_NOPAD};
@@ -17,18 +17,11 @@ use crate::error::{Error, Result};
 use crate::migrate::acquire_mutation_lock;
 use crate::paths::SmPaths;
 use crate::platform::private_fs;
-use crate::profile::{
-    validate_secret_ref_name, validate_ssh_host, validate_ssh_user, JumpHop, ProfileAuth,
-};
 use crate::tombstone::{SyncItemKind, TombstoneRecord, TombstoneStore};
 use crate::types::{default_revision, normalize_description, validate_description};
 
 /// Length in bytes of a cluster symmetric key (256-bit).
 pub const CLUSTER_KEY_LEN: usize = 32;
-
-fn default_ssh_port() -> u16 {
-    22
-}
 
 /// Detect the current normalized OS platform string.
 pub fn current_platform() -> String {
@@ -236,7 +229,6 @@ impl LocalMachineIdentity {
     pub fn to_machine_record(
         &self,
         description: Option<String>,
-        ssh: Option<MachineSshEndpoint>,
         hub_enabled: bool,
     ) -> Result<MachineRecord> {
         let record = MachineRecord {
@@ -244,7 +236,6 @@ impl LocalMachineIdentity {
             name: self.name.clone(),
             platform: self.platform.clone(),
             description: normalize_description(description)?,
-            ssh,
             hub_enabled,
             revision: default_revision(),
             updated_at: Utc::now(),
@@ -263,59 +254,6 @@ pub(crate) fn current_machine_id(paths: &SmPaths) -> Option<String> {
         .map(|id| id.machine_id.clone())
 }
 
-/// Reachable SSH endpoint metadata for a managed peer (secret refs only).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MachineSshEndpoint {
-    pub host: String,
-    #[serde(default = "default_ssh_port")]
-    pub port: u16,
-    pub user: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth: Option<ProfileAuth>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub jumps: Vec<JumpHop>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_sm_bin: Option<String>,
-}
-
-impl MachineSshEndpoint {
-    pub fn validate(&self) -> Result<()> {
-        validate_ssh_host(&self.host)
-            .map_err(|e| Error::InvalidInput(format!("machine ssh host: {e}")))?;
-        validate_ssh_user(&self.user)
-            .map_err(|e| Error::InvalidInput(format!("machine ssh user: {e}")))?;
-        if self.port == 0 {
-            return Err(Error::InvalidInput(
-                "machine ssh port must be non-zero".into(),
-            ));
-        }
-        if let Some(auth) = &self.auth {
-            validate_secret_ref_name(auth.secret_ref())?;
-        }
-        for (i, hop) in self.jumps.iter().enumerate() {
-            validate_ssh_host(&hop.host)
-                .map_err(|e| Error::InvalidInput(format!("machine ssh jumps[{i}].host: {e}")))?;
-            validate_ssh_user(&hop.user)
-                .map_err(|e| Error::InvalidInput(format!("machine ssh jumps[{i}].user: {e}")))?;
-            if hop.port == 0 {
-                return Err(Error::InvalidInput(format!(
-                    "machine ssh jumps[{i}].port must be non-zero"
-                )));
-            }
-            validate_secret_ref_name(hop.auth.secret_ref())?;
-        }
-        if let Some(bin) = &self.remote_sm_bin {
-            if bin.trim().is_empty() || bin.chars().any(|c| c.is_control()) {
-                return Err(Error::InvalidInput(
-                    "remote_sm_bin must be a non-empty single-line path without control characters"
-                        .into(),
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Cluster-shared record for a managed machine (`$SM_HOME/vault/machines/<id>.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineRecord {
@@ -324,8 +262,6 @@ pub struct MachineRecord {
     pub platform: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ssh: Option<MachineSshEndpoint>,
     #[serde(default)]
     pub hub_enabled: bool,
     #[serde(default = "default_revision")]
@@ -345,9 +281,6 @@ impl MachineRecord {
             ));
         }
         validate_description(self.description.as_deref())?;
-        if let Some(ssh) = &self.ssh {
-            ssh.validate()?;
-        }
         if self.revision == 0 {
             return Err(Error::InvalidInput(
                 "machine revision must be at least 1".into(),
@@ -627,20 +560,7 @@ mod tests {
 
         let store = MachineStore::new(paths.clone());
         let rec = local
-            .to_machine_record(
-                Some("Primary macOS workstation".into()),
-                Some(MachineSshEndpoint {
-                    host: "100.64.0.10".into(),
-                    port: 22,
-                    user: "alice".into(),
-                    auth: Some(ProfileAuth::PrivateKey {
-                        secret: "ssh/office-mac".into(),
-                    }),
-                    jumps: vec![],
-                    remote_sm_bin: Some("/usr/local/bin/sm".into()),
-                }),
-                true,
-            )
+            .to_machine_record(Some("Primary macOS workstation".into()), true)
             .unwrap();
 
         let saved = store.upsert(rec).unwrap();

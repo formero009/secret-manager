@@ -4,8 +4,7 @@
 //! - `[BLOCKER-1]` `use.http` URL scheme/authority secret template rejection and
 //!   full redaction of error responses and `audit.log`;
 //! - `[BLOCKER-2]` OpenSSH option injection (`-oProxyCommand=...`) and temporary
-//!   `ssh_config` newline injection rejection across `use.ssh`, `profile set`,
-//!   and `machine set`;
+//!   `ssh_config` newline injection rejection across `use.ssh` and `profile set`;
 //! - `[BLOCKER-3]` `workspace.exec` sandbox & policy escape hardening:
 //!   - macOS real Seatbelt kernel blocks `.env`/`.ENV`/private keys (exempting
 //!     `.env.example` / `id_rsa.pub`), blocks `mv .git .git_bak` and writes to
@@ -20,10 +19,8 @@
 //!   identity is missing (never silently falling back to local execution);
 //! - `[HIGH-3]` Oversized `use.transfer(Get)` atomic staging leaves zero partial
 //!   file remnants at `local_path`;
-//! - `[MEDIUM-2 / MEDIUM-3]` `policy.json` `local_path_prefixes` component boundary
-//!   (`/work` rejects `/work-secret/a.txt`), and `sm peer-rpc` requires `cluster_key`
-//!   E2EE framing on initialized cluster nodes while still rejecting `secret.get`
-//!   with `permission_denied`.
+//! - `[MEDIUM-3]` `policy.json` `local_path_prefixes` component boundary
+//!   (`/work` rejects `/work-secret/a.txt`).
 
 #![cfg(unix)]
 
@@ -33,7 +30,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
@@ -426,7 +423,7 @@ fn redteam_use_ssh_and_profiles_block_option_and_config_newline_injection() {
         .assert()
         .failure();
 
-    // Human CLI `machine set` must reject option/newline-injected SSH endpoint fields.
+    // Human CLI `machine set` no longer accepts direct SSH endpoint flags (--host/--user).
     sm_cmd()
         .env("SM_HOME", &home)
         .args(["machine", "init", "local-box"])
@@ -1107,177 +1104,5 @@ fn redteam_forged_forwarded_via_transfer_prefix_boundary_and_atomic_get() {
     assert!(
         left_entries.is_empty(),
         "oversized get must not leave staging temp files in work_dir, found: {left_entries:?}"
-    );
-}
-
-/// `[MEDIUM-2]` `sm peer-rpc` on an initialized cluster node requires `cluster_key`
-/// E2EE framing for non-sync requests while keeping `permission_denied` for forbidden
-/// methods like `secret.get`, and accepts properly sealed E2EE requests.
-#[test]
-fn redteam_peer_rpc_requires_e2ee_framing_and_accepts_valid_sealed_request() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join("sm_home");
-    let _guard = init_and_start_daemon(&home, "redteam-peer-pass", None);
-
-    sm_cmd()
-        .env("SM_HOME", &home)
-        .args(["machine", "init", "node-auth"])
-        .assert()
-        .success();
-
-    let invoke_peer_rpc = |line: &str| -> serde_json::Value {
-        let mut child = Command::new(sm_bin())
-            .env("SM_HOME", &home)
-            .arg("peer-rpc")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn sm peer-rpc");
-        {
-            let mut stdin = child.stdin.take().unwrap();
-            writeln!(stdin, "{line}").unwrap();
-        }
-        let out = child.wait_with_output().expect("wait sm peer-rpc");
-        assert!(
-            out.status.success(),
-            "peer-rpc exited non-zero: stderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        serde_json::from_str(stdout.trim()).expect("parse peer-rpc json")
-    };
-
-    // 1. Plaintext (unsealed) `workspace.list` must be rejected with `sync_auth_failed`.
-    let unsealed_ws = invoke_peer_rpc(
-        &serde_json::json!({
-            "op": "peer_rpc",
-            "method": "workspace.list",
-            "params": {}
-        })
-        .to_string(),
-    );
-    assert_eq!(unsealed_ws["ok"].as_bool(), Some(false));
-    assert_eq!(
-        unsealed_ws["error"]["code"].as_str(),
-        Some("sync_auth_failed"),
-        "unsealed peer_rpc must return sync_auth_failed: {unsealed_ws}"
-    );
-
-    // 2. Plaintext (unsealed) `transfer_stage_prepare` must also return `sync_auth_failed`.
-    let unsealed_stage = invoke_peer_rpc(
-        &serde_json::json!({
-            "op": "transfer_stage_prepare",
-            "recursive": false,
-            "file_name": "a.bin"
-        })
-        .to_string(),
-    );
-    assert_eq!(unsealed_stage["ok"].as_bool(), Some(false));
-    assert_eq!(
-        unsealed_stage["error"]["code"].as_str(),
-        Some("sync_auth_failed"),
-        "unsealed transfer_stage_prepare must return sync_auth_failed: {unsealed_stage}"
-    );
-
-    // 3. Forbidden privileged method `secret.get` still returns `permission_denied`.
-    let forbidden_get = invoke_peer_rpc(
-        &serde_json::json!({
-            "op": "peer_rpc",
-            "method": "secret.get",
-            "params": { "name": "any" }
-        })
-        .to_string(),
-    );
-    assert_eq!(forbidden_get["ok"].as_bool(), Some(false));
-    assert_eq!(
-        forbidden_get["error"]["code"].as_str(),
-        Some("permission_denied"),
-        "secret.get over peer-rpc must return permission_denied: {forbidden_get}"
-    );
-
-    // 4. Properly sealed E2EE frame with the node's cluster_key succeeds.
-    let paths = sm_core::SmPaths::from_root(&home);
-    let local_id = sm_core::LocalMachineIdentity::load(&paths).expect("load machine.json");
-    let peer_client =
-        sm_core::LocalMachineIdentity::for_cluster("peer-client", &local_id.cluster_key).unwrap();
-    let cluster_key_bytes = local_id.cluster_key_bytes().expect("decode cluster_key");
-    let inner = serde_json::to_vec(&serde_json::json!({
-        "op": "peer_rpc",
-        "method": "workspace.list",
-        "params": {}
-    }))
-    .unwrap();
-    let frame = sm_core::hub_e2ee::seal_e2ee_frame(
-        &cluster_key_bytes,
-        "redteam-req-1",
-        &peer_client.machine_id,
-        &local_id.machine_id,
-        false,
-        &inner,
-    )
-    .unwrap();
-    let sealed_resp = invoke_peer_rpc(
-        &serde_json::json!({
-            "op": "sealed",
-            "from_machine_id": peer_client.machine_id,
-            "to_machine_id": local_id.machine_id,
-            "request_id": "redteam-req-1",
-            "e2ee_frame": frame
-        })
-        .to_string(),
-    );
-    assert_eq!(
-        sealed_resp["ok"].as_bool(),
-        Some(true),
-        "valid E2EE sealed peer_rpc must succeed: {sealed_resp}"
-    );
-    let reply_frame = sealed_resp["result"]["sealed_e2ee_frame"]
-        .as_str()
-        .expect("sealed response must carry sealed_e2ee_frame");
-    let reply_plain = sm_core::hub_e2ee::open_e2ee_frame(
-        &cluster_key_bytes,
-        "redteam-req-1",
-        &local_id.machine_id,
-        &peer_client.machine_id,
-        true,
-        reply_frame,
-    )
-    .expect("decrypt E2EE peer-rpc response");
-    let inner_resp: serde_json::Value =
-        serde_json::from_slice(&reply_plain).expect("parse inner peer-rpc response");
-    assert_eq!(inner_resp["ok"].as_bool(), Some(true));
-    assert!(
-        inner_resp["result"]["workspaces"].is_array(),
-        "expected workspace list payload inside E2EE response: {inner_resp}"
-    );
-
-    // 5. Sealed frame signed with a wrong cluster_key must return `sync_auth_failed`.
-    let wrong_id = sm_core::LocalMachineIdentity::new_cluster("wrong-cluster").unwrap();
-    let wrong_key = wrong_id.cluster_key_bytes().unwrap();
-    let wrong_frame = sm_core::hub_e2ee::seal_e2ee_frame(
-        &wrong_key,
-        "redteam-req-2",
-        &wrong_id.machine_id,
-        &local_id.machine_id,
-        false,
-        &inner,
-    )
-    .unwrap();
-    let wrong_resp = invoke_peer_rpc(
-        &serde_json::json!({
-            "op": "sealed",
-            "from_machine_id": wrong_id.machine_id,
-            "to_machine_id": local_id.machine_id,
-            "request_id": "redteam-req-2",
-            "e2ee_frame": wrong_frame
-        })
-        .to_string(),
-    );
-    assert_eq!(wrong_resp["ok"].as_bool(), Some(false));
-    assert_eq!(
-        wrong_resp["error"]["code"].as_str(),
-        Some("sync_auth_failed"),
-        "wrong cluster_key sealed frame must return sync_auth_failed: {wrong_resp}"
     );
 }
