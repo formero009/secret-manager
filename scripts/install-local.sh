@@ -7,6 +7,7 @@ SM_HOME="${SM_HOME:-$HOME/.sm}"
 INSTALL_PATH="${SM_INSTALL_PATH:-$HOME/.cargo/bin/sm}"
 LAUNCH_LABEL="${SM_LAUNCH_LABEL:-com.formero.sm-daemon}"
 LAUNCH_MODE="${SM_LAUNCHD:-auto}"
+INSTALL_SKILLS="${SM_INSTALL_SKILLS:-1}"
 RUNTIME_DIR="$SM_HOME/runtime"
 PID_FILE="$RUNTIME_DIR/smd.pid"
 SOCKET_FILE="$RUNTIME_DIR/smd.sock"
@@ -16,6 +17,14 @@ case "$LAUNCH_MODE" in
   auto | 0 | 1) ;;
   *)
     echo "SM_LAUNCHD must be auto, 0, or 1" >&2
+    exit 2
+    ;;
+esac
+
+case "$INSTALL_SKILLS" in
+  0 | 1) ;;
+  *)
+    echo "SM_INSTALL_SKILLS must be 0 or 1" >&2
     exit 2
     ;;
 esac
@@ -176,3 +185,10 @@ fi
 
 echo "==> installed $INSTALL_PATH"
 echo "$status"
+
+if [[ "$INSTALL_SKILLS" == "1" ]]; then
+  echo "==> sync embedded sm skill"
+  "$INSTALL_PATH" skill install
+else
+  echo "==> skip embedded sm skill install (SM_INSTALL_SKILLS=0)"
+fi

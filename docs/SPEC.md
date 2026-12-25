@@ -144,6 +144,7 @@ sm sync                                                                        #
 sm hub run -l 0.0.0.0:8443 --data-dir /var/lib/sm-hub -k /etc/sm-hub/hub.token
 sm migrate export ./backup.smpkg -k /secure/migration.key                      # 生成或读取独立迁移密钥
 sm completions zsh                                                             # 生成 Shell Tab 补全脚本
+sm skill status / sm skill install / sm skill uninstall                        # 管理单二进制内嵌的 Agent Skill（免 daemon/解锁）
 sm lock
 ```
 
@@ -357,6 +358,7 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 | 输出上限 | stdout/http body/`workspace.read` **可截断**；须在结果中标明截断，避免模型以为完整 |
 | 并发与超时 | 每个 use / `workspace.exec` 有 timeout；并行调用不得交叉泄漏临时 key 文件或中转临时目录 |
 | 未解锁 | 需要解密的调用一律返回 `locked`，不得降级为「空输出成功」 |
+| 内嵌 Skill 分发 | 二进制编译期内嵌 `skills/sm/SKILL.md`，提供离线 `sm skill install\|status\|uninstall`（自动检测 `~/.agents`、`~/.claude`、`~/.codex`、`~/.gemini/config`，幂等原子写、保护符号链接）；`scripts/install-local.sh` 默认同步（`SM_INSTALL_SKILLS=0` 可跳过） |
 
 ### 5.10 多机互通、密文增量同步与外部借道触达
 

@@ -279,6 +279,9 @@ sm migrate import <package.smpkg> [-k <path>]
 sm migrate convert-v1 <old.tgz> <new.smpkg> [-k <path>] [--include-audit]
 sm audit [-n <limit>] [--json]
 sm completions <bash|zsh|fish|powershell>
+sm skill install [--target agents|claude|codex|gemini] [--dir <skills-root>] [--force] [--json]  # 纯本地离线同步内嵌 Agent Skill（无需 daemon/vault）
+sm skill status [--target agents|claude|codex|gemini] [--dir <skills-root>] [--json]
+sm skill uninstall [--target agents|claude|codex|gemini] [--dir <skills-root>] [--json]
 ```
 
 > 说明：CLI 层统一 `kebab-case`（如 `private-key`）与人性化时长（`-t 30s`/`2m`）；底层 Vault 磁盘存储与 JSON-RPC / MCP 协议字段仍保持 `snake_case`（如 `"private_key"`、`"timeout_ms"`）不变。已移除受控机器间的 `git` / `s3` / `direct SSH`（`sm peer-rpc`）同步与传输路径，统一使用 **LAN 加密自动发现直连（优先） + `sm hub`（异地穿透与离线盲存兜底）**；daemon 不再提供免密 `secret.get` RPC，人工查看明文必须经真实物理 TTY + Hub 根密码单次交互核验。

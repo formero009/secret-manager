@@ -132,6 +132,7 @@ Agent ──MCP/RPC（agent token）▶ │  sm daemon  │ ── run / ssh / h
 | `sm passwd [--password-stdin]` | 改口令（保留恢复密钥 slot） |
 | `sm audit [-n N]` | 最近审计行（仅元数据） |
 | `sm completions <bash\|zsh\|fish\|powershell>` | 生成 Shell Tab 自动补全脚本 |
+| `sm skill install\|status\|uninstall [--target ...] [--dir <path>] [--force] [--json]` | 管理内嵌的 `sm` Agent Skill（无需 daemon/解锁，自动同步至已安装的 Agent 工具目录） |
 | `sm daemon run\|start\|stop\|status` | 守护进程 |
 | `sm mcp` | MCP stdio 适配（agent，无 get） |
 
@@ -369,8 +370,10 @@ cargo fmt --all -- --check
 ```
 
 本机安装 / 升级请统一使用 `./scripts/install-local.sh`：先 release 构建，停止现有
-daemon（含 launchctl 任务），原子替换二进制，再启动并校验 RPC API、构建指纹与进程路径。
-可选覆盖：`SM_INSTALL_PATH`、`SM_HOME`、`SM_LAUNCHD=auto|0|1`。
+daemon（含 launchctl 任务），原子替换二进制，再启动并校验 RPC API、构建指纹与进程路径，
+最后自动执行 `sm skill install` 将内嵌 `sm` Agent Skill 同步至已检测到的 Agent 工具目录
+（`~/.agents`、`~/.claude`、`~/.codex`、`~/.gemini/config`）。
+可选覆盖：`SM_INSTALL_PATH`、`SM_HOME`、`SM_LAUNCHD=auto|0|1`、`SM_INSTALL_SKILLS=1|0`（设为 `0` 跳过自动安装 Skill）。
 
 ## 代码布局
 

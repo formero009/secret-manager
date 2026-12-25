@@ -12,6 +12,7 @@ mod peer;
 mod peer_transfer;
 mod platform;
 mod rpc_client;
+mod skill;
 mod tty_prompt;
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
@@ -308,6 +309,11 @@ enum Commands {
         /// Target shell
         #[arg(value_enum)]
         shell: completions::ShellArg,
+    },
+    /// Install, inspect, or remove the embedded `sm` Agent Skill
+    Skill {
+        #[command(subcommand)]
+        cmd: skill::SkillCmd,
     },
     /// MCP stdio server (agent principal adapter; no secret_get)
     Mcp,
@@ -1266,17 +1272,23 @@ fn main() -> ExitCode {
 
 fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    if let Commands::Completions { shell } = cli.command {
-        let cmd = Cli::command();
-        let mut stdout = io::stdout().lock();
-        completions::write_completions(&cmd, shell, &mut stdout)?;
-        return Ok(());
+    match cli.command {
+        Commands::Completions { shell } => {
+            let cmd = Cli::command();
+            let mut stdout = io::stdout().lock();
+            completions::write_completions(&cmd, shell, &mut stdout)?;
+            return Ok(());
+        }
+        Commands::Skill { cmd } => {
+            return skill::run_skill_cmd(cmd);
+        }
+        _ => {}
     }
 
     let paths = SmPaths::resolve()?;
 
     match cli.command {
-        Commands::Completions { .. } => unreachable!(),
+        Commands::Completions { .. } | Commands::Skill { .. } => unreachable!(),
         Commands::Daemon { cmd } => return run_daemon_cmd(paths, cmd),
         Commands::Mcp => return run_mcp(paths),
         Commands::Init {
@@ -4359,6 +4371,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
             | Commands::DisasterRecover { .. }
             | Commands::Policy { .. }
             | Commands::Completions { .. }
+            | Commands::Skill { .. }
             | Commands::Daemon { .. }
             | Commands::Mcp
             | Commands::Migrate { .. }
@@ -4665,6 +4678,7 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
         | Commands::DisasterRecover { .. }
         | Commands::Policy { .. }
         | Commands::Completions { .. }
+        | Commands::Skill { .. }
         | Commands::Daemon { .. }
         | Commands::Mcp
         | Commands::Migrate { .. }
@@ -4883,6 +4897,7 @@ mod tests {
                 "edit",
                 "search",
                 "exec",
+                "skill",
             ] {
                 assert!(
                     text.contains(expected),
