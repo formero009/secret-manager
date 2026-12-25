@@ -686,6 +686,63 @@ pub struct UseTransferResult {
     pub redacted: bool,
 }
 
+// --- peer.exec & peer.transfer (human-only, direct cluster peers) ---
+
+/// Direct argv execution across managed cluster peers (human-only; never exposed to Agent/MCP).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerExecParams {
+    pub machine: String,
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Redacted result returned by `peer.exec`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerExecResult {
+    pub machine: String,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redacted: bool,
+    /// Transport used: `"local"` | `"lan"` | `"hub"`.
+    pub transport: String,
+}
+
+/// Host-path streaming transfer across managed cluster peers (human-only; never exposed to Agent/MCP).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerTransferParams {
+    pub direction: TransferDirection,
+    pub machine: String,
+    pub local_path: String,
+    pub remote_path: String,
+    #[serde(default)]
+    pub recursive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Streaming peer transfer summary — **never** includes file body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerTransferResult {
+    pub direction: TransferDirection,
+    pub machine: String,
+    pub local_path: String,
+    pub remote_path: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub duration_ms: u64,
+    /// Transport used: `"lan"` | `"hub"`.
+    pub transport: String,
+}
+
 // --- machine.* (MM1/MM3) ---
 
 /// Safe machine metadata view (never includes cluster_key or plaintext credentials).

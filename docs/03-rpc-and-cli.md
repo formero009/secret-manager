@@ -39,6 +39,10 @@ MCP adapter ┘         │
 | `use.ssh` | ✅ | ✅ |
 | `use.transfer` | ✅ | ✅（可更严：大小/路径） |
 | `use.http` | ✅ | ✅ |
+| `peer.exec` | ✅（跨机受控机直连 argv 执行，输出全量脱敏） | ❌（RPC 拒绝且 MCP 不暴露） |
+| `peer.transfer` | ✅（跨机受控机 4 MiB 流式互传，强封敏感禁区，零正文回传） | ❌（RPC 拒绝且 MCP 不暴露） |
+| `machine.invite` | ✅（仅物理 TTY + 根密码） | ❌（RPC 拒绝且 MCP 不暴露） |
+| `policy.*` | ✅（只读 `list`；变更需物理 TTY + 根密码重签 `policy.sig`） | ❌（MCP 不暴露） |
 | `audit.query` | ✅ | ❌ 或只读摘要 |
 | 本地维护命令 `migrate export/import/convert-v1` | ✅ | ❌；RPC/MCP 不暴露 |
 
@@ -217,9 +221,12 @@ ad-hoc host/user/auth/jumps 与 `use.ssh` 对齐（仍不返回密钥）。
 ## CLI 映射（人用）
 
 ```text
-sm init [--password-stdin]
-sm unlock [--password-stdin] | lock | status [--json]
+sm init [--name <name>] [--hub <url> -k <token-file>] [--password-stdin]
+sm unlock | lock | status [--json]
+sm offline-unlock [--ttl <duration>]                                                                 # 离线应急内存解锁（仅物理 TTY）
+sm disaster-recover --backup <path> --name <name> [-k <key-file>] [--hub <url> --hub-token-file <f>] # 凭根密码 + RecoveryKey 灾备恢复（仅物理 TTY）
 sm passwd [--password-stdin]
+sm policy list [--json] | allow-run|deny-run <bin> [--agent] | allow-host|deny-host <host> [--agent] # 变更需物理 TTY 根密码重签 policy.sig
 
 sm secret set <name> -k password|private-key|token|blob [-d <text>] [--ttl <duration>] [--local]   # 顶层快捷: sm set
 sm secret get <name>                                                                                 # 仅真实物理 TTY + Hub 根密码单次交互核验（顶层快捷: sm get）
@@ -229,16 +236,23 @@ sm secret rm|remove|delete [-y|--yes] <name>                                    
 
 sm profile list|ls|show|set|clone|rm   # 外部 SSH / config profiles（-a/-f/-d/--via）
 sm run -w <name>[=ENV] [-t <duration>] [-C <cwd>] -- <cmd>...
-sm ssh <profile|machine|--host ...> [-t <duration>] [--via <machine>] -- <remote command...>
-sm transfer put [-r] [-p <profile>] [-t <duration>] [--via <machine>] <local> <remote|machine:path>
-sm transfer get [-r] [-p <profile>] [-t <duration>] [--via <machine>] <remote|machine:path> <local>
+sm ssh <profile|machine|--host ...> [--machine] [--cwd <dir>] [-t <duration>] [--via <machine>] -- <remote command...>
+sm transfer put [-r] [-M <machine>|-p <profile>] [-t <duration>] [--via <machine>] <local> <remote|machine:path>
+sm transfer get [-r] [-M <machine>|-p <profile>] [-t <duration>] [--via <machine>] <remote|machine:path> <local>
 sm http <url> [-X <method>] [-H "Name: Value"] [-d <body>|--data-stdin] [-t <duration>] [-p <profile>] [--via <machine>]
 
 sm workspace add <path> [-n <alias>] [-m readonly|workspace-dev|full] [-d <text>] [-f]
 sm workspace list|ls|show|rm
+sm workspace files <workspace> [path] [-M <machine>] [--max-depth N] [--max-entries N] [--json]
+sm workspace read <workspace> <path> [-M <machine>] [--start-line N] [--end-line N] [--max-bytes N] [--json]
+sm workspace write <workspace> <path> [-M <machine>] [--create-dirs] [--no-overwrite] [--json]      # 正文从 stdin 读取
+sm workspace edit <workspace> <path> --old <text> --new <text> [-M <machine>] [--replace-all] [--json]
+sm workspace search <workspace> <query> [-M <machine>] [--subpath <dir>] [--glob <pattern>] [--max-results N] [--context N] [--json]
+sm workspace exec <workspace> [-M <machine>] [--cwd <dir>] [-t <duration>] [--json] -- <cmd...>
 
 sm machine init <name> [--hub] [-d <text>] [--cluster-key-out <file>]
-sm machine invite                                                      # 生成一次性配对码（免传文件入群）
+sm machine invite [--ttl <duration>] [--json]                          # 生成一次性配对码（仅物理 TTY + 根密码）
+sm machine exec <machine> [-t <duration>] [--cwd <dir>] [--json] -- <cmd...> # 跨机受控机 argv 执行（仅人类，输出脱敏）
 sm machine join <name> --code <code> [--hub] [-d <text>]               # 配对码免传文件入群（首选）
 sm machine export <package.smpkg> [-k <mig-key-file>] [--include-audit]
 sm machine join <name> [package.smpkg] [-k <mig-key-file>] [--cluster-key-file <file>] [--hub]
@@ -253,6 +267,8 @@ sm sync config lan <on|off>
 sm sync config hub [--enable|--disable] [--url <url>] [--token-secret <ref>]
 
 sm hub keygen <token-file>
+sm hub init --data-dir <dir> [-k <token-file>] [--root-password-stdin]
+sm hub rebuild --hub <url> -k <token-file>                             # 新 Hub 重建 S_hub（仅物理 TTY）
 sm hub run -l <addr> --data-dir <dir> -k <token-file>
 sm hub online [--json]
 

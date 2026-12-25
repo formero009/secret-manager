@@ -70,6 +70,9 @@ pub fn allowed(principal: Principal, method: Method) -> bool {
         }
         // Plaintext secret retrieval over daemon RPC is unconditionally disabled.
         Method::SecretGet => false,
+        // Direct host command execution & host-path streaming transfer across managed peers
+        // are strictly human-only and never exposed to Agent/MCP.
+        Method::PeerExec | Method::PeerTransfer => principal == Principal::Human,
         Method::SecretSet | Method::SecretDelete => principal == Principal::Human,
         Method::ProfileSet | Method::ProfileClone | Method::ProfileDelete => {
             principal == Principal::Human
@@ -106,6 +109,8 @@ mod tests {
     fn agent_cannot_get_or_mutate() {
         assert!(!allowed(Principal::Agent, Method::SecretGet));
         assert!(!allowed(Principal::Human, Method::SecretGet));
+        assert!(!allowed(Principal::Agent, Method::PeerExec));
+        assert!(!allowed(Principal::Agent, Method::PeerTransfer));
         assert!(!allowed(Principal::Agent, Method::SecretSet));
         assert!(!allowed(Principal::Agent, Method::SecretDelete));
         assert!(!allowed(Principal::Agent, Method::SessionUnlock));
@@ -167,6 +172,8 @@ mod tests {
             Method::UseSsh,
             Method::UseHttp,
             Method::UseTransfer,
+            Method::PeerExec,
+            Method::PeerTransfer,
             Method::MachineList,
             Method::MachineInit,
             Method::MachineSet,
@@ -206,6 +213,8 @@ mod tests {
             Method::MachineInvite,
             Method::WorkspaceAdd,
             Method::WorkspaceRemove,
+            Method::PeerExec,
+            Method::PeerTransfer,
         ] {
             let err = check(Principal::Agent, m).unwrap_err();
             assert_eq!(err.code, RpcErrorCode::PermissionDenied, "{m:?}");

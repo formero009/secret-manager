@@ -30,13 +30,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{watch, Mutex};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::auth_tokens::{read_agent_token, read_peer_forward_token};
-use crate::peer::{
-    handle_stage_cleanup, handle_stage_get_chunk, handle_stage_prepare, handle_stage_put_chunk,
-    handle_sync_exchange_local, is_peer_rpc_allowed, sanitize_forwarded_params, PeerWireRequest,
-    PeerWireResponse,
-};
-use crate::rpc_client::RpcClient;
+use crate::peer::{handle_sync_exchange_local, PeerWireRequest, PeerWireResponse};
 
 pub const DEFAULT_LAN_DISCOVERY_PORT: u16 = 19876;
 pub const LAN_DISCOVERY_PORT_ENV: &str = "SM_LAN_DISCOVERY_PORT";
@@ -887,6 +881,19 @@ fn build_invite_beacon_packet(kind: &str, invite_id: &str, tcp_port: u16) -> Opt
 
 pub type OnLanSyncCallback = Arc<dyn Fn() + Send + Sync>;
 
+/// In-process daemon handler for authenticated inbound LAN peer wire requests.
+/// Keeps `peer_forward.token` strictly scoped to `Principal::Agent` while allowing
+/// verified `Principal::Human` peer requests (`peer.exec` / `peer.transfer`) to run
+/// through the exact same daemon dispatcher as Hub E2EE tunnel requests.
+pub type OnLanPeerRequestCallback = Arc<
+    dyn Fn(
+            String,
+            PeerWireRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PeerWireResponse> + Send>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanServiceKey {
     pub machine_id: String,
@@ -933,12 +940,14 @@ impl LanServiceHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn start_lan_service(
     paths: SmPaths,
     identity: LocalMachineIdentity,
     key: LanServiceKey,
     peers: Arc<LanPeerTable>,
     invites: Arc<InviteRegistry>,
+    on_peer_request: OnLanPeerRequestCallback,
     on_peer_discovered: Option<OnLanSyncCallback>,
     on_sync_merged: Option<OnLanSyncCallback>,
 ) -> anyhow::Result<LanServiceHandle> {
@@ -959,6 +968,7 @@ pub async fn start_lan_service(
         let identity = identity.clone();
         let cluster_key = Arc::clone(&cluster_key);
         let invites = Arc::clone(&invites);
+        let on_peer_request = Arc::clone(&on_peer_request);
         let on_sync_merged = on_sync_merged.clone();
         let mut shutdown_rx = shutdown_rx.clone();
         tokio::spawn(async move {
@@ -977,6 +987,7 @@ pub async fn start_lan_service(
                         let identity = identity.clone();
                         let cluster_key = Arc::clone(&cluster_key);
                         let invites = Arc::clone(&invites);
+                        let on_peer_request = Arc::clone(&on_peer_request);
                         let on_sync_merged = on_sync_merged.clone();
                         tokio::spawn(async move {
                             if let Err(err) = handle_lan_tcp_connection(
@@ -985,6 +996,7 @@ pub async fn start_lan_service(
                                 &identity,
                                 &cluster_key,
                                 &invites,
+                                &on_peer_request,
                                 on_sync_merged.as_ref(),
                             )
                             .await
@@ -1320,6 +1332,7 @@ async fn handle_lan_tcp_connection(
     identity: &LocalMachineIdentity,
     cluster_key: &[u8; 32],
     invites: &InviteRegistry,
+    on_peer_request: &OnLanPeerRequestCallback,
     on_sync_merged: Option<&OnLanSyncCallback>,
 ) -> anyhow::Result<()> {
     let _ = stream.set_nodelay(true);
@@ -1452,83 +1465,26 @@ async fn handle_lan_tcp_connection(
         return Ok(());
     };
 
-    let resp =
-        dispatch_lan_peer_request(paths, identity, &hello.machine_id, req, on_sync_merged).await;
+    let resp = dispatch_lan_peer_request(
+        paths,
+        &hello.machine_id,
+        req,
+        on_peer_request,
+        on_sync_merged,
+    )
+    .await;
     write_enc_frame(&mut stream, &keys.s2c_key, "s2c", &mut tx_seq, &resp).await?;
     Ok(())
 }
 
 async fn dispatch_lan_peer_request(
     paths: &SmPaths,
-    identity: &LocalMachineIdentity,
     from_machine_id: &str,
     req: PeerWireRequest,
+    on_peer_request: &OnLanPeerRequestCallback,
     on_sync_merged: Option<&OnLanSyncCallback>,
 ) -> PeerWireResponse {
     match req {
-        PeerWireRequest::PeerRpc { method, params, .. } => {
-            if !is_peer_rpc_allowed(&method) {
-                let _ = audit_append(
-                    paths,
-                    &AuditEvent::new("agent", &format!("lan-peer-rpc:{method}"))
-                        .with_host(from_machine_id)
-                        .with_result("permission_denied")
-                        .with_error_code("permission_denied"),
-                );
-                return PeerWireResponse::failure(RpcError::permission_denied(format!(
-                    "method '{method}' is not allowed over LAN peer transport"
-                )));
-            }
-            let sanitized = match sanitize_forwarded_params(&method, params, Some(identity)) {
-                Ok(v) => v,
-                Err(e) => return PeerWireResponse::failure(e),
-            };
-            // Bridge inbound LAN PeerRpc strictly through local `peer_forward.token`
-            // so the daemon enforces `Principal::Agent` + `CallOrigin::PeerForwarded`.
-            let agent_token = match read_agent_token(paths) {
-                Ok(t) => t,
-                Err(e) => {
-                    return PeerWireResponse::failure(RpcError::new(
-                        RpcErrorCode::Internal,
-                        format!("read agent token failed: {e}"),
-                    ));
-                }
-            };
-            let peer_fwd_token = match read_peer_forward_token(paths) {
-                Ok(t) => t,
-                Err(e) => {
-                    return PeerWireResponse::failure(RpcError::new(
-                        RpcErrorCode::Internal,
-                        format!("read peer_forward token failed: {e}"),
-                    ));
-                }
-            };
-            let mut client = match RpcClient::connect_peer_forwarded(
-                &paths.socket_path(),
-                agent_token.as_str(),
-                peer_fwd_token.as_str(),
-            )
-            .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    return PeerWireResponse::failure(RpcError::new(
-                        RpcErrorCode::Internal,
-                        format!("local daemon bridge connect failed: {e}"),
-                    ));
-                }
-            };
-            match client.call_raw(&method, sanitized).await {
-                Ok(val) => PeerWireResponse::success(val),
-                Err(err) => {
-                    if let Some(rpc_err) = err.downcast_ref::<RpcError>() {
-                        PeerWireResponse::failure(rpc_err.clone())
-                    } else {
-                        PeerWireResponse::failure(RpcError::exec_failed(err.to_string()))
-                    }
-                }
-            }
-        }
         PeerWireRequest::SyncExchange {
             sealed_bundle_b64, ..
         } => match handle_sync_exchange_local(paths, &sealed_bundle_b64, Some(from_machine_id)) {
@@ -1540,40 +1496,7 @@ async fn dispatch_lan_peer_request(
             }
             Err(e) => PeerWireResponse::failure(e),
         },
-        PeerWireRequest::TransferStagePrepare {
-            recursive,
-            file_name,
-        } => match handle_stage_prepare(paths, recursive, file_name.as_deref()) {
-            Ok(res) => PeerWireResponse::success(res),
-            Err(e) => PeerWireResponse::failure(e),
-        },
-        PeerWireRequest::TransferStagePutChunk {
-            stage_id,
-            file_name,
-            chunk_b64,
-            append,
-        } => match handle_stage_put_chunk(paths, &stage_id, &file_name, &chunk_b64, append) {
-            Ok(res) => PeerWireResponse::success(res),
-            Err(e) => PeerWireResponse::failure(e),
-        },
-        PeerWireRequest::TransferStageGetChunk {
-            stage_id,
-            file_name,
-            offset,
-            max_bytes,
-        } => match handle_stage_get_chunk(paths, &stage_id, &file_name, offset, max_bytes) {
-            Ok(res) => PeerWireResponse::success(res),
-            Err(e) => PeerWireResponse::failure(e),
-        },
-        PeerWireRequest::TransferStageCleanup { stage_id } => {
-            match handle_stage_cleanup(paths, &stage_id) {
-                Ok(res) => PeerWireResponse::success(res),
-                Err(e) => PeerWireResponse::failure(e),
-            }
-        }
-        PeerWireRequest::Sealed { .. } => PeerWireResponse::failure(RpcError::invalid_params(
-            "nested sealed request is not allowed inside LAN E2EE session",
-        )),
+        other => on_peer_request(from_machine_id.to_string(), other).await,
     }
 }
 

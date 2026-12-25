@@ -19,26 +19,27 @@ use sm_actions::{
 use sm_core::platform::private_fs;
 use sm_core::{
     audit_append, combine_master_shares, current_platform, derive_cluster_id,
-    list_retired_machine_ids, resolve_expires_at_patch, validate_ssh_host, validate_ssh_user,
-    validate_strict_host_key_checking, AuditEvent, ConfigProfileInput, DeviceCapsule,
-    DeviceKeystore, HubAuthToken, LocalBackoff, LocalMachineIdentity, MachineRecord, MachineStore,
-    MasterKey, Policy, Profile, ProfileAction, ProfileAuth, ProfileStore, SecretKind, SmPaths,
-    SshProfileInput, SyncConfig, SyncScope, Vault, WorkspaceMode, WorkspaceStore,
+    list_retired_machine_ids, resolve_expires_at_patch, validate_machine_id, validate_ssh_host,
+    validate_ssh_user, validate_strict_host_key_checking, AuditEvent, ConfigProfileInput,
+    DeviceCapsule, DeviceKeystore, HubAuthToken, LocalBackoff, LocalMachineIdentity, MachineRecord,
+    MachineStore, MasterKey, Policy, Profile, ProfileAction, ProfileAuth, ProfileStore, SecretKind,
+    SmPaths, SshProfileInput, SyncConfig, SyncScope, Vault, WorkspaceMode, WorkspaceStore,
 };
 use sm_rpc::{
     allowed, AuthParams, HelloResult, HubOnlinePeerItem, HubOnlineResult, JsonRpcRequest,
     JsonRpcResponse, MachineDeleteParams, MachineInitParams, MachineInitResult,
     MachineInviteParams, MachineInviteResult, MachineListItem, MachineListResult, MachineSetParams,
-    MachineSetResult, Method, NameParams, OfflineUnlockParams, OkResult, Principal,
-    ProfileCloneParams, ProfileGetResult, ProfileListItem, ProfileListParams, ProfileListResult,
-    ProfileSetParams, ProfileSetResult, RpcError, RpcErrorCode, SecretDescribeResult,
-    SecretListEntry, SecretListResult, SecretSetParams, SecretSetResult, SessionStatusResult,
-    SyncPeerReport, SyncRunParams, SyncRunResult, SyncStatusResult, TransferDirection,
-    UseHttpParams, UseHttpResult, UseRunParams, UseRunResult, UseSshAuth, UseSshParams,
-    UseSshResult, UseTransferParams, UseTransferResult, WorkspaceAddParams, WorkspaceAddResult,
-    WorkspaceEditParams, WorkspaceExecParams, WorkspaceItem, WorkspaceListParams,
-    WorkspaceListResult, WorkspaceLsParams, WorkspaceReadParams, WorkspaceRemoveParams,
-    WorkspaceSearchParams, WorkspaceWriteParams, DAEMON_API_ID,
+    MachineSetResult, Method, NameParams, OfflineUnlockParams, OkResult, PeerExecParams,
+    PeerExecResult, PeerTransferParams, Principal, ProfileCloneParams, ProfileGetResult,
+    ProfileListItem, ProfileListParams, ProfileListResult, ProfileSetParams, ProfileSetResult,
+    RpcError, RpcErrorCode, SecretDescribeResult, SecretListEntry, SecretListResult,
+    SecretSetParams, SecretSetResult, SessionStatusResult, SyncPeerReport, SyncRunParams,
+    SyncRunResult, SyncStatusResult, TransferDirection, UseHttpParams, UseHttpResult, UseRunParams,
+    UseRunResult, UseSshAuth, UseSshParams, UseSshResult, UseTransferParams, UseTransferResult,
+    WorkspaceAddParams, WorkspaceAddResult, WorkspaceEditParams, WorkspaceExecParams,
+    WorkspaceItem, WorkspaceListParams, WorkspaceListResult, WorkspaceLsParams,
+    WorkspaceReadParams, WorkspaceRemoveParams, WorkspaceSearchParams, WorkspaceWriteParams,
+    DAEMON_API_ID,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify};
@@ -173,6 +174,7 @@ pub struct DaemonState {
     lan_peers: Arc<crate::lan::LanPeerTable>,
     invites: Arc<crate::lan::InviteRegistry>,
     lan_service: Arc<Mutex<Option<crate::lan::LanServiceHandle>>>,
+    peer_transfers: Arc<Mutex<crate::peer_transfer::PeerTransferSessions>>,
     auto_sync: AutoSyncController,
     sync_run_lock: Arc<Mutex<()>>,
 }
@@ -189,6 +191,9 @@ impl DaemonState {
             lan_peers: Arc::new(crate::lan::LanPeerTable::default()),
             invites: Arc::new(crate::lan::InviteRegistry::default()),
             lan_service: Arc::new(Mutex::new(None)),
+            peer_transfers: Arc::new(Mutex::new(
+                crate::peer_transfer::PeerTransferSessions::default(),
+            )),
             auto_sync: AutoSyncController::default(),
             sync_run_lock: Arc::new(Mutex::new(())),
         }
@@ -552,74 +557,87 @@ fn refresh_hub_tunnel_if_configured<'a>(
     })
 }
 
-async fn refresh_lan_service_if_configured(state: &Arc<Mutex<DaemonState>>) {
-    let (lan_slot, paths, lan_peers, invites, desired) = {
-        let st = state.lock().await;
-        let slot = Arc::clone(&st.lan_service);
-        let paths = st.paths.clone();
-        let lan_peers = Arc::clone(&st.lan_peers);
-        let invites = Arc::clone(&st.invites);
-        let desired = compute_desired_lan_service(&st.paths, st.keys.revoked);
-        (slot, paths, lan_peers, invites, desired)
-    };
+fn refresh_lan_service_if_configured<'a>(
+    state: &'a Arc<Mutex<DaemonState>>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        let (lan_slot, paths, lan_peers, invites, desired) = {
+            let st = state.lock().await;
+            let slot = Arc::clone(&st.lan_service);
+            let paths = st.paths.clone();
+            let lan_peers = Arc::clone(&st.lan_peers);
+            let invites = Arc::clone(&st.invites);
+            let desired = compute_desired_lan_service(&st.paths, st.keys.revoked);
+            (slot, paths, lan_peers, invites, desired)
+        };
 
-    let mut slot_guard = lan_slot.lock().await;
-    match desired {
-        Some((key, identity)) => {
-            if slot_guard.as_ref().is_some_and(|active| active.key == key) {
-                return;
-            }
-            if let Some(old) = slot_guard.take() {
-                old.shutdown().await;
-            }
-            lan_peers.clear();
-            let state_for_discover = Arc::clone(state);
-            let on_peer_discovered: crate::lan::OnLanSyncCallback = Arc::new(move || {
-                let st = Arc::clone(&state_for_discover);
-                tokio::spawn(async move {
-                    trigger_auto_sync_if_enabled(&st).await;
+        let mut slot_guard = lan_slot.lock().await;
+        match desired {
+            Some((key, identity)) => {
+                if slot_guard.as_ref().is_some_and(|active| active.key == key) {
+                    return;
+                }
+                if let Some(old) = slot_guard.take() {
+                    old.shutdown().await;
+                }
+                lan_peers.clear();
+                let state_for_discover = Arc::clone(state);
+                let on_peer_discovered: crate::lan::OnLanSyncCallback = Arc::new(move || {
+                    let st = Arc::clone(&state_for_discover);
+                    tokio::spawn(async move {
+                        trigger_auto_sync_if_enabled(&st).await;
+                    });
                 });
-            });
-            let state_for_merged = Arc::clone(state);
-            let on_sync_merged: crate::lan::OnLanSyncCallback = Arc::new(move || {
-                let st = Arc::clone(&state_for_merged);
-                tokio::spawn(async move {
-                    let paths = st.lock().await.paths.clone();
-                    if let Ok(retired) = list_retired_machine_ids(&paths) {
-                        if !retired.is_empty() {
-                            revoke_machines_on_hub_best_effort(&paths, retired).await;
+                let state_for_merged = Arc::clone(state);
+                let on_sync_merged: crate::lan::OnLanSyncCallback = Arc::new(move || {
+                    let st = Arc::clone(&state_for_merged);
+                    tokio::spawn(async move {
+                        let paths = st.lock().await.paths.clone();
+                        if let Ok(retired) = list_retired_machine_ids(&paths) {
+                            if !retired.is_empty() {
+                                revoke_machines_on_hub_best_effort(&paths, retired).await;
+                            }
                         }
-                    }
-                    ensure_online_master(&st).await;
-                    Box::pin(refresh_hub_tunnel_if_configured(&st)).await;
+                        ensure_online_master(&st).await;
+                        Box::pin(refresh_hub_tunnel_if_configured(&st)).await;
+                    });
                 });
-            });
-            match crate::lan::start_lan_service(
-                paths,
-                identity,
-                key,
-                lan_peers,
-                invites,
-                Some(on_peer_discovered),
-                Some(on_sync_merged),
-            )
-            .await
-            {
-                Ok(handle) => {
-                    *slot_guard = Some(handle);
-                }
-                Err(err) => {
-                    tracing::warn!("failed to start LAN discovery/TCP service: {err:#}");
+                let state_for_peer_req = Arc::clone(state);
+                let on_peer_request: crate::lan::OnLanPeerRequestCallback =
+                    Arc::new(move |from_machine_id, req| {
+                        let st = Arc::clone(&state_for_peer_req);
+                        Box::pin(async move {
+                            handle_peer_wire_request(st, from_machine_id, req, "lan").await
+                        })
+                    });
+                match crate::lan::start_lan_service(
+                    paths,
+                    identity,
+                    key,
+                    lan_peers,
+                    invites,
+                    on_peer_request,
+                    Some(on_peer_discovered),
+                    Some(on_sync_merged),
+                )
+                .await
+                {
+                    Ok(handle) => {
+                        *slot_guard = Some(handle);
+                    }
+                    Err(err) => {
+                        tracing::warn!("failed to start LAN discovery/TCP service: {err:#}");
+                    }
                 }
             }
-        }
-        None => {
-            if let Some(old) = slot_guard.take() {
-                old.shutdown().await;
+            None => {
+                if let Some(old) = slot_guard.take() {
+                    old.shutdown().await;
+                }
+                lan_peers.clear();
             }
-            lan_peers.clear();
         }
-    }
+    })
 }
 
 fn compute_desired_lan_service(
@@ -710,11 +728,6 @@ fn compute_desired_hub_tunnel(
 }
 
 /// Handle a decrypted & E2EE-authenticated request arriving over the Hub reverse tunnel.
-///
-/// Enforces strict peer RPC security boundaries:
-/// - Strictly allowlisted non-privileged methods only (`PEER_RPC_ALLOWLIST`);
-/// - Forced `Principal::Agent` privilege boundary (no `secret.get` / mutations);
-/// - Forced `max_hops = 1` anti-loop (`forwarded_via = true`).
 async fn handle_hub_tunnel_request(
     state: Arc<Mutex<DaemonState>>,
     from_machine_id: String,
@@ -729,123 +742,406 @@ async fn handle_hub_tunnel_request(
             .unwrap();
         }
     };
+    let resp = handle_peer_wire_request(state, from_machine_id, req, "hub").await;
+    serde_json::to_value(resp).unwrap()
+}
 
-    let paths = {
+/// Shared inbound peer wire dispatcher for both LAN TCP (`SMTCP02\0`) and Hub E2EE (`SME2EE1\0`).
+///
+/// Enforces strict peer security boundaries:
+/// - Source machine ID must be valid and not retired in `TombstoneStore` (fail-closed);
+/// - `Principal::Agent` is strictly limited to `PEER_RPC_ALLOWLIST` and unconditionally
+///   denied `peer.exec`, host-path `peer.transfer`, secret plaintext, and mutations;
+/// - `Principal::Human` (bound by the initiating daemon's authenticated `human.token`
+///   inside the E2EE frame) additionally allows `peer.exec` and host-path streaming
+///   `peer.transfer` (requiring unlocked/offline-unlocked vault and sensitive path guards);
+/// - Plaintext `secret.get`, secret/profile/machine mutations, policy edits, and `use.run`
+///   remain unconditionally forbidden across peer transports for ALL principals;
+/// - Strict `max_hops = 1` anti-loop enforcement.
+async fn handle_peer_wire_request(
+    state: Arc<Mutex<DaemonState>>,
+    from_machine_id: String,
+    req: crate::peer::PeerWireRequest,
+    transport_name: &str,
+) -> crate::peer::PeerWireResponse {
+    let (paths, peer_transfers) = {
         let st = state.lock().await;
-        st.paths.clone()
+        (st.paths.clone(), Arc::clone(&st.peer_transfers))
     };
 
-    let resp = match req {
-        crate::peer::PeerWireRequest::PeerRpc { method, params, .. } => {
-            if !crate::peer::is_peer_rpc_allowed(&method) {
-                let denied_method = format!("hub-peer-rpc:{method}");
+    if validate_machine_id(&from_machine_id).is_err() {
+        return crate::peer::PeerWireResponse::failure(RpcError::permission_denied(
+            "invalid source machine_id",
+        ));
+    }
+    let is_retired = list_retired_machine_ids(&paths)
+        .map(|ids| ids.iter().any(|id| id == &from_machine_id))
+        .unwrap_or(false);
+    if is_retired {
+        let _ = audit_append(
+            &paths,
+            &AuditEvent::new("peer", &format!("{transport_name}-peer-retired"))
+                .with_host(&from_machine_id)
+                .with_result("permission_denied")
+                .with_error_code("permission_denied"),
+        );
+        return crate::peer::PeerWireResponse::failure(RpcError::permission_denied(format!(
+            "source machine '{from_machine_id}' has been retired"
+        )));
+    }
+
+    match req {
+        crate::peer::PeerWireRequest::PeerRpc {
+            method,
+            params,
+            caller_principal,
+            ..
+        } => {
+            if !crate::peer::is_peer_rpc_allowed_for(&method, caller_principal) {
+                let denied_method = format!("{transport_name}-peer-rpc:{method}");
                 let _ = audit_append(
                     &paths,
-                    &AuditEvent::new("agent", &denied_method)
+                    &AuditEvent::new(caller_principal.as_str(), &denied_method)
                         .with_host(&from_machine_id)
                         .with_result("permission_denied")
                         .with_error_code("permission_denied"),
                 );
-                crate::peer::PeerWireResponse::failure(RpcError::permission_denied(format!(
-                    "method '{method}' is not allowed over hub peer tunnel"
-                )))
-            } else {
-                match Method::parse(&method) {
-                    None => {
-                        crate::peer::PeerWireResponse::failure(RpcError::method_not_found(&method))
-                    }
-                    Some(parsed_method) if !allowed(Principal::Agent, parsed_method) => {
-                        let denied_method = format!("hub-peer-rpc:{method}");
-                        let _ = audit_append(
-                            &paths,
-                            &AuditEvent::new("agent", &denied_method)
-                                .with_host(&from_machine_id)
-                                .with_result("permission_denied")
-                                .with_error_code("permission_denied"),
-                        );
-                        crate::peer::PeerWireResponse::failure(RpcError::permission_denied(
-                            format!("principal 'agent' is not allowed to call '{method}'"),
-                        ))
-                    }
-                    Some(parsed_method) => {
-                        let local_identity =
-                            LocalMachineIdentity::load_optional(&paths).ok().flatten();
-                        match crate::peer::sanitize_forwarded_params(
-                            &method,
-                            params,
-                            local_identity.as_ref(),
-                        ) {
-                            Err(e) => crate::peer::PeerWireResponse::failure(e),
-                            Ok(sanitized) => {
-                                let res = match parsed_method {
-                                    Method::MachineList => handle_machine_list(&state).await,
-                                    Method::WorkspaceList => {
-                                        handle_workspace_list(&state, Principal::Agent, sanitized)
-                                            .await
-                                    }
-                                    Method::WorkspaceLs => {
-                                        handle_workspace_ls(&state, Principal::Agent, sanitized)
-                                            .await
-                                    }
-                                    Method::WorkspaceSearch => {
-                                        handle_workspace_search(&state, Principal::Agent, sanitized)
-                                            .await
-                                    }
-                                    Method::WorkspaceRead => {
-                                        handle_workspace_read(&state, Principal::Agent, sanitized)
-                                            .await
-                                    }
-                                    Method::WorkspaceEdit => {
-                                        handle_workspace_edit(&state, Principal::Agent, sanitized)
-                                            .await
-                                    }
-                                    Method::WorkspaceWrite => {
-                                        handle_workspace_write(&state, Principal::Agent, sanitized)
-                                            .await
-                                    }
-                                    Method::WorkspaceExec => {
-                                        handle_workspace_exec(&state, Principal::Agent, sanitized)
-                                            .await
-                                    }
-                                    Method::UseSsh => {
-                                        handle_use_ssh(
-                                            &state,
-                                            Principal::Agent,
-                                            CallOrigin::PeerForwarded,
-                                            sanitized,
-                                        )
-                                        .await
-                                    }
-                                    Method::UseHttp => {
-                                        handle_use_http(
-                                            &state,
-                                            Principal::Agent,
-                                            CallOrigin::PeerForwarded,
-                                            sanitized,
-                                        )
-                                        .await
-                                    }
-                                    Method::UseTransfer => {
-                                        handle_use_transfer(
-                                            &state,
-                                            Principal::Agent,
-                                            CallOrigin::PeerForwarded,
-                                            sanitized,
-                                        )
-                                        .await
-                                    }
-                                    _ => Err(RpcError::permission_denied(format!(
-                                        "method '{method}' is not allowed over hub peer tunnel"
-                                    ))),
-                                };
-                                match res {
-                                    Ok(v) => crate::peer::PeerWireResponse::success(v),
-                                    Err(e) => crate::peer::PeerWireResponse::failure(e),
-                                }
-                            }
-                        }
-                    }
+                return crate::peer::PeerWireResponse::failure(RpcError::permission_denied(
+                    format!(
+                        "method '{method}' is not allowed for principal '{}' over {transport_name} peer transport",
+                        caller_principal.as_str()
+                    ),
+                ));
+            }
+            let Some(parsed_method) = Method::parse(&method) else {
+                return crate::peer::PeerWireResponse::failure(RpcError::method_not_found(&method));
+            };
+            if !allowed(caller_principal, parsed_method) {
+                let denied_method = format!("{transport_name}-peer-rpc:{method}");
+                let _ = audit_append(
+                    &paths,
+                    &AuditEvent::new(caller_principal.as_str(), &denied_method)
+                        .with_host(&from_machine_id)
+                        .with_result("permission_denied")
+                        .with_error_code("permission_denied"),
+                );
+                return crate::peer::PeerWireResponse::failure(RpcError::permission_denied(
+                    format!(
+                        "principal '{}' is not allowed to call '{method}'",
+                        caller_principal.as_str()
+                    ),
+                ));
+            }
+
+            if parsed_method == Method::PeerExec {
+                if caller_principal != Principal::Human {
+                    return crate::peer::PeerWireResponse::failure(RpcError::permission_denied(
+                        "peer.exec is strictly human-only",
+                    ));
                 }
+                return match execute_peer_exec_local(
+                    &state,
+                    &from_machine_id,
+                    transport_name,
+                    params,
+                )
+                .await
+                {
+                    Ok(v) => crate::peer::PeerWireResponse::success(v),
+                    Err(e) => crate::peer::PeerWireResponse::failure(e),
+                };
+            }
+
+            let local_identity = LocalMachineIdentity::load_optional(&paths).ok().flatten();
+            let sanitized = match crate::peer::sanitize_forwarded_params(
+                &method,
+                params,
+                local_identity.as_ref(),
+            ) {
+                Ok(v) => v,
+                Err(e) => return crate::peer::PeerWireResponse::failure(e),
+            };
+            let res = match parsed_method {
+                Method::MachineList => handle_machine_list(&state).await,
+                Method::WorkspaceList => {
+                    handle_workspace_list(&state, caller_principal, sanitized).await
+                }
+                Method::WorkspaceLs => {
+                    handle_workspace_ls(&state, caller_principal, sanitized).await
+                }
+                Method::WorkspaceSearch => {
+                    handle_workspace_search(&state, caller_principal, sanitized).await
+                }
+                Method::WorkspaceRead => {
+                    handle_workspace_read(&state, caller_principal, sanitized).await
+                }
+                Method::WorkspaceEdit => {
+                    handle_workspace_edit(&state, caller_principal, sanitized).await
+                }
+                Method::WorkspaceWrite => {
+                    handle_workspace_write(&state, caller_principal, sanitized).await
+                }
+                Method::WorkspaceExec => {
+                    handle_workspace_exec(&state, caller_principal, sanitized).await
+                }
+                Method::UseSsh => {
+                    handle_use_ssh(
+                        &state,
+                        caller_principal,
+                        CallOrigin::PeerForwarded,
+                        sanitized,
+                    )
+                    .await
+                }
+                Method::UseHttp => {
+                    handle_use_http(
+                        &state,
+                        caller_principal,
+                        CallOrigin::PeerForwarded,
+                        sanitized,
+                    )
+                    .await
+                }
+                Method::UseTransfer => {
+                    handle_use_transfer(
+                        &state,
+                        caller_principal,
+                        CallOrigin::PeerForwarded,
+                        sanitized,
+                    )
+                    .await
+                }
+                _ => Err(RpcError::permission_denied(format!(
+                    "method '{method}' is not allowed over {transport_name} peer transport"
+                ))),
+            };
+            match res {
+                Ok(v) => crate::peer::PeerWireResponse::success(v),
+                Err(e) => crate::peer::PeerWireResponse::failure(e),
+            }
+        }
+        crate::peer::PeerWireRequest::PeerTransferUploadInit {
+            recursive,
+            remote_path,
+            expected_bytes,
+            caller_principal,
+            ..
+        } => {
+            if caller_principal != Principal::Human {
+                let _ = audit_append(
+                    &paths,
+                    &AuditEvent::new(
+                        caller_principal.as_str(),
+                        &format!("{transport_name}-peer-transfer:put"),
+                    )
+                    .with_host(&from_machine_id)
+                    .with_result("permission_denied")
+                    .with_error_code("permission_denied"),
+                );
+                return crate::peer::PeerWireResponse::failure(RpcError::permission_denied(
+                    "peer.transfer is strictly human-only",
+                ));
+            }
+            ensure_online_master(&state).await;
+            let master = {
+                let mut st = state.lock().await;
+                st.keys.effective_master()
+            };
+            let Some(master) = master else {
+                return crate::peer::PeerWireResponse::failure(RpcError::locked());
+            };
+            let policy = match Policy::load_verified(&paths, &master) {
+                Ok(pol) => pol,
+                Err(e) => return crate::peer::PeerWireResponse::failure(RpcError::from_core(&e)),
+            };
+            let res = crate::peer_transfer::handle_upload_init(
+                &paths,
+                &peer_transfers,
+                &from_machine_id,
+                recursive,
+                &remote_path,
+                expected_bytes,
+                policy.transfer.max_bytes_human,
+            )
+            .await;
+            let mut ev = AuditEvent::new("human", "peer.transfer.recv_init")
+                .with_host(&from_machine_id)
+                .with_remote_path(&remote_path);
+            match &res {
+                Ok(_) => ev = ev.with_result("ok"),
+                Err(err) => ev = ev.with_result("error").with_error_code(err.code.as_str()),
+            }
+            let _ = audit_append(&paths, &ev);
+            match res {
+                Ok(v) => crate::peer::PeerWireResponse::success(v),
+                Err(e) => crate::peer::PeerWireResponse::failure(e),
+            }
+        }
+        crate::peer::PeerWireRequest::PeerTransferUploadChunk {
+            transfer_id,
+            chunk_b64,
+            offset,
+            caller_principal,
+        } => {
+            if caller_principal != Principal::Human {
+                return crate::peer::PeerWireResponse::failure(RpcError::permission_denied(
+                    "peer.transfer is strictly human-only",
+                ));
+            }
+            ensure_online_master(&state).await;
+            if !state.lock().await.keys.is_unlocked() {
+                return crate::peer::PeerWireResponse::failure(RpcError::locked());
+            }
+            match crate::peer_transfer::handle_upload_chunk(
+                &peer_transfers,
+                &from_machine_id,
+                &transfer_id,
+                &chunk_b64,
+                offset,
+            )
+            .await
+            {
+                Ok(v) => crate::peer::PeerWireResponse::success(v),
+                Err(e) => crate::peer::PeerWireResponse::failure(e),
+            }
+        }
+        crate::peer::PeerWireRequest::PeerTransferUploadFinish {
+            transfer_id,
+            sha256,
+            mode,
+            caller_principal,
+        } => {
+            if caller_principal != Principal::Human {
+                return crate::peer::PeerWireResponse::failure(RpcError::permission_denied(
+                    "peer.transfer is strictly human-only",
+                ));
+            }
+            ensure_online_master(&state).await;
+            if !state.lock().await.keys.is_unlocked() {
+                return crate::peer::PeerWireResponse::failure(RpcError::locked());
+            }
+            let res = crate::peer_transfer::handle_upload_finish(
+                &paths,
+                &peer_transfers,
+                &from_machine_id,
+                &transfer_id,
+                &sha256,
+                mode,
+            )
+            .await;
+            let mut ev =
+                AuditEvent::new("human", "peer.transfer.recv_finish").with_host(&from_machine_id);
+            match &res {
+                Ok(_) => ev = ev.with_result("ok"),
+                Err(err) => ev = ev.with_result("error").with_error_code(err.code.as_str()),
+            }
+            let _ = audit_append(&paths, &ev);
+            match res {
+                Ok(v) => crate::peer::PeerWireResponse::success(v),
+                Err(e) => crate::peer::PeerWireResponse::failure(e),
+            }
+        }
+        crate::peer::PeerWireRequest::PeerTransferDownloadInit {
+            recursive,
+            remote_path,
+            caller_principal,
+            ..
+        } => {
+            if caller_principal != Principal::Human {
+                let _ = audit_append(
+                    &paths,
+                    &AuditEvent::new(
+                        caller_principal.as_str(),
+                        &format!("{transport_name}-peer-transfer:get"),
+                    )
+                    .with_host(&from_machine_id)
+                    .with_result("permission_denied")
+                    .with_error_code("permission_denied"),
+                );
+                return crate::peer::PeerWireResponse::failure(RpcError::permission_denied(
+                    "peer.transfer is strictly human-only",
+                ));
+            }
+            ensure_online_master(&state).await;
+            let master = {
+                let mut st = state.lock().await;
+                st.keys.effective_master()
+            };
+            let Some(master) = master else {
+                return crate::peer::PeerWireResponse::failure(RpcError::locked());
+            };
+            let policy = match Policy::load_verified(&paths, &master) {
+                Ok(pol) => pol,
+                Err(e) => return crate::peer::PeerWireResponse::failure(RpcError::from_core(&e)),
+            };
+            let res = crate::peer_transfer::handle_download_init(
+                &paths,
+                &peer_transfers,
+                &from_machine_id,
+                recursive,
+                &remote_path,
+                policy.transfer.max_bytes_human,
+            )
+            .await;
+            let mut ev = AuditEvent::new("human", "peer.transfer.send_init")
+                .with_host(&from_machine_id)
+                .with_remote_path(&remote_path);
+            match &res {
+                Ok(_) => ev = ev.with_result("ok"),
+                Err(err) => ev = ev.with_result("error").with_error_code(err.code.as_str()),
+            }
+            let _ = audit_append(&paths, &ev);
+            match res {
+                Ok(v) => crate::peer::PeerWireResponse::success(v),
+                Err(e) => crate::peer::PeerWireResponse::failure(e),
+            }
+        }
+        crate::peer::PeerWireRequest::PeerTransferDownloadChunk {
+            transfer_id,
+            offset,
+            max_bytes,
+            caller_principal,
+        } => {
+            if caller_principal != Principal::Human {
+                return crate::peer::PeerWireResponse::failure(RpcError::permission_denied(
+                    "peer.transfer is strictly human-only",
+                ));
+            }
+            ensure_online_master(&state).await;
+            if !state.lock().await.keys.is_unlocked() {
+                return crate::peer::PeerWireResponse::failure(RpcError::locked());
+            }
+            match crate::peer_transfer::handle_download_chunk(
+                &peer_transfers,
+                &from_machine_id,
+                &transfer_id,
+                offset,
+                max_bytes,
+            )
+            .await
+            {
+                Ok(v) => crate::peer::PeerWireResponse::success(v),
+                Err(e) => crate::peer::PeerWireResponse::failure(e),
+            }
+        }
+        crate::peer::PeerWireRequest::PeerTransferAbort {
+            transfer_id,
+            caller_principal,
+        } => {
+            if caller_principal != Principal::Human {
+                return crate::peer::PeerWireResponse::failure(RpcError::permission_denied(
+                    "peer.transfer is strictly human-only",
+                ));
+            }
+            match crate::peer_transfer::handle_abort(
+                &peer_transfers,
+                &from_machine_id,
+                &transfer_id,
+            )
+            .await
+            {
+                Ok(v) => crate::peer::PeerWireResponse::success(v),
+                Err(e) => crate::peer::PeerWireResponse::failure(e),
             }
         }
         crate::peer::PeerWireRequest::SyncExchange {
@@ -898,13 +1194,11 @@ async fn handle_hub_tunnel_request(
             }
         }
         crate::peer::PeerWireRequest::Sealed { .. } => {
-            crate::peer::PeerWireResponse::failure(RpcError::invalid_params(
-                "nested sealed peer request is not allowed inside hub E2EE tunnel",
-            ))
+            crate::peer::PeerWireResponse::failure(RpcError::invalid_params(format!(
+                "nested sealed peer request is not allowed inside {transport_name} E2EE session"
+            )))
         }
-    };
-
-    serde_json::to_value(resp).unwrap()
+    }
 }
 
 pub async fn run_foreground(paths: SmPaths) -> anyhow::Result<()> {
@@ -1496,6 +1790,8 @@ async fn handle_method(
         Method::UseSsh => handle_use_ssh(state, principal, origin, params).await,
         Method::UseHttp => handle_use_http(state, principal, origin, params).await,
         Method::UseTransfer => handle_use_transfer(state, principal, origin, params).await,
+        Method::PeerExec => handle_peer_exec(state, principal, params).await,
+        Method::PeerTransfer => handle_peer_transfer(state, principal, params).await,
         Method::MachineList => handle_machine_list(state).await,
         Method::MachineInit => handle_machine_init(state, params).await,
         Method::MachineSet => handle_machine_set(state, params).await,
@@ -1759,6 +2055,7 @@ async fn handle_use_ssh(
             &vault_copy,
             &target_machine,
             Some(&lan_peers),
+            principal,
             "use.ssh",
             serde_json::to_value(&forwarded).unwrap(),
             timeout_ms,
@@ -2597,6 +2894,7 @@ async fn handle_use_http(
             &vault_copy,
             &target_machine,
             Some(&lan_peers),
+            principal,
             "use.http",
             serde_json::to_value(&forwarded).unwrap(),
             timeout_ms,
@@ -3024,6 +3322,7 @@ async fn handle_use_transfer_via_machine(
                     &vault_copy,
                     target_machine,
                     transport,
+                    principal,
                     "use.transfer",
                     serde_json::to_value(&forwarded).unwrap(),
                     timeout_ms.saturating_add(10_000),
@@ -3042,6 +3341,7 @@ async fn handle_use_transfer_via_machine(
                     &vault_copy,
                     target_machine,
                     transport,
+                    principal,
                     "use.transfer",
                     serde_json::to_value(&forwarded).unwrap(),
                     timeout_ms.saturating_add(10_000),
@@ -3130,6 +3430,320 @@ async fn handle_use_transfer_via_machine(
 
     let res = relay_outcome?;
     Ok(serde_json::to_value(res).unwrap())
+}
+
+// --- peer.exec & peer.transfer (human-only, direct cluster peers) ---
+
+async fn run_peer_exec_argv(
+    argv: &[String],
+    cwd: Option<&Path>,
+    timeout_ms: u64,
+    max_output_bytes: usize,
+) -> Result<(Option<i32>, Vec<u8>, Vec<u8>, bool, bool), RpcError> {
+    use tokio::io::AsyncReadExt;
+
+    let mut cmd = tokio::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| RpcError::exec_failed(format!("spawn '{}': {e}", argv[0])))?;
+    let mut stdout = child.stdout.take().expect("stdout piped");
+    let mut stderr = child.stderr.take().expect("stderr piped");
+
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut truncated = false;
+        loop {
+            let n = stdout.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            let remain = max_output_bytes.saturating_sub(buf.len());
+            if remain == 0 {
+                truncated = true;
+                continue;
+            }
+            if n > remain {
+                truncated = true;
+            }
+            buf.extend_from_slice(&chunk[..n.min(remain)]);
+        }
+        Ok::<(Vec<u8>, bool), std::io::Error>((buf, truncated))
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut truncated = false;
+        loop {
+            let n = stderr.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            let remain = max_output_bytes.saturating_sub(buf.len());
+            if remain == 0 {
+                truncated = true;
+                continue;
+            }
+            if n > remain {
+                truncated = true;
+            }
+            buf.extend_from_slice(&chunk[..n.min(remain)]);
+        }
+        Ok::<(Vec<u8>, bool), std::io::Error>((buf, truncated))
+    });
+
+    let timed = tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), child.wait()).await;
+    match timed {
+        Ok(Ok(status)) => {
+            let (out_bytes, out_trunc) = out_task
+                .await
+                .map_err(|e| RpcError::exec_failed(format!("stdout task failed: {e}")))?
+                .map_err(|e| RpcError::exec_failed(format!("read stdout failed: {e}")))?;
+            let (err_bytes, err_trunc) = err_task
+                .await
+                .map_err(|e| RpcError::exec_failed(format!("stderr task failed: {e}")))?
+                .map_err(|e| RpcError::exec_failed(format!("read stderr failed: {e}")))?;
+            Ok((
+                status.code(),
+                out_bytes,
+                err_bytes,
+                false,
+                out_trunc || err_trunc,
+            ))
+        }
+        Ok(Err(e)) => {
+            let _ = out_task.await;
+            let _ = err_task.await;
+            Err(RpcError::exec_failed(format!("wait child failed: {e}")))
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let (out_bytes, out_trunc) =
+                out_task.await.ok().and_then(|r| r.ok()).unwrap_or_default();
+            let (err_bytes, err_trunc) =
+                err_task.await.ok().and_then(|r| r.ok()).unwrap_or_default();
+            Ok((None, out_bytes, err_bytes, true, out_trunc || err_trunc))
+        }
+    }
+}
+
+async fn execute_peer_exec_local(
+    state: &Arc<Mutex<DaemonState>>,
+    from_machine: &str,
+    transport_name: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let p: PeerExecParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    if p.command.is_empty() || p.command[0].trim().is_empty() {
+        return Err(RpcError::invalid_params(
+            "peer.exec command must be a non-empty argv array",
+        ));
+    }
+    ensure_online_master(state).await;
+    let (paths, local_name, known_secrets) = {
+        let mut st = state.lock().await;
+        let master = st.keys.effective_master().ok_or_else(RpcError::locked)?;
+        let secrets = collect_known_secrets(&st.vault, Some(&master));
+        let local_name = LocalMachineIdentity::load_optional(&st.paths)
+            .ok()
+            .flatten()
+            .map(|id| id.name.clone())
+            .unwrap_or_else(|| "local".to_string());
+        (st.paths.clone(), local_name, secrets)
+    };
+    let timeout_ms = p.timeout_ms.unwrap_or(120_000).clamp(1_000, 600_000);
+    let cwd_path = p.cwd.as_deref().filter(|s| !s.is_empty()).map(Path::new);
+    let run_res =
+        run_peer_exec_argv(&p.command, cwd_path, timeout_ms, DEFAULT_MAX_OUTPUT_BYTES).await;
+
+    let argv0 = sm_core::policy::binary_name(&p.command[0]);
+    let mut ev = AuditEvent::new("human", "peer.exec")
+        .with_host(from_machine)
+        .with_argv0(argv0);
+
+    match run_res {
+        Ok((exit_code, out_raw, err_raw, timed_out, truncated)) => {
+            let (stdout, r1) = redact_bytes(&out_raw, &known_secrets);
+            let (stderr, r2) = redact_bytes(&err_raw, &known_secrets);
+            drop(known_secrets);
+            let tag = if timed_out {
+                "timeout"
+            } else if exit_code == Some(0) {
+                "ok"
+            } else {
+                "error"
+            };
+            ev = ev.with_exit_code(exit_code).with_result(tag);
+            let _ = audit_append(&paths, &ev);
+            let res = PeerExecResult {
+                machine: local_name,
+                exit_code,
+                stdout,
+                stderr,
+                timed_out,
+                truncated,
+                redacted: r1 || r2,
+                transport: transport_name.to_string(),
+            };
+            Ok(serde_json::to_value(res).unwrap())
+        }
+        Err(err) => {
+            drop(known_secrets);
+            ev = ev.with_result("error").with_error_code(err.code.as_str());
+            let _ = audit_append(&paths, &ev);
+            Err(err)
+        }
+    }
+}
+
+async fn handle_peer_exec(
+    state: &Arc<Mutex<DaemonState>>,
+    principal: Principal,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    if principal != Principal::Human {
+        return Err(RpcError::permission_denied(
+            "peer.exec is strictly human-only",
+        ));
+    }
+    let p: PeerExecParams = serde_json::from_value(params.clone())
+        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    if p.command.is_empty() || p.command[0].trim().is_empty() {
+        return Err(RpcError::invalid_params(
+            "peer.exec command must be a non-empty argv array",
+        ));
+    }
+    let remote = {
+        let st = state.lock().await;
+        resolve_workspace_target(&st.paths, Some(&p.machine))?
+            .map(|m| (m, st.paths.clone(), Arc::clone(&st.lan_peers)))
+    };
+    let Some((target_machine, paths, lan_peers)) = remote else {
+        return execute_peer_exec_local(state, "local", "local", params).await;
+    };
+
+    let from_machine = LocalMachineIdentity::load_optional(&paths)
+        .ok()
+        .flatten()
+        .map(|id| id.machine_id.clone());
+    let timeout_ms = p
+        .timeout_ms
+        .unwrap_or(120_000)
+        .clamp(1_000, 600_000)
+        .saturating_add(15_000);
+    let req = crate::peer::PeerWireRequest::PeerRpc {
+        method: "peer.exec".to_string(),
+        params,
+        from_machine,
+        caller_principal: Principal::Human,
+    };
+    let vault_copy = Vault::new(paths.clone());
+    let send_res = crate::peer::send_peer_wire_request_auto(
+        &paths,
+        &vault_copy,
+        &target_machine,
+        Some(&lan_peers),
+        &req,
+        timeout_ms,
+    )
+    .await;
+
+    let argv0 = sm_core::policy::binary_name(&p.command[0]);
+    let mut ev = AuditEvent::new("human", "peer.exec.client")
+        .with_host(&target_machine.name)
+        .with_argv0(argv0);
+    match send_res {
+        Ok((val, transport)) => {
+            let mut res: PeerExecResult = serde_json::from_value(val).map_err(|e| {
+                RpcError::new(
+                    RpcErrorCode::Internal,
+                    format!("invalid peer.exec response: {e}"),
+                )
+            })?;
+            res.machine = target_machine.name;
+            res.transport = transport.as_str().to_string();
+            ev = ev
+                .with_exit_code(res.exit_code)
+                .with_result(if res.timed_out {
+                    "timeout"
+                } else if res.exit_code == Some(0) {
+                    "ok"
+                } else {
+                    "error"
+                });
+            let _ = audit_append(&paths, &ev);
+            Ok(serde_json::to_value(res).unwrap())
+        }
+        Err(err) => {
+            ev = ev.with_result("error").with_error_code(err.code.as_str());
+            let _ = audit_append(&paths, &ev);
+            Err(err)
+        }
+    }
+}
+
+async fn handle_peer_transfer(
+    state: &Arc<Mutex<DaemonState>>,
+    principal: Principal,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    if principal != Principal::Human {
+        return Err(RpcError::permission_denied(
+            "peer.transfer is strictly human-only",
+        ));
+    }
+    let p: PeerTransferParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    ensure_online_master(state).await;
+    let (paths, lan_peers, max_bytes_human) = {
+        let mut st = state.lock().await;
+        let master = st.keys.effective_master().ok_or_else(RpcError::locked)?;
+        let policy =
+            Policy::load_verified(&st.paths, &master).map_err(|e| RpcError::from_core(&e))?;
+        (
+            st.paths.clone(),
+            Arc::clone(&st.lan_peers),
+            policy.transfer.max_bytes_human,
+        )
+    };
+    let target_machine = resolve_workspace_target(&paths, Some(&p.machine))?.ok_or_else(|| {
+        RpcError::invalid_params("peer.transfer target machine must be a remote managed machine")
+    })?;
+
+    let res = crate::peer_transfer::run_peer_transfer_initiator(
+        &paths,
+        Some(&lan_peers),
+        &target_machine,
+        &p,
+        max_bytes_human,
+    )
+    .await;
+
+    let action = match p.direction {
+        TransferDirection::Put => "peer.transfer.put",
+        TransferDirection::Get => "peer.transfer.get",
+    };
+    let mut ev = AuditEvent::new("human", action)
+        .with_host(&target_machine.name)
+        .with_local_path(&p.local_path)
+        .with_remote_path(&p.remote_path);
+    match &res {
+        Ok(_) => ev = ev.with_result("ok"),
+        Err(err) => ev = ev.with_result("error").with_error_code(err.code.as_str()),
+    }
+    let _ = audit_append(&paths, &ev);
+    Ok(serde_json::to_value(res?).unwrap())
 }
 
 // --- machine.* handlers ---
@@ -3576,6 +4190,7 @@ async fn forward_workspace_if_remote(
         &vault_copy,
         &target_machine,
         Some(&lan_peers),
+        principal,
         method,
         forwarded,
         timeout_ms,

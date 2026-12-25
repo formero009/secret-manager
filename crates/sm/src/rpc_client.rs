@@ -54,6 +54,7 @@ impl RpcClient {
         Self::connect_with_peer_forward(socket, principal, token, None).await
     }
 
+    #[allow(dead_code)]
     pub async fn connect_peer_forwarded(
         socket: &Path,
         agent_token: &str,

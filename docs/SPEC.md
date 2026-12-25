@@ -377,9 +377,12 @@ shell 意外解析。多行脚本使用独立 `script` 字段，经 SSH 标准�
 #### 借道中转与跨机直达契约
 
 - **外部普通服务器借道（`via_machine`）**：当当前受控机无法直接访问某外部目标（如目标仅对内网或特定办公受控机开放）时，可通过 `SshProfile.via_machine` 配置默认借道受控机，或在调用 `use.ssh` / `use.transfer` / `use.http` 时显式传入 `via: "<machine>"` 覆盖（未指定时默认本机直连）。发起机 daemon 将请求经 LAN 直连或 `sm hub` 加密通道透明路由至指定受控机；对端受控机校验自身 unlocked 状态与策略后，使用其本地同步的同源 vault 解析 secret/profile 并向外部目标发起真实操作，仅返回脱敏结果或路径级传输摘要。跨机借道强制防环（单跳 `max_hops = 1`），且严禁借道未登记在集群名册中的任意主机。
-- **按受控机器名无感跨机执行与流式传文件**：
-  - `sm ssh <machine> -- <cmd>`：目标为已登记受控机器名（非外部 `SshProfile`）时，免配置 SSH 端点与私钥，直接经 **LAN 加密直连（优先）或 `sm hub` 反向隧道（兜底）** 在对端执行受控命令并返回脱敏输出。
-  - `sm transfer put <local> <machine>:<path>` / `sm transfer get <machine>:<path> <local>`：在两台受控机器之间通过端到端加密通道流式传输文件，不落地第三方云端、不在 RPC/MCP 响应中回传文件正文。
+- **按受控机器名无感跨机执行与流式传文件（仅人类）**：
+  - `sm ssh <machine> [--cwd <dir>] -- <cmd...>`（及 `sm machine exec <machine> -- <cmd...>`）：当未传 `--host`/`-p`/`--via` 且目标名不匹配外部 `SshProfile` 而匹配已登记受控机时（或显式传 `--machine`），免配置 SSH 端点与私钥，直接经 **LAN 加密直连（优先）或 `sm hub` 反向隧道（兜底）** 在对端以严格 argv 边界执行命令并返回脱敏输出（`peer.exec`，严禁 Agent/MCP 调用）。
+  - `sm transfer put [-r] <local> <machine>:<path>` / `sm transfer get [-r] <machine>:<path> <local>`（亦支持 `-M/--machine`）：在两台受控机器之间通过端到端加密通道以 **4 MiB 分块连续流式** 传输单文件或目录树（安全 `.tar.gz`，拒绝路径穿越/软硬链接/设备节点，无旧 16 MiB 限制，受签名策略 `Policy.transfer.max_bytes_human` 默认 1 GiB 保护），并强制封锁 `$SM_HOME`/`~/.sm`/`~/.ssh`/`~/.aws`/`~/.kube`/`~/.gnupg`/`~/.config/gcloud`/`~/.docker`/keystore 等敏感禁区；响应仅含元数据摘要，零正文进 RPC（`peer.transfer`，严禁 Agent/MCP 调用）。
+- **离线应急与灾备 / 策略管理**：
+  - `sm offline-unlock --ttl <dur>`：离线应急状态下经真实物理 TTY 临时内存解锁 daemon；`sm disaster-recover --backup <path> --name <name>`：在新机凭根密码 + RecoveryKey 重建 vault；`sm hub init` / `sm hub rebuild`：初始化或在新 Hub 上重建 `S_hub`；`sm policy list|allow-run|deny-run|allow-host|deny-host`：查看或经 TTY 根密码重签 `vault/policy.sig`。
+- **人用工作区操作命令**：除 `add/show/list(ls)/rm` 外，CLI 同步提供 `sm workspace files|read|write|edit|search|exec`（均支持 `-M/--machine <machine>` 与 `--json`，`write` 正文走 stdin），与 MCP `workspace_*` 共享同一套沙箱与脱敏逻辑。
 
 #### 唯一多机互联路线：LAN 加密自动发现直连 + `sm hub`
 

@@ -9,6 +9,7 @@ mod lan;
 mod mcp;
 mod migration_cli;
 mod peer;
+mod peer_transfer;
 mod platform;
 mod rpc_client;
 mod tty_prompt;
@@ -24,22 +25,26 @@ use sm_core::{
     export_join_package_with_hub_token, export_package, format_ttl_remaining,
     format_ttl_remaining_rfc3339, generate_cluster_key, import_join_package_with_hub_token,
     import_package, install_cluster_vault_from_tar_gz, parse_invite_code, split_master_key,
-    validate_cluster_import_target, validate_machine_name, CapsuleCreateParams,
-    CapsulePrecomputedEmParams, DeviceCapsule, DeviceKeystore, Error, ExportOptions, HubAuthToken,
-    JumpHop, LocalBackoff, LocalMachineIdentity, MachineStore, MasterKey, MasterWrap, Policy,
-    Profile, ProfileAuth, RecoveryKey, SecretKind, SmPaths, SyncConfig, SyncScope, Vault,
-    WorkspaceMode, WorkspaceStore,
+    validate_cluster_import_target, validate_machine_name, validate_machine_selector,
+    CapsuleCreateParams, CapsulePrecomputedEmParams, DeviceCapsule, DeviceKeystore, Error,
+    ExportOptions, HubAuthToken, JumpHop, LocalBackoff, LocalMachineIdentity, MachineStore,
+    MasterKey, MasterWrap, Policy, Profile, ProfileAuth, RecoveryKey, SecretKind, SmPaths,
+    SyncConfig, SyncScope, Vault, WorkspaceMode, WorkspaceStore,
 };
 use sm_rpc::{
     HubOnlineResult, MachineDeleteParams, MachineInitParams, MachineInitResult,
     MachineInviteParams, MachineInviteResult, MachineListResult, MachineSetParams,
-    MachineSetResult, NameParams, OfflineUnlockParams, OkResult, Principal, ProfileCloneParams,
-    ProfileGetResult, ProfileListResult, ProfileSetParams, ProfileSetResult, SecretDescribeResult,
-    SecretEnvBinding, SecretListResult, SecretSetParams, SecretSetResult, SessionStatusResult,
-    SyncRunParams, SyncRunResult, SyncStatusResult, TransferDirection, UseHttpParams,
-    UseHttpResult, UseRunParams, UseRunResult, UseSshAuth, UseSshParams, UseSshResult,
-    UseTransferParams, UseTransferResult, WorkspaceAddParams, WorkspaceAddResult,
-    WorkspaceListParams, WorkspaceListResult, WorkspaceRemoveParams,
+    MachineSetResult, NameParams, OfflineUnlockParams, OkResult, PeerExecParams, PeerExecResult,
+    PeerTransferParams, PeerTransferResult, Principal, ProfileCloneParams, ProfileGetResult,
+    ProfileListResult, ProfileSetParams, ProfileSetResult, RpcError, RpcErrorCode,
+    SecretDescribeResult, SecretEnvBinding, SecretListResult, SecretSetParams, SecretSetResult,
+    SessionStatusResult, SyncRunParams, SyncRunResult, SyncStatusResult, TransferDirection,
+    UseHttpParams, UseHttpResult, UseRunParams, UseRunResult, UseSshAuth, UseSshParams,
+    UseSshResult, UseTransferParams, UseTransferResult, WorkspaceAddParams, WorkspaceAddResult,
+    WorkspaceEditParams, WorkspaceEditResult, WorkspaceExecParams, WorkspaceExecResult,
+    WorkspaceListParams, WorkspaceListResult, WorkspaceLsParams, WorkspaceLsResult,
+    WorkspaceReadParams, WorkspaceReadResult, WorkspaceRemoveParams, WorkspaceSearchParams,
+    WorkspaceSearchResult, WorkspaceWriteParams, WorkspaceWriteResult,
 };
 use zeroize::Zeroizing;
 
@@ -161,14 +166,20 @@ enum Commands {
         #[command(subcommand)]
         cmd: ProfileCmd,
     },
-    /// Run a remote command over SSH (profile or ad-hoc)
+    /// Run a remote command over SSH (profile or ad-hoc) or on a managed cluster machine
     Ssh {
-        /// Saved profile name (positional or -p/--profile)
-        #[arg(value_name = "PROFILE")]
+        /// Saved profile name or managed machine name/ID (positional or -p/--profile)
+        #[arg(value_name = "TARGET")]
         profile_pos: Option<String>,
         /// Saved profile name (flag form)
         #[arg(long = "profile", short = 'p')]
         profile_flag: Option<String>,
+        /// Force target to be resolved as a managed cluster machine (`peer.exec`)
+        #[arg(long = "machine", conflicts_with_all = ["profile_flag", "host", "via"])]
+        machine: bool,
+        /// Remote working directory (for managed machine `peer.exec`)
+        #[arg(long)]
+        cwd: Option<String>,
         /// Ad-hoc host
         #[arg(long)]
         host: Option<String>,
@@ -391,6 +402,9 @@ struct TransferCommonArgs {
     /// Copy directories recursively
     #[arg(short = 'r', long)]
     recursive: bool,
+    /// Managed cluster machine name or ID for direct E2EE streaming transfer
+    #[arg(short = 'M', long = "machine", conflicts_with_all = ["profile", "host", "via"])]
+    machine: Option<String>,
     /// Saved SSH profile name
     #[arg(long, short = 'p')]
     profile: Option<String>,
@@ -657,6 +671,132 @@ enum WorkspaceCmd {
     /// Remove an authorized local workspace
     #[command(visible_aliases = ["remove", "delete"])]
     Rm(RemoveNameArgs),
+    /// List files inside an authorized workspace
+    Files {
+        /// Workspace name
+        workspace: String,
+        /// Optional relative subdirectory inside the workspace
+        path: Option<String>,
+        /// Optional managed machine name or ID
+        #[arg(short = 'M', long)]
+        machine: Option<String>,
+        /// Maximum directory traversal depth
+        #[arg(long)]
+        max_depth: Option<usize>,
+        /// Maximum entries returned
+        #[arg(long)]
+        max_entries: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a text file inside an authorized workspace
+    Read {
+        /// Workspace name
+        workspace: String,
+        /// Relative file path inside the workspace
+        path: String,
+        /// Optional managed machine name or ID
+        #[arg(short = 'M', long)]
+        machine: Option<String>,
+        /// Optional 1-indexed start line
+        #[arg(long)]
+        start_line: Option<usize>,
+        /// Optional 1-indexed end line
+        #[arg(long)]
+        end_line: Option<usize>,
+        /// Optional maximum bytes returned
+        #[arg(long)]
+        max_bytes: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write a text file inside an authorized workspace (body read from stdin)
+    Write {
+        /// Workspace name
+        workspace: String,
+        /// Relative file path inside the workspace
+        path: String,
+        /// Optional managed machine name or ID
+        #[arg(short = 'M', long)]
+        machine: Option<String>,
+        /// Create missing parent directories
+        #[arg(long)]
+        create_dirs: bool,
+        /// Refuse to overwrite an existing file
+        #[arg(long)]
+        no_overwrite: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replace exact text inside a file in an authorized workspace
+    Edit {
+        /// Workspace name
+        workspace: String,
+        /// Relative file path inside the workspace
+        path: String,
+        /// Exact text to match
+        #[arg(long)]
+        old: String,
+        /// Replacement text
+        #[arg(long)]
+        new: String,
+        /// Optional managed machine name or ID
+        #[arg(short = 'M', long)]
+        machine: Option<String>,
+        /// Replace all occurrences instead of requiring a single match
+        #[arg(long)]
+        replace_all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search text inside an authorized workspace
+    Search {
+        /// Workspace name
+        workspace: String,
+        /// Search query string
+        query: String,
+        /// Optional managed machine name or ID
+        #[arg(short = 'M', long)]
+        machine: Option<String>,
+        /// Optional relative subdirectory scope
+        #[arg(long)]
+        subpath: Option<String>,
+        /// Optional glob pattern filter
+        #[arg(long)]
+        glob: Option<String>,
+        /// Optional maximum number of matches
+        #[arg(long)]
+        max_results: Option<usize>,
+        /// Optional context lines around each match
+        #[arg(long)]
+        context: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a sandboxed command inside an authorized workspace
+    Exec {
+        /// Workspace name
+        workspace: String,
+        /// Optional managed machine name or ID
+        #[arg(short = 'M', long)]
+        machine: Option<String>,
+        /// Optional relative working directory inside the workspace
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Timeout duration (e.g. 500ms, 30s, 2m, 1h)
+        #[arg(
+            short = 't',
+            long = "timeout",
+            value_name = "DURATION",
+            value_parser = parse_duration_ms
+        )]
+        timeout_ms: Option<u64>,
+        #[arg(long)]
+        json: bool,
+        /// Command argv after `--`
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        cmd: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -762,6 +902,27 @@ enum MachineCmd {
     /// Remove a managed machine from the cluster roster (writes tombstone)
     #[command(visible_aliases = ["remove", "delete"])]
     Rm(RemoveSelectorArgs),
+    /// Execute a command directly on a managed cluster machine (human-only, argv boundary)
+    Exec {
+        /// Managed machine name or ID
+        machine: String,
+        /// Timeout duration (e.g. 500ms, 30s, 2m, 1h; default 2m)
+        #[arg(
+            short = 't',
+            long = "timeout",
+            value_name = "DURATION",
+            value_parser = parse_duration_ms
+        )]
+        timeout_ms: Option<u64>,
+        /// Remote working directory
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        json: bool,
+        /// Command argv after `--`
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        cmd: Vec<String>,
+    },
     /// Generate a standalone 256-bit cluster key file (0600, never overwrites)
     Keygen {
         /// Destination key file path
@@ -3131,6 +3292,8 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
             Commands::Ssh {
                 profile_pos,
                 profile_flag,
+                machine: force_machine,
+                cwd,
                 host,
                 port,
                 user,
@@ -3142,7 +3305,8 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 cmd,
             } => {
                 let mut command = cmd;
-                let profile = if let Some(profile) = profile_flag {
+                let explicit_profile = profile_flag.is_some();
+                let target = if let Some(profile) = profile_flag {
                     if let Some(first_command) = profile_pos {
                         command.insert(0, first_command);
                     }
@@ -3161,87 +3325,168 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 if command.is_empty() {
                     anyhow::bail!(Error::InvalidInput("ssh requires a remote command".into()));
                 }
-                let params = if let Some(profile) = profile.filter(|s| !s.is_empty()) {
-                    UseSshParams {
-                        profile: Some(profile),
-                        host: None,
-                        port: None,
-                        user: None,
-                        auth: None,
-                        jumps: vec![],
-                        command,
-                        script: None,
-                        allocate_tty: Some(false),
-                        timeout_ms,
-                        via,
-                        forwarded_via: false,
+
+                // Route to direct cluster peer.exec when `--machine` is set, or seamlessly
+                // when no `--host`/`-p`/`--via` is given, no SSH profile matches <target>,
+                // and a registered managed machine matches <target>.
+                let route_as_peer_exec = if force_machine {
+                    let target_name = target
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(Error::InvalidInput(
+                                "ssh --machine requires a managed machine name or ID".into()
+                            ))
+                        })?;
+                    Some(target_name)
+                } else if !explicit_profile && host.is_none() && via.is_none() {
+                    if let Some(cand) = target.clone().filter(|s| !s.is_empty()) {
+                        match client
+                            .call::<ProfileGetResult>(
+                                "profile.get",
+                                serde_json::to_value(NameParams { name: cand.clone() })?,
+                            )
+                            .await
+                        {
+                            Ok(prof_res) if matches!(prof_res.profile, Profile::Ssh(_)) => None,
+                            Ok(_) => {
+                                // Non-SSH profile (e.g. config) — check managed machines.
+                                let machines: MachineListResult =
+                                    client.call("machine.list", serde_json::json!({})).await?;
+                                if machines
+                                    .machines
+                                    .iter()
+                                    .any(|m| m.name == cand || m.machine_id == cand)
+                                {
+                                    Some(cand)
+                                } else {
+                                    anyhow::bail!(Error::NotFound(format!(
+                                        "SSH profile or managed machine '{cand}'"
+                                    )));
+                                }
+                            }
+                            Err(err)
+                                if err
+                                    .downcast_ref::<RpcError>()
+                                    .is_some_and(|e| e.code == RpcErrorCode::NotFound) =>
+                            {
+                                let machines: MachineListResult =
+                                    client.call("machine.list", serde_json::json!({})).await?;
+                                if machines
+                                    .machines
+                                    .iter()
+                                    .any(|m| m.name == cand || m.machine_id == cand)
+                                {
+                                    Some(cand)
+                                } else {
+                                    anyhow::bail!(Error::NotFound(format!(
+                                        "SSH profile or managed machine '{cand}'"
+                                    )));
+                                }
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        None
                     }
                 } else {
-                    let host = host.ok_or_else(|| {
-                        anyhow::anyhow!(Error::InvalidInput(
-                            "ssh requires profile name or --host".into()
-                        ))
-                    })?;
-                    let user = user.ok_or_else(|| {
-                        anyhow::anyhow!(Error::InvalidInput(
-                            "--user required for ad-hoc ssh".into()
-                        ))
-                    })?;
-                    let auth_type = auth_type.ok_or_else(|| {
-                        anyhow::anyhow!(Error::InvalidInput(
-                            "--auth-type required for ad-hoc ssh".into()
-                        ))
-                    })?;
-                    let secret = secret.ok_or_else(|| {
-                        anyhow::anyhow!(Error::InvalidInput(
-                            "--secret required for ad-hoc ssh".into()
-                        ))
-                    })?;
-                    UseSshParams {
-                        profile: None,
-                        host: Some(host),
-                        port,
-                        user: Some(user),
-                        auth: Some(auth_type.to_use_ssh_auth(secret)),
-                        jumps: vec![],
-                        command,
-                        script: None,
-                        allocate_tty: Some(false),
-                        timeout_ms,
-                        via,
-                        forwarded_via: false,
-                    }
+                    None
                 };
-                let res: UseSshResult = client
-                    .call("use.ssh", serde_json::to_value(params)?)
-                    .await?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&res)?);
+
+                if let Some(machine_target) = route_as_peer_exec {
+                    let params = PeerExecParams {
+                        machine: machine_target,
+                        command,
+                        cwd,
+                        timeout_ms,
+                    };
+                    let res: PeerExecResult = client
+                        .call("peer.exec", serde_json::to_value(params)?)
+                        .await?;
+                    print_peer_exec_result(&res, json)?;
                 } else {
-                    if !res.stdout.is_empty() {
-                        print!("{}", res.stdout);
-                        if !res.stdout.ends_with('\n') {
-                            println!();
+                    let params = if let Some(profile) = target.filter(|s| !s.is_empty()) {
+                        UseSshParams {
+                            profile: Some(profile),
+                            host: None,
+                            port: None,
+                            user: None,
+                            auth: None,
+                            jumps: vec![],
+                            command,
+                            script: None,
+                            allocate_tty: Some(false),
+                            timeout_ms,
+                            via,
+                            forwarded_via: false,
                         }
-                    }
-                    if !res.stderr.is_empty() {
-                        eprint!("{}", res.stderr);
-                        if !res.stderr.ends_with('\n') {
-                            eprintln!();
+                    } else {
+                        let host = host.ok_or_else(|| {
+                            anyhow::anyhow!(Error::InvalidInput(
+                                "ssh requires profile name, managed machine, or --host".into()
+                            ))
+                        })?;
+                        let user = user.ok_or_else(|| {
+                            anyhow::anyhow!(Error::InvalidInput(
+                                "--user required for ad-hoc ssh".into()
+                            ))
+                        })?;
+                        let auth_type = auth_type.ok_or_else(|| {
+                            anyhow::anyhow!(Error::InvalidInput(
+                                "--auth-type required for ad-hoc ssh".into()
+                            ))
+                        })?;
+                        let secret = secret.ok_or_else(|| {
+                            anyhow::anyhow!(Error::InvalidInput(
+                                "--secret required for ad-hoc ssh".into()
+                            ))
+                        })?;
+                        UseSshParams {
+                            profile: None,
+                            host: Some(host),
+                            port,
+                            user: Some(user),
+                            auth: Some(auth_type.to_use_ssh_auth(secret)),
+                            jumps: vec![],
+                            command,
+                            script: None,
+                            allocate_tty: Some(false),
+                            timeout_ms,
+                            via,
+                            forwarded_via: false,
                         }
-                    }
-                    if res.timed_out {
-                        eprintln!("(timed out)");
-                    }
-                    if res.redacted {
-                        eprintln!("(output redacted)");
-                    }
-                    if let Some(code) = res.exit_code {
-                        if code != 0 {
-                            std::process::exit(code.clamp(0, 255) as u8 as i32);
+                    };
+                    let res: UseSshResult = client
+                        .call("use.ssh", serde_json::to_value(params)?)
+                        .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        if !res.stdout.is_empty() {
+                            print!("{}", res.stdout);
+                            if !res.stdout.ends_with('\n') {
+                                println!();
+                            }
                         }
-                    } else if res.timed_out {
-                        std::process::exit(124);
+                        if !res.stderr.is_empty() {
+                            eprint!("{}", res.stderr);
+                            if !res.stderr.ends_with('\n') {
+                                eprintln!();
+                            }
+                        }
+                        if res.timed_out {
+                            eprintln!("(timed out)");
+                        }
+                        if res.redacted {
+                            eprintln!("(output redacted)");
+                        }
+                        if let Some(code) = res.exit_code {
+                            if code != 0 {
+                                std::process::exit(code.clamp(0, 255) as u8 as i32);
+                            }
+                        } else if res.timed_out {
+                            std::process::exit(124);
+                        }
                     }
                 }
             }
@@ -3260,6 +3505,7 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 };
                 let TransferCommonArgs {
                     recursive,
+                    machine,
                     profile,
                     host,
                     port,
@@ -3270,58 +3516,95 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                     via,
                     json,
                 } = common;
-                let auth = match (auth_type, secret) {
-                    (Some(kind), Some(secret)) => Some(kind.to_use_ssh_auth(secret)),
-                    (None, None) => None,
-                    _ => anyhow::bail!(Error::InvalidInput(
-                        "--auth-type and --secret must be provided together".into()
-                    )),
-                };
-                let params = UseTransferParams {
-                    direction,
-                    profile,
-                    host,
-                    port,
-                    user,
-                    auth,
-                    jumps: vec![],
-                    local_path: local,
-                    remote_path: remote,
-                    recursive,
-                    timeout_ms,
-                    via,
-                    forwarded_via: false,
-                };
-                let res: UseTransferResult = client
-                    .call("use.transfer", serde_json::to_value(params)?)
-                    .await?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&res)?);
+
+                let peer_target = if let Some(m) = machine {
+                    Some((m, remote.clone()))
+                } else if profile.is_none() && host.is_none() && via.is_none() {
+                    parse_machine_remote_spec(&remote)
+                        .map(|(m, rpath)| (m.to_string(), rpath.to_string()))
                 } else {
-                    println!("bytes: {}", res.bytes);
-                    if let Some(sha256) = res.sha256 {
-                        println!("sha256: {sha256}");
+                    None
+                };
+
+                if let Some((target_machine, remote_path)) = peer_target {
+                    if auth_type.is_some() || secret.is_some() || port.is_some() || user.is_some() {
+                        anyhow::bail!(Error::InvalidInput(
+                            "SSH flags (--port/--user/--auth-type/--secret) cannot be combined with managed machine peer transfer".into()
+                        ));
                     }
-                    if !res.stderr_redacted.is_empty() {
-                        eprint!("{}", res.stderr_redacted);
-                        if !res.stderr_redacted.ends_with('\n') {
-                            eprintln!();
+                    let params = PeerTransferParams {
+                        direction,
+                        machine: target_machine,
+                        local_path: local,
+                        remote_path,
+                        recursive,
+                        timeout_ms,
+                    };
+                    let res: PeerTransferResult = client
+                        .call("peer.transfer", serde_json::to_value(params)?)
+                        .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!("bytes: {}", res.bytes);
+                        println!("sha256: {}", res.sha256);
+                        println!("duration_ms: {}", res.duration_ms);
+                        println!("transport: {}", res.transport);
+                    }
+                } else {
+                    let auth = match (auth_type, secret) {
+                        (Some(kind), Some(secret)) => Some(kind.to_use_ssh_auth(secret)),
+                        (None, None) => None,
+                        _ => anyhow::bail!(Error::InvalidInput(
+                            "--auth-type and --secret must be provided together".into()
+                        )),
+                    };
+                    let params = UseTransferParams {
+                        direction,
+                        profile,
+                        host,
+                        port,
+                        user,
+                        auth,
+                        jumps: vec![],
+                        local_path: local,
+                        remote_path: remote,
+                        recursive,
+                        timeout_ms,
+                        via,
+                        forwarded_via: false,
+                    };
+                    let res: UseTransferResult = client
+                        .call("use.transfer", serde_json::to_value(params)?)
+                        .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!("bytes: {}", res.bytes);
+                        if let Some(sha256) = res.sha256 {
+                            println!("sha256: {sha256}");
+                        }
+                        if !res.stderr_redacted.is_empty() {
+                            eprint!("{}", res.stderr_redacted);
+                            if !res.stderr_redacted.ends_with('\n') {
+                                eprintln!();
+                            }
+                        }
+                        if res.timed_out {
+                            eprintln!("(timed out)");
+                        }
+                        if res.redacted {
+                            eprintln!("(output redacted)");
                         }
                     }
-                    if res.timed_out {
-                        eprintln!("(timed out)");
-                    }
-                    if res.redacted {
-                        eprintln!("(output redacted)");
-                    }
-                }
-                if !json {
-                    if let Some(code) = res.exit_code {
-                        if code != 0 {
-                            std::process::exit(code.clamp(0, 255) as u8 as i32);
+                    if !json {
+                        if let Some(code) = res.exit_code {
+                            if code != 0 {
+                                std::process::exit(code.clamp(0, 255) as u8 as i32);
+                            }
+                        } else if res.timed_out {
+                            std::process::exit(124);
                         }
-                    } else if res.timed_out {
-                        std::process::exit(124);
                     }
                 }
             }
@@ -3497,6 +3780,248 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                             )
                             .await?;
                         println!("removed workspace {name}");
+                    }
+                }
+                WorkspaceCmd::Files {
+                    workspace,
+                    path,
+                    machine,
+                    max_depth,
+                    max_entries,
+                    json,
+                } => {
+                    let res: WorkspaceLsResult = client
+                        .call(
+                            "workspace.ls",
+                            serde_json::to_value(WorkspaceLsParams {
+                                machine,
+                                workspace,
+                                path,
+                                max_depth,
+                                max_entries,
+                            })?,
+                        )
+                        .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else if res.entries.is_empty() {
+                        println!("(empty)");
+                    } else {
+                        for e in res.entries {
+                            let tag = if e.blocked_sensitive {
+                                " [blocked]"
+                            } else {
+                                ""
+                            };
+                            println!("{:<5} {:>10} {}{tag}", e.kind, e.size_bytes, e.path);
+                        }
+                        if res.truncated {
+                            println!("(truncated)");
+                        }
+                    }
+                }
+                WorkspaceCmd::Read {
+                    workspace,
+                    path,
+                    machine,
+                    start_line,
+                    end_line,
+                    max_bytes,
+                    json,
+                } => {
+                    let res: WorkspaceReadResult = client
+                        .call(
+                            "workspace.read",
+                            serde_json::to_value(WorkspaceReadParams {
+                                machine,
+                                workspace,
+                                path,
+                                start_line,
+                                end_line,
+                                max_bytes,
+                            })?,
+                        )
+                        .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        print!("{}", res.content);
+                        if !res.content.is_empty() && !res.content.ends_with('\n') {
+                            println!();
+                        }
+                        if res.truncated {
+                            eprintln!("(truncated)");
+                        }
+                        if res.redacted {
+                            eprintln!("(output redacted)");
+                        }
+                    }
+                }
+                WorkspaceCmd::Write {
+                    workspace,
+                    path,
+                    machine,
+                    create_dirs,
+                    no_overwrite,
+                    json,
+                } => {
+                    let mut content = String::new();
+                    io::stdin().read_to_string(&mut content)?;
+                    let res: WorkspaceWriteResult = client
+                        .call(
+                            "workspace.write",
+                            serde_json::to_value(WorkspaceWriteParams {
+                                machine,
+                                workspace,
+                                path,
+                                content,
+                                create_dirs,
+                                overwrite: !no_overwrite,
+                            })?,
+                        )
+                        .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "wrote {} ({} bytes, sha256={})",
+                            res.path, res.bytes_written, res.sha256
+                        );
+                    }
+                }
+                WorkspaceCmd::Edit {
+                    workspace,
+                    path,
+                    old,
+                    new,
+                    machine,
+                    replace_all,
+                    json,
+                } => {
+                    let res: WorkspaceEditResult = client
+                        .call(
+                            "workspace.edit",
+                            serde_json::to_value(WorkspaceEditParams {
+                                machine,
+                                workspace,
+                                path,
+                                old_text: old,
+                                new_text: new,
+                                replace_all,
+                            })?,
+                        )
+                        .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "edited {} ({} replacement(s), sha256={})",
+                            res.path, res.replacements, res.sha256
+                        );
+                    }
+                }
+                WorkspaceCmd::Search {
+                    workspace,
+                    query,
+                    machine,
+                    subpath,
+                    glob,
+                    max_results,
+                    context,
+                    json,
+                } => {
+                    let res: WorkspaceSearchResult = client
+                        .call(
+                            "workspace.search",
+                            serde_json::to_value(WorkspaceSearchParams {
+                                machine,
+                                workspace,
+                                query,
+                                subpath,
+                                glob,
+                                max_results,
+                                context_lines: context,
+                            })?,
+                        )
+                        .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else if res.matches.is_empty() {
+                        println!("(no matches)");
+                    } else {
+                        for m in res.matches {
+                            println!("{}:{}:{}", m.path, m.line, m.text);
+                        }
+                        if res.truncated {
+                            println!("(truncated)");
+                        }
+                        if res.redacted {
+                            eprintln!("(output redacted)");
+                        }
+                    }
+                }
+                WorkspaceCmd::Exec {
+                    workspace,
+                    machine,
+                    cwd,
+                    timeout_ms,
+                    json,
+                    mut cmd,
+                } => {
+                    if cmd.first().map(|s| s.as_str()) == Some("--") {
+                        cmd.remove(0);
+                    }
+                    if cmd.is_empty() {
+                        anyhow::bail!(Error::InvalidInput(
+                            "workspace exec requires a command after '--'".into()
+                        ));
+                    }
+                    let res: WorkspaceExecResult = client
+                        .call(
+                            "workspace.exec",
+                            serde_json::to_value(WorkspaceExecParams {
+                                machine,
+                                workspace,
+                                cwd,
+                                command: cmd,
+                                script: None,
+                                env: std::collections::HashMap::new(),
+                                timeout_ms,
+                                max_output_bytes: None,
+                            })?,
+                        )
+                        .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        if !res.stdout.is_empty() {
+                            print!("{}", res.stdout);
+                            if !res.stdout.ends_with('\n') {
+                                println!();
+                            }
+                        }
+                        if !res.stderr.is_empty() {
+                            eprint!("{}", res.stderr);
+                            if !res.stderr.ends_with('\n') {
+                                eprintln!();
+                            }
+                        }
+                        if res.timed_out {
+                            eprintln!("(timed out)");
+                        }
+                        if res.truncated {
+                            eprintln!("(output truncated)");
+                        }
+                        if res.redacted {
+                            eprintln!("(output redacted)");
+                        }
+                        if let Some(code) = res.exit_code {
+                            if code != 0 {
+                                std::process::exit(code.clamp(0, 255) as u8 as i32);
+                            }
+                        } else if res.timed_out {
+                            std::process::exit(124);
+                        }
                     }
                 }
             },
@@ -3684,6 +4209,32 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                             .await?;
                         println!("removed machine {selector}");
                     }
+                }
+                MachineCmd::Exec {
+                    machine,
+                    timeout_ms,
+                    cwd,
+                    json,
+                    mut cmd,
+                } => {
+                    if cmd.first().map(|s| s.as_str()) == Some("--") {
+                        cmd.remove(0);
+                    }
+                    if cmd.is_empty() {
+                        anyhow::bail!(Error::InvalidInput(
+                            "machine exec requires a command after '--'".into()
+                        ));
+                    }
+                    let params = PeerExecParams {
+                        machine,
+                        command: cmd,
+                        cwd,
+                        timeout_ms,
+                    };
+                    let res: PeerExecResult = client
+                        .call("peer.exec", serde_json::to_value(params)?)
+                        .await?;
+                    print_peer_exec_result(&res, json)?;
                 }
                 MachineCmd::Export { .. }
                 | MachineCmd::Join { .. }
@@ -3984,6 +4535,16 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         println!("removed workspace {name}");
                     }
                 }
+                WorkspaceCmd::Files { .. }
+                | WorkspaceCmd::Read { .. }
+                | WorkspaceCmd::Write { .. }
+                | WorkspaceCmd::Edit { .. }
+                | WorkspaceCmd::Search { .. }
+                | WorkspaceCmd::Exec { .. } => {
+                    anyhow::bail!(
+                        "sm workspace operation commands require the daemon; unset SM_NO_DAEMON"
+                    );
+                }
             }
         }
         Commands::Machine { cmd } => match cmd {
@@ -4061,6 +4622,9 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
             MachineCmd::Set { .. } => {
                 anyhow::bail!("sm machine set requires the daemon; unset SM_NO_DAEMON");
             }
+            MachineCmd::Exec { .. } => {
+                anyhow::bail!("sm machine exec requires the daemon; unset SM_NO_DAEMON");
+            }
             MachineCmd::Export { .. }
             | MachineCmd::Join { .. }
             | MachineCmd::Keygen { .. }
@@ -4114,6 +4678,64 @@ fn run_local(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
         | Commands::Rm(_) => unreachable!(),
     }
     Ok(())
+}
+
+fn print_peer_exec_result(res: &PeerExecResult, json: bool) -> anyhow::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(res)?);
+        return Ok(());
+    }
+    if !res.stdout.is_empty() {
+        print!("{}", res.stdout);
+        if !res.stdout.ends_with('\n') {
+            println!();
+        }
+    }
+    if !res.stderr.is_empty() {
+        eprint!("{}", res.stderr);
+        if !res.stderr.ends_with('\n') {
+            eprintln!();
+        }
+    }
+    if res.timed_out {
+        eprintln!("(timed out)");
+    }
+    if res.truncated {
+        eprintln!("(output truncated)");
+    }
+    if res.redacted {
+        eprintln!("(output redacted)");
+    }
+    if let Some(code) = res.exit_code {
+        if code != 0 {
+            std::process::exit(code.clamp(0, 255) as u8 as i32);
+        }
+    } else if res.timed_out {
+        std::process::exit(124);
+    }
+    Ok(())
+}
+
+/// Parse `<MACHINE>:<REMOTE_PATH>` for direct managed-machine transfer routing.
+///
+/// Windows drive-letter paths (single ASCII letter + `:` followed by `\` or `/`,
+/// e.g. `C:\foo` or `D:/bar`) and any single-letter prefix return `None` so local
+/// paths are never misclassified as managed machine selectors.
+fn parse_machine_remote_spec(spec: &str) -> Option<(&str, &str)> {
+    let (prefix, rest) = spec.split_once(':')?;
+    if rest.is_empty() {
+        return None;
+    }
+    if prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
+    if prefix.len() < 2 || prefix.contains('/') || prefix.contains('\\') {
+        return None;
+    }
+    if validate_machine_selector(prefix).is_err() {
+        return None;
+    }
+    Some((prefix, rest))
 }
 
 fn read_line_trimmed(reader: &mut impl BufRead) -> anyhow::Result<Option<String>> {
@@ -4249,6 +4871,59 @@ mod tests {
                 !text.contains("peer-rpc"),
                 "hidden peer-rpc leaked in {shell:?}"
             );
+            for expected in [
+                "offline-unlock",
+                "disaster-recover",
+                "policy",
+                "invite",
+                "rebuild",
+                "files",
+                "read",
+                "write",
+                "edit",
+                "search",
+                "exec",
+            ] {
+                assert!(
+                    text.contains(expected),
+                    "missing '{expected}' in {shell:?} completions"
+                );
+            }
+            let machine_flag = if matches!(shell, completions::ShellArg::Fish) {
+                "-l machine"
+            } else {
+                "--machine"
+            };
+            assert!(
+                text.contains(machine_flag),
+                "missing '{machine_flag}' in {shell:?} completions"
+            );
         }
+    }
+
+    #[test]
+    fn parse_machine_remote_spec_handles_windows_drives_and_machines() {
+        assert_eq!(
+            parse_machine_remote_spec("node-b:/tmp/data.bin"),
+            Some(("node-b", "/tmp/data.bin"))
+        );
+        assert_eq!(
+            parse_machine_remote_spec("m_12345:rel/out.txt"),
+            Some(("m_12345", "rel/out.txt"))
+        );
+        assert_eq!(
+            parse_machine_remote_spec("host.01:/var/log/a.log"),
+            Some(("host.01", "/var/log/a.log"))
+        );
+        // Windows drive letters and single-letter prefixes must stay local paths.
+        assert_eq!(parse_machine_remote_spec(r"C:\foo\bar"), None);
+        assert_eq!(parse_machine_remote_spec("D:/bar/baz"), None);
+        assert_eq!(parse_machine_remote_spec("z:/x"), None);
+        assert_eq!(parse_machine_remote_spec("a:relative"), None);
+        // Invalid shapes.
+        assert_eq!(parse_machine_remote_spec("node-b:"), None);
+        assert_eq!(parse_machine_remote_spec(":/tmp/a"), None);
+        assert_eq!(parse_machine_remote_spec("/tmp/foo:bar"), None);
+        assert_eq!(parse_machine_remote_spec("plain-path.txt"), None);
     }
 }

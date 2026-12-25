@@ -18,7 +18,7 @@ use sm_core::{
     AuditEvent, HubAuthToken, LocalMachineIdentity, MachineRecord, SmPaths, SyncConfig,
     SyncMergeSummary, Vault, MAX_SYNC_BUNDLE_BYTES,
 };
-use sm_rpc::{RpcError, RpcErrorCode};
+use sm_rpc::{Principal, RpcError, RpcErrorCode};
 
 /// Hard frame size limit for a single peer JSON frame (covers base64-encoded sync bundles).
 #[allow(dead_code)]
@@ -58,12 +58,36 @@ pub const PEER_RPC_ALLOWLIST: &[&str] = &[
     "use.transfer",
 ];
 
-/// Returns true if `method` is permitted to be invoked through peer RPC transports.
+/// Extra peer RPC methods permitted ONLY when the authenticated initiator
+/// connection on the originating machine is `Principal::Human`.
+/// Plaintext secret retrieval, secret/profile/machine mutations, policy edits,
+/// and `use.run` remain unconditionally forbidden across peer transports.
+pub const PEER_HUMAN_EXTRA_ALLOWLIST: &[&str] = &["peer.exec"];
+
+/// Returns true if `method` is permitted to be invoked through peer RPC transports
+/// by an Agent caller.
+#[allow(dead_code)]
 pub fn is_peer_rpc_allowed(method: &str) -> bool {
     PEER_RPC_ALLOWLIST.contains(&method)
 }
 
-/// Wire request shared across Hub E2EE tunnel and future LAN TCP peer transport.
+/// Returns true if `method` is permitted to be invoked through peer RPC transports
+/// by `caller_principal` (fail-closed: Agent is restricted strictly to `PEER_RPC_ALLOWLIST`;
+/// Human additionally permits `peer.exec` only).
+pub fn is_peer_rpc_allowed_for(method: &str, caller_principal: Principal) -> bool {
+    match caller_principal {
+        Principal::Agent => PEER_RPC_ALLOWLIST.contains(&method),
+        Principal::Human => {
+            PEER_RPC_ALLOWLIST.contains(&method) || PEER_HUMAN_EXTRA_ALLOWLIST.contains(&method)
+        }
+    }
+}
+
+fn default_principal_agent() -> Principal {
+    Principal::Agent
+}
+
+/// Wire request shared across Hub E2EE tunnel and LAN TCP peer transport.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PeerWireRequest {
@@ -75,13 +99,17 @@ pub enum PeerWireRequest {
         request_id: String,
         e2ee_frame: String,
     },
-    /// Invoke an allowlisted non-privileged RPC method on the peer's local daemon as `Principal::Agent`.
+    /// Invoke an allowlisted RPC method on the peer's local daemon.
+    /// `caller_principal` defaults to `Principal::Agent` on deserialization (fail-closed)
+    /// and is populated strictly from the initiator daemon's authenticated connection.
     PeerRpc {
         method: String,
         #[serde(default)]
         params: serde_json::Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from_machine: Option<String>,
+        #[serde(default = "default_principal_agent")]
+        caller_principal: Principal,
     },
     /// Bidirectional zero-plaintext ciphertext sync exchange (`SMSYNC1\0` envelope).
     SyncExchange {
@@ -113,6 +141,58 @@ pub enum PeerWireRequest {
     },
     /// Remove a previously allocated staging directory under `$SM_HOME/runtime/transfer-stage/`.
     TransferStageCleanup { stage_id: String },
+    /// Initialize a human-only streaming upload to a managed peer's host filesystem.
+    PeerTransferUploadInit {
+        #[serde(default)]
+        recursive: bool,
+        remote_path: String,
+        expected_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_machine: Option<String>,
+        #[serde(default = "default_principal_agent")]
+        caller_principal: Principal,
+    },
+    /// Send a 4 MiB raw (base64-encoded) upload chunk.
+    PeerTransferUploadChunk {
+        transfer_id: String,
+        chunk_b64: String,
+        offset: u64,
+        #[serde(default = "default_principal_agent")]
+        caller_principal: Principal,
+    },
+    /// Verify byte count + SHA-256 and atomically commit uploaded file or directory archive.
+    PeerTransferUploadFinish {
+        transfer_id: String,
+        sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
+        #[serde(default = "default_principal_agent")]
+        caller_principal: Principal,
+    },
+    /// Initialize a human-only streaming download from a managed peer's host filesystem.
+    PeerTransferDownloadInit {
+        #[serde(default)]
+        recursive: bool,
+        remote_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_machine: Option<String>,
+        #[serde(default = "default_principal_agent")]
+        caller_principal: Principal,
+    },
+    /// Read a streaming download chunk (cleans up temp archive after EOF).
+    PeerTransferDownloadChunk {
+        transfer_id: String,
+        offset: u64,
+        max_bytes: usize,
+        #[serde(default = "default_principal_agent")]
+        caller_principal: Principal,
+    },
+    /// Abort and clean up an in-progress streaming peer transfer.
+    PeerTransferAbort {
+        transfer_id: String,
+        #[serde(default = "default_principal_agent")]
+        caller_principal: Principal,
+    },
 }
 
 /// Wire response shared across Hub E2EE tunnel and future LAN TCP peer transport.
@@ -171,6 +251,15 @@ pub struct TransferStageGetChunkResult {
 pub enum PeerTransportUsed {
     LanTcp(std::net::SocketAddr),
     HubTunnel,
+}
+
+impl PeerTransportUsed {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LanTcp(_) => "lan",
+            Self::HubTunnel => "hub",
+        }
+    }
 }
 
 /// Resolved Hub client configuration and authenticated credentials from local vault.
@@ -438,7 +527,7 @@ fn sanitize_stage_filename(raw: Option<&str>) -> String {
     }
 }
 
-fn generate_stage_id() -> String {
+pub(crate) fn generate_stage_id() -> String {
     let mut bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -1004,11 +1093,13 @@ pub async fn sync_exchange_via_lan(
 }
 
 /// Forward an allowlisted RPC call to a managed peer using automatic peer routing.
+#[allow(clippy::too_many_arguments)]
 pub async fn call_remote_rpc_auto(
     paths: &SmPaths,
     vault: &Vault,
     machine: &MachineRecord,
     lan_peers: Option<&crate::lan::LanPeerTable>,
+    caller_principal: Principal,
     method: &str,
     params: serde_json::Value,
     timeout_ms: u64,
@@ -1021,6 +1112,7 @@ pub async fn call_remote_rpc_auto(
         method: method.to_string(),
         params,
         from_machine,
+        caller_principal,
     };
     let (val, _) =
         send_peer_wire_request_auto(paths, vault, machine, lan_peers, &req, timeout_ms).await?;
@@ -1028,11 +1120,13 @@ pub async fn call_remote_rpc_auto(
 }
 
 /// Forward an allowlisted RPC call using a specific transport (e.g. pinned to the stage's channel).
+#[allow(clippy::too_many_arguments)]
 pub async fn call_remote_rpc_with_transport(
     paths: &SmPaths,
     vault: &Vault,
     machine: &MachineRecord,
     transport: PeerTransportUsed,
+    caller_principal: Principal,
     method: &str,
     params: serde_json::Value,
     timeout_ms: u64,
@@ -1045,6 +1139,7 @@ pub async fn call_remote_rpc_with_transport(
         method: method.to_string(),
         params,
         from_machine,
+        caller_principal,
     };
     send_peer_wire_request_with_transport(paths, vault, machine, transport, &req, timeout_ms).await
 }
@@ -1380,6 +1475,32 @@ mod tests {
             "use.run",
         ] {
             assert!(!is_peer_rpc_allowed(bad_m), "{bad_m}");
+            assert!(!is_peer_rpc_allowed_for(bad_m, Principal::Agent), "{bad_m}");
+            assert!(!is_peer_rpc_allowed_for(bad_m, Principal::Human), "{bad_m}");
+        }
+        assert!(!is_peer_rpc_allowed("peer.exec"));
+        assert!(!is_peer_rpc_allowed_for("peer.exec", Principal::Agent));
+        assert!(is_peer_rpc_allowed_for("peer.exec", Principal::Human));
+        assert!(!is_peer_rpc_allowed_for("peer.transfer", Principal::Agent));
+        assert!(!is_peer_rpc_allowed_for("peer.transfer", Principal::Human));
+        assert!(!is_peer_rpc_allowed_for("machine.invite", Principal::Human));
+        // Missing caller_principal MUST deserialize as Agent (fail-closed).
+        let decoded: PeerWireRequest =
+            serde_json::from_str(r#"{"op":"peer_rpc","method":"peer.exec","params":{}}"#).unwrap();
+        match decoded {
+            PeerWireRequest::PeerRpc {
+                caller_principal, ..
+            } => assert_eq!(caller_principal, Principal::Agent),
+            _ => panic!("expected PeerRpc"),
+        }
+        let decoded_tr: PeerWireRequest =
+            serde_json::from_str(r#"{"op":"peer_transfer_download_init","remote_path":"/tmp/x"}"#)
+                .unwrap();
+        match decoded_tr {
+            PeerWireRequest::PeerTransferDownloadInit {
+                caller_principal, ..
+            } => assert_eq!(caller_principal, Principal::Agent),
+            _ => panic!("expected PeerTransferDownloadInit"),
         }
     }
 

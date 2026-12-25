@@ -117,15 +117,17 @@ Agent ──MCP/RPC（agent token）▶ │  sm daemon  │ ── run / ssh / h
 
 | 命令 | 说明 |
 |------|------|
-| `sm init [--password-stdin]` | 创建 vault，口令 + base32 恢复密钥（不接受明文 `--password` 参数） |
-| `sm unlock [--password-stdin]` / `lock` / `status` | 会话管理 |
+| `sm init [--name <name>] [--hub <url> -k <token-file>] [--password-stdin]` | 创建三层分片 vault 与根口令 / base32 恢复密钥 |
+| `sm unlock` / `lock` / `status` / `offline-unlock --ttl <dur>` | 会话管理；离线应急解锁强制物理 TTY |
+| `sm disaster-recover --backup <path> --name <name>` | 新机凭根密码 + RecoveryKey 灾备恢复（强制物理 TTY） |
+| `sm policy list\|allow-run\|deny-run\|allow-host\|deny-host` | 查看或重签 `vault/policy.sig`（变更强制物理 TTY） |
 | `sm secret set\|get\|ls\|describe\|rm`（顶层亦有 `set`/`get`/`ls`/`describe`/`rm`） | 人用 CRUD（支持 `-k private-key`、`-d` 非敏感备注、`--ttl`、`--local`、`-y` 跳过删除确认；`get` 强制物理 TTY + Hub 根密码单次核验） |
 | `sm run -w NAME[=ENV] [-t 1m] -- cmd…` | 注入 env 后执行（默认禁任意解释器/环境转储，受 `policy.sig` 签名保护） |
-| `sm profile …` / `sm ssh` / `sm http` / `sm transfer` | 外部 profile 管理（`-d`/`--via`）、按受控机名无感跨机 `sm ssh <machine> -- <cmd>` 与流式 `sm transfer put/get <machine>:<path>` |
-| `sm machine init\|invite\|export\|join\|set\|show\|ls\|rm\|keygen\|export-key` | 多机集群身份、一次性配对码免传文件入群（`join.smpkg` 离线兜底）与受控机名册管理 |
-| `sm workspace add\|show\|ls\|rm` | 本机授权代码工作区与沙箱档位管理 |
+| `sm profile …` / `sm ssh` / `sm http` / `sm transfer` | 外部 profile 管理（`-d`/`--via`）、按受控机名无感跨机 `sm ssh <machine> [--machine] [--cwd <dir>] -- <cmd>` 与 4 MiB 流式 `sm transfer put/get [-r] [-M <machine>] <local> <machine>:<path>` |
+| `sm machine init\|invite\|exec\|export\|join\|set\|show\|ls\|rm\|keygen\|export-key` | 多机集群身份、一次性配对码入群（`join.smpkg` 离线兜底）、受控机名册与人用 `machine exec` |
+| `sm workspace add\|show\|ls\|rm\|files\|read\|write\|edit\|search\|exec` | 本机/跨机（`-M <machine>`）授权代码工作区管理与操作（`write` 正文走 stdin） |
 | `sm sync [status\|config <show\|auto\|lan\|hub>]` | 多机密文增量同步（LAN 直连优先 + Hub 兜底，支持变更后自动后台同步） |
-| `sm hub keygen\|run\|online` | 内置零信任中控服务与在线受控机查看 |
+| `sm hub keygen\|init\|rebuild\|run\|online` | 内置零信任中控服务初始化、重建 `S_hub` 与在线受控机查看 |
 | `sm migrate keygen\|export\|import\|convert-v1` | 安全迁移（`.smpkg`，`-k/--key-file`） |
 | `sm passwd [--password-stdin]` | 改口令（保留恢复密钥 slot） |
 | `sm audit [-n N]` | 最近审计行（仅元数据） |
@@ -225,28 +227,45 @@ sm sync             # 经 Hub 盲存储完成双向增量密文同步
 ### 3. 按受控机器名无感跨机执行与流式传文件
 
 ```bash
-# 免配 OpenSSH 端点，按受控机器名无感跨机执行命令与流式传文件
+# 免配 OpenSSH 端点，按受控机器名无感跨机执行命令（LAN 优先、Hub 回退，输出全量脱敏，仅人类）
 sm ssh linux-home -- uname -a
+sm ssh linux-home --machine --cwd /srv/app -- ls -la
+sm machine exec linux-home -t 1m -- uname -a
+
+# 4 MiB 分块端到端加密流式互传（无旧 16 MiB 限制，支持 -r 目录树与 Windows 盘符防护，仅人类）
 sm transfer put ./dist.tgz linux-home:/opt/dist.tgz
 sm transfer get linux-home:/var/log/app.log ./app.log
+sm transfer put -r ./bundle linux-home:/opt/bundle
+sm transfer get -r -M linux-home /opt/bundle ./bundle-copy
 ```
 
-### 3. 授权代码工作区与安全沙箱
+- 严格禁区护栏：即使人类调用也强制拒绝读写对端 `$SM_HOME`、`~/.sm`、`~/.ssh`、`~/.aws`、`~/.kube`、`~/.gnupg`、`~/.config/gcloud`、`~/.docker` 与设备 keystore 目录。
+- `peer.exec` 与 `peer.transfer` 恒为 human-only，Agent RPC 与 MCP 均无权调用且不暴露对应工具。
 
-仅人类可在目标机本地注册授权目录，Agent（本机或跨机 MCP）只能在授权目录内调用 `workspace_*`：
+### 4. 授权代码工作区与安全沙箱
+
+仅人类可在目标机本地注册授权目录；人与 Agent（本机或跨机 `-M <machine>`）均可在授权目录内操作：
 
 ```bash
 # 在目标受控机（如 linux-home）上授权代码目录
 sm workspace add ~/projects/my-app -n my-app -m workspace-dev -d "后端服务仓库"
 sm workspace ls
 sm workspace show my-app
+
+# 人用跨机工作区操作（支持 -M/--machine 与 --json；write 正文从 stdin 传入）
+sm workspace files my-app src -M linux-home
+sm workspace read my-app src/main.rs -M linux-home --start-line 1 --end-line 80
+printf 'hello\n' | sm workspace write my-app notes.txt -M linux-home --create-dirs
+sm workspace edit my-app notes.txt -M linux-home --old hello --new world
+sm workspace search my-app world -M linux-home
+sm workspace exec my-app -M linux-home -- cat notes.txt
 ```
 
 - **三档沙箱**：`readonly`（只读白名单、禁写与禁多行脚本）、`workspace-dev`（默认，仅工作区内可写，封锁工作区外写与 `.git/hooks`/`.git/config` 改写、拦截提权/破坏性命令）、`full`（放开执行限制，仍保留敏感路径黑名单与输出脱敏）
 - **敏感文件硬黑名单**：无论何种模式均禁止读写 `.env`（豁免 `.env.example`/`.env.sample`/`.env.template`）、`*.pem`、`*.key`、`id_rsa*`、`$SM_HOME`、`~/.ssh`、`~/.aws` 等敏感路径；所有返回文本与命令输出自动对已知 secret 做 `***REDACTED***` 脱敏
 - **OS 内核隔离与构建缓存**：macOS 已启用 `sandbox-exec`（Seatbelt）内核沙箱并实测；Linux 已实现 `bwrap` 隔离；`workspace-dev` 自动提供位于 `$SM_HOME` 之外的隔离持久化构建缓存（Cargo/npm/pip/uv/Go/XDG）并内核锁定 `$CARGO_HOME/bin`、`config*`、`credentials*` 防构建逃逸；Windows 多机内核沙箱按延期清单另行验收
 
-### 4. 外部服务器 `via` 借道触达
+### 5. 外部服务器 `via` 借道触达
 
 当某台外部服务器仅能从受控机 `linux-home` 所在内网访问时，可直接在 Profile 或命令中指定 `--via`（经 LAN 加密直连或 `sm hub` E2EE 反向隧道自动路由，强制 `max_hops = 1` 防环）：
 
