@@ -239,13 +239,15 @@ impl TestHub {
 }
 
 pub struct TestHubAndVault {
-    pub _tmp: TempDir,
+    // Rust drops fields in declaration order. Stop the daemon while the
+    // Hub, socket, PID file and test keystore are still available.
+    pub daemon: DaemonGuard,
     pub hub: Option<TestHub>,
     pub home: PathBuf,
     pub keystore_dir: PathBuf,
     pub root_password: String,
     pub recovery_key: String,
-    pub daemon: DaemonGuard,
+    pub _tmp: TempDir,
 }
 
 impl TestHubAndVault {
@@ -288,6 +290,7 @@ impl TestHubAndVault {
         );
         let recovery_key = extract_recovery_key(&String::from_utf8_lossy(&init_out.stdout));
 
+        let daemon = DaemonGuard::new(&home, &keystore_dir);
         let start_out = Command::new(sm_bin())
             .env("SM_HOME", &home)
             .env("SM_DEVICE_KEYSTORE_DIR", &keystore_dir)
@@ -303,7 +306,6 @@ impl TestHubAndVault {
         wait_socket(&home.join("runtime/smd.sock"), Duration::from_secs(8));
         wait_daemon_unlocked(&home, &keystore_dir, Duration::from_secs(8));
 
-        let daemon = DaemonGuard::new(&home, &keystore_dir);
         Self {
             _tmp: tmp,
             hub: Some(hub),

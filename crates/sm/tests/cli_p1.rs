@@ -136,6 +136,26 @@ fn cli_through_daemon_roundtrip() {
         .assert()
         .success()
         .stdout(predicate::str::contains("api/x"));
+
+    let pid: i32 = std::fs::read_to_string(env.home.join("runtime/smd.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    drop(env);
+    // Probe only. The temporary daemon must have exited before its home is removed.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "test daemon still alive"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
 
 #[test]
