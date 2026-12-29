@@ -28,7 +28,7 @@ use crate::machine::{
     decode_cluster_key, validate_machine_name, LocalMachineIdentity, MachineRecord, MachineStore,
 };
 use crate::paths::SmPaths;
-use crate::platform::private_fs::{private_fs, PrivateLock};
+use crate::platform::private_fs::{private_fs, PrivateDir, PrivateLock};
 use crate::sync::SyncConfig;
 use crate::tombstone::{SyncItemKind, TombstoneStore};
 use crate::types::normalize_description;
@@ -240,136 +240,59 @@ pub fn import_join_package_with_hub_token(
     hub_enabled: bool,
     description: Option<String>,
 ) -> Result<(ImportSummary, MachineRecord, Option<Zeroizing<String>>)> {
-    validate_machine_name(machine_name)?;
-    let normalized_description = normalize_description(description)?;
-
-    install::validate_import_target(target)?;
-    let _publication_lock = private_fs().acquire_lock(&target.publication_lock_file())?;
-    install::validate_import_target(target)?;
-
-    if !is_regular_package_file(src)? {
-        return Err(Error::UnsupportedPackage);
-    }
-    if looks_like_legacy_v1(src)? {
-        return Err(Error::LegacyPackageRequiresConversion);
-    }
-    if !envelope::has_v2_magic(src)? {
-        return Err(Error::UnsupportedPackage);
-    }
-
-    let stage = install::create_import_stage(target)?;
-    let (header, compressed) = envelope::decrypt_to_gzip(src, key, stage.path())?;
-    let limits = archive::PayloadLimits {
-        compressed_size: header.payload.compressed_size,
-        expanded_size: header.payload.expanded_size,
-        entry_count: header.payload.entry_count,
-    };
-    let contents = archive::extract_gzip_payload(&compressed, stage.path(), &limits)?;
-    private_fs().remove_private(&compressed)?;
-    archive::validate_v2_snapshot(stage.path(), &contents, &limits)?;
-
-    let join_path = stage.path().join(archive::CLUSTER_JOIN_FILE);
-    if !join_path.is_file() {
-        return Err(Error::InvalidInput(
-            "migration package does not contain cluster join credentials; export with `sm machine export-join`"
-                .into(),
-        ));
-    }
-    private_fs().validate_private_regular_file(&join_path)?;
-    let join_meta = fs::symlink_metadata(&join_path)?;
-    if join_meta.len() > archive::MAX_CLUSTER_JOIN_BYTES {
-        return Err(Error::UnsafeMigrationArchive);
-    }
-    let join_bytes = Zeroizing::new(fs::read(&join_path)?);
-    private_fs().remove_private(&join_path)?;
-
-    let bootstrap: ClusterJoinBootstrap =
-        serde_json::from_slice(&join_bytes).map_err(|_| Error::UnsafeMigrationArchive)?;
-    bootstrap.validate()?;
-
-    if archive::retain_cluster_items(stage.path())? {
-        // Expiration during transit or a local-only dependency can leave
-        // a dangling reference. Never publish a partial profile graph.
-        archive::validate_vault_snapshot(stage.path())?;
-    }
-    let stage_paths = SmPaths::from_root(stage.path());
-    let existing_machines = MachineStore::new(stage_paths.clone()).list()?;
-    if existing_machines.iter().any(|m| m.name == machine_name) {
-        return Err(Error::AlreadyExists(format!(
-            "machine name '{machine_name}' already exists in cluster roster"
-        )));
-    }
-
-    install::prepare_import_runtime(stage.path())?;
-
-    let identity = LocalMachineIdentity::for_cluster(machine_name, &bootstrap.cluster_key)?;
-    let identity_bytes = Zeroizing::new(
-        serde_json::to_vec_pretty(&identity)
-            .map_err(|e| Error::Internal(format!("machine identity encode: {e}")))?,
-    );
-    private_fs().atomic_write_private(&stage_paths.machine_file(), &identity_bytes)?;
-
-    let mut sync_cfg = bootstrap.sync_template.clone().unwrap_or_default();
-    let has_hub_url = sync_cfg
-        .hub
-        .url
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|url| !url.is_empty());
-    if !hub_enabled || !has_hub_url {
-        sync_cfg.hub.enabled = false;
-    }
-    sync_cfg.validate()?;
-    let sync_bytes = serde_json::to_vec_pretty(&sync_cfg)
-        .map_err(|e| Error::Internal(format!("sync config encode: {e}")))?;
-    private_fs().atomic_write_private(&stage_paths.sync_config_file(), &sync_bytes)?;
-
-    let mut record = identity.to_machine_record(normalized_description, hub_enabled)?;
-    if let Some(max_tomb_rev) =
-        TombstoneStore::max_revision_for_paths(&stage_paths, SyncItemKind::Machine, machine_name)?
-    {
-        record.revision = max_tomb_rev.saturating_add(1);
-    }
-    MachineStore::write_record_locked(&stage_paths, &record)?;
-
-    let warnings = archive::migration_warnings(stage.path());
-    install::remove_payload_metadata(stage.path())?;
-    install::publish_stage(stage.path(), target)?;
-
-    let hub_token = bootstrap
-        .hub_token
-        .as_deref()
-        .map(|s| Zeroizing::new(s.to_string()));
-    Ok((
-        ImportSummary {
-            source_platform: header.source_platform,
-            warnings,
-        },
-        record,
-        hub_token,
-    ))
+    let pending = VaultImport::new(target)?;
+    let summary = pending.unpack_package(src, key)?;
+    let (record, hub_token) = pending.prepare_join(machine_name, hub_enabled, description)?;
+    pending.publish()?;
+    Ok((summary, record, hub_token))
 }
 
 /// Import a package v2 into a new or empty target root. Legacy v1 packages are
 /// recognized and rejected with an explicit conversion error.
 pub fn import_package(src: &Path, target: &SmPaths, key: &MigrationKey) -> Result<ImportSummary> {
-    install::validate_import_target(target)?;
-    let _publication_lock = private_fs().acquire_lock(&target.publication_lock_file())?;
-    // Re-check after taking the sibling lock so init/import cannot race.
-    install::validate_import_target(target)?;
+    let pending = VaultImport::new(target)?;
+    let summary = pending.unpack_package(src, key)?;
+    pending.publish()?;
+    Ok(summary)
+}
 
-    if !is_regular_package_file(src)? {
-        return Err(Error::UnsupportedPackage);
-    }
-    if looks_like_legacy_v1(src)? {
-        return Err(Error::LegacyPackageRequiresConversion);
-    }
-    if !envelope::has_v2_magic(src)? {
-        return Err(Error::UnsupportedPackage);
+/// Keep the publication lock and private staging directory alive across
+/// package validation, interactive recovery and machine-local provisioning.
+/// Dropping the import before publication discards only the staged files.
+pub struct VaultImport<'a> {
+    target: &'a SmPaths,
+    stage: PrivateDir,
+    _publication_lock: PrivateLock,
+}
+
+impl<'a> VaultImport<'a> {
+    pub fn new(target: &'a SmPaths) -> Result<Self> {
+        install::validate_import_target(target)?;
+        let publication_lock = private_fs().acquire_lock(&target.publication_lock_file())?;
+        install::validate_import_target(target)?;
+        Ok(Self {
+            target,
+            stage: install::create_import_stage(target)?,
+            _publication_lock: publication_lock,
+        })
     }
 
-    let stage = install::create_import_stage(target)?;
-    let result = (|| -> Result<ImportSummary> {
+    pub fn paths(&self) -> SmPaths {
+        SmPaths::from_root(self.stage.path())
+    }
+
+    pub fn unpack_package(&self, src: &Path, key: &MigrationKey) -> Result<ImportSummary> {
+        if !is_regular_package_file(src)? {
+            return Err(Error::UnsupportedPackage);
+        }
+        if looks_like_legacy_v1(src)? {
+            return Err(Error::LegacyPackageRequiresConversion);
+        }
+        if !envelope::has_v2_magic(src)? {
+            return Err(Error::UnsupportedPackage);
+        }
+
+        let stage = &self.stage;
         let (header, compressed) = envelope::decrypt_to_gzip(src, key, stage.path())?;
         let limits = archive::PayloadLimits {
             compressed_size: header.payload.compressed_size,
@@ -379,17 +302,110 @@ pub fn import_package(src: &Path, target: &SmPaths, key: &MigrationKey) -> Resul
         let contents = archive::extract_gzip_payload(&compressed, stage.path(), &limits)?;
         private_fs().remove_private(&compressed)?;
         archive::validate_v2_snapshot(stage.path(), &contents, &limits)?;
+
         install::prepare_import_runtime(stage.path())?;
-        let warnings = archive::migration_warnings(stage.path());
-        install::remove_payload_metadata(stage.path())?;
-        install::publish_stage(stage.path(), target)?;
         Ok(ImportSummary {
             source_platform: header.source_platform,
-            warnings,
+            warnings: archive::migration_warnings(stage.path()),
         })
-    })();
+    }
 
-    result
+    pub fn retain_cluster_items(&self) -> Result<()> {
+        if archive::retain_cluster_items(self.stage.path())? {
+            // Expiration during transit or a local-only dependency can leave
+            // a dangling reference. Never publish a partial profile graph.
+            self.validate_snapshot()?;
+        }
+        Ok(())
+    }
+
+    pub fn validate_snapshot(&self) -> Result<()> {
+        archive::validate_vault_snapshot(self.stage.path())
+    }
+
+    pub fn prepare_join(
+        &self,
+        machine_name: &str,
+        hub_enabled: bool,
+        description: Option<String>,
+    ) -> Result<(MachineRecord, Option<Zeroizing<String>>)> {
+        validate_machine_name(machine_name)?;
+        let normalized_description = normalize_description(description)?;
+        let join_path = self.stage.path().join(archive::CLUSTER_JOIN_FILE);
+        if !join_path.is_file() {
+            return Err(Error::InvalidInput(
+                "migration package does not contain cluster join credentials; \
+                 export with `sm machine export-join`"
+                    .into(),
+            ));
+        }
+        private_fs().validate_private_regular_file(&join_path)?;
+        let join_meta = fs::symlink_metadata(&join_path)?;
+        if join_meta.len() > archive::MAX_CLUSTER_JOIN_BYTES {
+            return Err(Error::UnsafeMigrationArchive);
+        }
+        let join_bytes = Zeroizing::new(fs::read(&join_path)?);
+        private_fs().remove_private(&join_path)?;
+
+        let bootstrap: ClusterJoinBootstrap =
+            serde_json::from_slice(&join_bytes).map_err(|_| Error::UnsafeMigrationArchive)?;
+        bootstrap.validate()?;
+
+        self.retain_cluster_items()?;
+        let stage_paths = self.paths();
+        let existing_machines = MachineStore::new(stage_paths.clone()).list()?;
+        if existing_machines.iter().any(|m| m.name == machine_name) {
+            return Err(Error::AlreadyExists(format!(
+                "machine name '{machine_name}' already exists in cluster roster"
+            )));
+        }
+
+        let identity = LocalMachineIdentity::for_cluster(machine_name, &bootstrap.cluster_key)?;
+        let identity_bytes = Zeroizing::new(
+            serde_json::to_vec_pretty(&identity)
+                .map_err(|e| Error::Internal(format!("machine identity encode: {e}")))?,
+        );
+        private_fs().atomic_write_private(&stage_paths.machine_file(), &identity_bytes)?;
+
+        let mut sync_cfg = bootstrap.sync_template.clone().unwrap_or_default();
+        let has_hub_url = sync_cfg
+            .hub
+            .url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|url| !url.is_empty());
+        if !hub_enabled || !has_hub_url {
+            sync_cfg.hub.enabled = false;
+        }
+        sync_cfg.validate()?;
+        let sync_bytes = serde_json::to_vec_pretty(&sync_cfg)
+            .map_err(|e| Error::Internal(format!("sync config encode: {e}")))?;
+        private_fs().atomic_write_private(&stage_paths.sync_config_file(), &sync_bytes)?;
+
+        let mut record = identity.to_machine_record(normalized_description, hub_enabled)?;
+        if let Some(max_tomb_rev) = TombstoneStore::max_revision_for_paths(
+            &stage_paths,
+            SyncItemKind::Machine,
+            machine_name,
+        )? {
+            record.revision = max_tomb_rev.saturating_add(1);
+        }
+        MachineStore::write_record_locked(&stage_paths, &record)?;
+
+        let hub_token = bootstrap
+            .hub_token
+            .as_deref()
+            .map(|s| Zeroizing::new(s.to_string()));
+        Ok((record, hub_token))
+    }
+
+    pub fn publish(self) -> Result<()> {
+        if !self.paths().is_initialized() {
+            return Err(Error::NotInitialized);
+        }
+        install::remove_payload_metadata(self.stage.path())?;
+        install::publish_stage(self.stage.path(), self.target)
+    }
 }
 
 /// Convert a trusted legacy v1 tar.gz package into a new authenticated v2

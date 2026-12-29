@@ -20,12 +20,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use sm_core::migrate::VaultImport;
 use sm_core::platform::private_fs;
 use sm_core::{
     audit_tail, convert_legacy_v1, decode_base64, decode_cluster_key, derive_cluster_id,
     export_join_package_with_hub_token, export_package, format_ttl_remaining,
-    format_ttl_remaining_rfc3339, generate_cluster_key, import_join_package_with_hub_token,
-    import_package, install_cluster_vault_from_tar_gz, parse_invite_code, split_master_key,
+    format_ttl_remaining_rfc3339, generate_cluster_key, import_package,
+    install_cluster_vault_from_tar_gz, parse_invite_code, split_master_key,
     validate_cluster_import_target, validate_machine_name, validate_machine_selector,
     CapsuleCreateParams, CapsulePrecomputedEmParams, DeviceCapsule, DeviceKeystore, Error,
     ExportOptions, HubAuthToken, JumpHop, LocalBackoff, LocalMachineIdentity, MachineStore,
@@ -1849,17 +1850,31 @@ fn copy_dir_recursive_private(src: &Path, dst: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Persist a new device key only once the complete vault is ready. If the
+/// final rename fails, roll back the key belonging to this fresh machine.
+fn publish_bound_vault(
+    pending: VaultImport<'_>,
+    machine_id: &str,
+    key: &[u8; sm_core::DEVICE_KEY_LEN],
+) -> anyhow::Result<()> {
+    DeviceKeystore::set(machine_id, key)?;
+    if let Err(error) = pending.publish() {
+        let _ = DeviceKeystore::delete(machine_id);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 fn run_disaster_recover(
-    paths: &SmPaths,
+    target: &SmPaths,
     backup: &Path,
     machine_name: &str,
     key_file: Option<&Path>,
     hub_url: Option<&str>,
     hub_token_file: Option<&Path>,
 ) -> anyhow::Result<()> {
-    if paths.has_core_files() {
-        anyhow::bail!(Error::AlreadyInitialized);
-    }
+    validate_cluster_import_target(target)?;
+    validate_machine_name(machine_name)?;
     let hub_token = if let Some(url) = hub_url {
         let _ = hub::parse_hub_addr(url)?;
         let Some(token_path) = hub_token_file else {
@@ -1882,9 +1897,11 @@ fn run_disaster_recover(
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("smpkg"));
 
+    let pending = VaultImport::new(target)?;
+    let paths = &pending.paths();
     if is_pkg {
         let mig_key = migration_cli::key_for_import(key_file)?;
-        import_package(backup, paths, &mig_key)?;
+        pending.unpack_package(backup, &mig_key)?;
     } else {
         let vault_src = if backup.join("vault").join("master.wrap").is_file() {
             backup.join("vault")
@@ -1896,7 +1913,6 @@ fn run_disaster_recover(
                 backup.display()
             )));
         };
-        private_fs().ensure_private_dir(paths.root())?;
         copy_dir_recursive_private(&vault_src, &paths.vault_dir())?;
         private_fs().ensure_private_dir(&paths.runtime_dir())?;
         let config_src = backup.join("config.toml");
@@ -1907,6 +1923,7 @@ fn run_disaster_recover(
             private_fs()
                 .atomic_write_private(&paths.config_toml(), b"format_version = 2\n# sm config\n")?;
         }
+        pending.validate_snapshot()?;
     }
 
     let wrap_bytes = fs_err::read(paths.master_wrap())?;
@@ -1925,24 +1942,8 @@ fn run_disaster_recover(
 
     let identity = LocalMachineIdentity::for_cluster(machine_name, &cluster_key)?;
 
-    let hub_token_str = if let (Some(url), Some(tok)) = (hub_url, hub_token.as_ref()) {
-        let ck_bytes = identity.cluster_key_bytes()?;
-        let cluster_id = derive_cluster_id(&ck_bytes);
-        let rt = tokio::runtime::Runtime::new()?;
-        rt.block_on(hub::hub_register_cluster_share(
-            url,
-            tok,
-            &identity.machine_id,
-            &cluster_id,
-            &root_password,
-            &s_hub,
-        ))?;
-        Some(tok.to_token_string())
-    } else {
-        None
-    };
-
-    let k_keychain = DeviceKeystore::generate_and_store(&identity.machine_id)?;
+    let hub_token_str = hub_token.as_ref().map(HubAuthToken::to_token_string);
+    let k_keychain = DeviceKeystore::generate_key();
     let capsule = DeviceCapsule::create(CapsuleCreateParams {
         machine_id: &identity.machine_id,
         master: &master,
@@ -1973,10 +1974,25 @@ fn run_disaster_recover(
         let policy_bytes = fs_err::read(paths.policy_json())?;
         Policy::write_raw_signed(paths, &master, &policy_bytes)?;
     }
+    Policy::load_verified(paths, &master)?;
     auth_tokens::ensure_tokens(paths)?;
+    if let (Some(url), Some(tok)) = (hub_url, hub_token.as_ref()) {
+        let ck_bytes = identity.cluster_key_bytes()?;
+        let cluster_id = derive_cluster_id(&ck_bytes);
+        let rt = tokio::runtime::Runtime::new()?;
+        rt.block_on(hub::hub_register_cluster_share(
+            url,
+            tok,
+            &identity.machine_id,
+            &cluster_id,
+            &root_password,
+            &s_hub,
+        ))?;
+    }
+    publish_bound_vault(pending, &identity.machine_id, &k_keychain)?;
     println!(
         "Disaster recovery complete at {} (machine='{}', id={})",
-        paths.root().display(),
+        target.root().display(),
         identity.name,
         identity.machine_id
     );
@@ -2349,13 +2365,22 @@ fn run_machine_join(
 
     if let Some(ck_file) = cluster_key_file {
         let cluster_key = load_cluster_key_for_join(Some(ck_file))?;
-        if let Some(pkg_path) = package {
-            if paths.is_initialized() {
-                anyhow::bail!(Error::AlreadyInitialized);
-            }
+        let register = |stage: &SmPaths| -> anyhow::Result<LocalMachineIdentity> {
+            private_fs().ensure_private_dir(stage.root())?;
+            let identity = LocalMachineIdentity::join_cluster(stage, &name, &cluster_key)?;
+            let rec = identity.to_machine_record(desc, hub_enabled)?;
+            MachineStore::new(stage.clone()).upsert(rec)?;
+            Ok(identity)
+        };
+        let identity = if let Some(pkg_path) = package {
             let mkey = migration_cli::key_for_import(key_file)?;
-            let summary = import_package(pkg_path, paths, &mkey)?;
-            auth_tokens::ensure_tokens(paths)?;
+            let pending = VaultImport::new(paths)?;
+            let summary = pending.unpack_package(pkg_path, &mkey)?;
+            pending.retain_cluster_items()?;
+            let stage = pending.paths();
+            auth_tokens::ensure_tokens(&stage)?;
+            let identity = register(&stage)?;
+            pending.publish()?;
             if !json {
                 println!(
                     "imported package-v2 (source platform: {}) into {}",
@@ -2364,11 +2389,10 @@ fn run_machine_join(
                 );
                 print_migration_warnings(&summary.warnings);
             }
-        }
-        private_fs().ensure_private_dir(paths.root())?;
-        let identity = LocalMachineIdentity::join_cluster(paths, &name, &cluster_key)?;
-        let rec = identity.to_machine_record(desc, hub_enabled)?;
-        MachineStore::new(paths.clone()).upsert(rec)?;
+            identity
+        } else {
+            register(paths)?
+        };
         notify_running_daemon_refresh(paths);
         let res = MachineInitResult {
             machine_id: identity.machine_id.clone(),
@@ -2399,10 +2423,12 @@ fn run_machine_join(
     let recovery_raw = tty_prompt::prompt_recovery_key_tty("Recovery key: ")?;
     let recovery = RecoveryKey::from_base32(&recovery_raw)?;
 
-    let (summary, record, hub_token) =
-        import_join_package_with_hub_token(pkg_path, paths, &key, &name, hub_enabled, desc)?;
+    let pending = VaultImport::new(paths)?;
+    let summary = pending.unpack_package(pkg_path, &key)?;
+    let (record, hub_token) = pending.prepare_join(&name, hub_enabled, desc)?;
+    let staged = &pending.paths();
 
-    let wrap_bytes = fs_err::read(paths.master_wrap())?;
+    let wrap_bytes = fs_err::read(staged.master_wrap())?;
     let wrap: MasterWrap = serde_json::from_slice(&wrap_bytes)?;
     let disaster = wrap.unlock_disaster(&root_password, &recovery)?;
     let master = disaster.master_key()?;
@@ -2411,9 +2437,9 @@ fn run_machine_join(
     for i in 0..32 {
         s_device_vault[i] = master.as_bytes()[i] ^ s_hub[i];
     }
-    let identity = LocalMachineIdentity::load(paths)?;
-    let sync_cfg = SyncConfig::load(paths)?;
-    let k_keychain = DeviceKeystore::generate_and_store(&identity.machine_id)?;
+    let identity = LocalMachineIdentity::load(staged)?;
+    let sync_cfg = SyncConfig::load(staged)?;
+    let k_keychain = DeviceKeystore::generate_key();
     let capsule = DeviceCapsule::create(CapsuleCreateParams {
         machine_id: &identity.machine_id,
         master: &master,
@@ -2425,8 +2451,12 @@ fn run_machine_join(
         hub_token: hub_token.as_deref().map(String::as_str),
         hub_url: sync_cfg.hub.url.as_deref(),
     })?;
-    capsule.save(paths)?;
-    auth_tokens::ensure_tokens(paths)?;
+    capsule.save(staged)?;
+    if staged.policy_sig().exists() {
+        Policy::load_verified(staged, &master)?;
+    }
+    auth_tokens::ensure_tokens(staged)?;
+    publish_bound_vault(pending, &identity.machine_id, &k_keychain)?;
     notify_running_daemon_refresh(paths);
     if json {
         let res = MachineInitResult {
