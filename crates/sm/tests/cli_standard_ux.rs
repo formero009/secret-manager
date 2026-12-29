@@ -18,6 +18,8 @@ use tempfile::tempdir;
 fn legacy_cli_flags_and_old_subcommands_are_rejected() {
     let dir = tempdir().unwrap();
     let ks = dir.path().join("ks");
+    // A rejected argument can reach RPC validation after auto-start.
+    let _guard = DaemonGuard::new(dir.path(), &ks);
     let rejected_cases: &[&[&str]] = &[
         &["init", "--password", "plaintext"],
         &["unlock", "--password", "plaintext"],
