@@ -177,12 +177,17 @@ prepare_hub() {
   if [[ -L "$data/hub_state.json" || -L "$data/hub.token" ]]; then
     die "refusing symlinked Hub state or token"
   fi
+  if systemctl is-active --quiet sm-hub; then hub_running=1; fi
   if [[ -e "$data/hub_state.json" ]]; then
     [[ -s "$data/hub_state.json" && -s "$data/hub.token" ]] || die "incomplete Hub state; restore the original files"
   elif [[ ! -t 0 || ! -t 1 ]]; then
-    die "initial Hub setup needs a terminal. Download installer.sh first, then run sudo bash installer.sh --hub"
+    # An already running, token-only Hub can upgrade without creating a new trust anchor.
+    if [[ "$hub_running" != 1 || ! -f "$unit" || ! -s "$data/hub.token" ]]; then
+      die "initial Hub setup needs a terminal. Download installer.sh first, then run sudo bash installer.sh --hub"
+    fi
+    echo "Existing Hub has no root trust anchor. Device binding still requires sm hub init." >&2
+    keep_pending=1
   fi
-  if systemctl is-active --quiet sm-hub; then hub_running=1; fi
   if systemctl is-enabled --quiet sm-hub; then hub_enabled=1; fi
 }
 
@@ -200,7 +205,7 @@ activate_hub() {
   else
     install -d -o smhub -g smhub -m 0700 "$data"
   fi
-  if [[ ! -e "$data/hub_state.json" ]]; then
+  if [[ "$keep_pending" == 0 && ! -e "$data/hub_state.json" ]]; then
     runuser -u smhub -- "$dest" hub init --data-dir "$data"
     initialized=1
   fi
@@ -267,7 +272,7 @@ cleanup() {
 main() {
   version=latest
   source_dir="" ref="" binary="" listen=""
-  hub=0 hub_running=0 hub_enabled=0 created_unit=0 initialized=0
+  hub=0 hub_running=0 hub_enabled=0 created_unit=0 initialized=0 keep_pending=0
   launch=0 launch_loaded=0 client_running=0
   replaced=0 rollback=0
   dest="${SM_INSTALL_PATH:-}"
