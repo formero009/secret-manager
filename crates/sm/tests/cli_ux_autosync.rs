@@ -614,3 +614,66 @@ fn foreign_vault_lineage_mismatch_blocks_sync_pollution() {
         "Node C vault must not be polluted by foreign entries: {entries_c}"
     );
 }
+
+fn wait_for(message: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        assert!(Instant::now() < deadline, "{message}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn disconnected_hub_retries_and_publishes_offline_updates_after_daemon_restart() {
+    let mut node =
+        common::TestHubAndVault::new("desk", &format!("fixture-{}", rand::random::<u64>()));
+    sm_cmd(&node.home, &node.keystore_dir)
+        .args(["sync", "config", "lan", "off"])
+        .assert()
+        .success();
+
+    let paths = sm_core::SmPaths::from_root(&node.home);
+    let identity = sm_core::LocalMachineIdentity::load(&paths).unwrap();
+    let cluster_key = identity.cluster_key_bytes().unwrap();
+    let addr = node.hub().listen_addr.clone();
+    let data_dir = node.hub().data_dir.clone();
+    let token_file = node.hub().token_file.clone();
+    let bundle_file = data_dir
+        .join("bundles")
+        .join(sm_core::derive_cluster_id(&cluster_key))
+        .join(format!("{}.smsync", identity.machine_id));
+    wait_for("initial roster not published", || bundle_file.exists());
+    node.stop_hub();
+
+    sm_cmd(&node.home, &node.keystore_dir)
+        .args(["profile", "set", "offline", "-a", "config", "--data", "{}"])
+        .assert()
+        .success();
+    wait_for("failed sync did not retry", || {
+        sm_core::audit_tail(&paths, 30)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|line| serde_json::from_str::<sm_core::AuditEvent>(line).ok())
+            .filter(|ev| ev.method == "sync.run" && ev.result.as_deref() == Some("error"))
+            .count()
+            >= 2
+    });
+    node.restart_daemon();
+    let _hub = common::ChildGuard::new(
+        Command::new(sm_bin())
+            .args(["hub", "run", "--listen", &addr, "--data-dir"])
+            .arg(data_dir)
+            .arg("--token-file")
+            .arg(token_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for("offline update missing after reconnect", || {
+        let bytes = std::fs::read(&bundle_file).unwrap();
+        let bundle = sm_core::open_sync_bundle(&bytes, &cluster_key).unwrap();
+        bundle.profiles.iter().any(|p| p.name() == "offline")
+    });
+}

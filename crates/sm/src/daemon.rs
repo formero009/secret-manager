@@ -78,6 +78,8 @@ struct ActiveHubTunnel {
 }
 
 const AUTO_SYNC_DEBOUNCE: Duration = Duration::from_millis(150);
+const HUB_RETRY_MIN: Duration = Duration::from_secs(1);
+const HUB_RETRY_MAX: Duration = Duration::from_secs(60);
 const EXPIRED_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const OFFLINE_EXPIRY_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_OFFLINE_UNLOCK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -142,6 +144,12 @@ impl InMemoryKeyState {
         self.offline_unlock = None;
         self.paused_online = true;
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncMode {
+    Full,
+    HubOnly,
 }
 
 #[derive(Clone, Default)]
@@ -263,34 +271,50 @@ fn spawn_auto_sync_worker(
     controller: AutoSyncController,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut retry = None;
+        let mut backoff = HUB_RETRY_MIN;
         loop {
-            if !controller.pending.load(Ordering::SeqCst) {
+            // New writes or a reconnect wake a waiting retry immediately.
+            if retry.is_some() {
+                let _ = tokio::time::timeout(backoff, controller.notify.notified()).await;
+                backoff = (backoff * 2).min(HUB_RETRY_MAX);
+            } else {
                 controller.notify.notified().await;
+                backoff = HUB_RETRY_MIN;
             }
             tokio::time::sleep(AUTO_SYNC_DEBOUNCE).await;
-            if !controller.pending.swap(false, Ordering::SeqCst) {
+            let mode = if controller.pending.swap(false, Ordering::SeqCst) {
+                retry = None;
+                SyncMode::Full
+            } else if let Some(mode) = retry.take() {
+                mode
+            } else {
                 continue;
-            }
-            let should_run = {
-                let st = state.lock().await;
-                let has_identity = LocalMachineIdentity::load_optional(&st.paths)
-                    .ok()
-                    .flatten()
-                    .is_some();
-                if !has_identity {
-                    false
-                } else {
-                    SyncConfig::load(&st.paths)
-                        .map(|cfg| cfg.auto_sync_on_change && has_any_enabled_sync_backend(&cfg))
-                        .unwrap_or(false)
-                }
             };
-            if !should_run {
+            let cfg = {
+                let st = state.lock().await;
+                if st.keys.revoked || !st.paths.machine_file().is_file() {
+                    continue;
+                }
+                let Ok(cfg) = SyncConfig::load(&st.paths) else {
+                    continue;
+                };
+                cfg
+            };
+            if !cfg.auto_sync_on_change
+                || !has_any_enabled_sync_backend(&cfg)
+                || (mode == SyncMode::HubOnly && !cfg.hub.enabled)
+            {
                 continue;
             }
-            match execute_sync_run(&state, "daemon", SyncRunParams { peer: None }).await {
+            match execute_sync_run(&state, "daemon", SyncRunParams { peer: None }, mode).await {
                 Ok(res) => {
-                    if !res.ok {
+                    // A missing LAN peer is handled by discovery. Retry the Hub alone
+                    // so a disconnected Hub never replays successful LAN exchanges.
+                    if res.reports.iter().any(|r| r.backend == "hub" && !r.ok) {
+                        retry = Some(SyncMode::HubOnly);
+                    }
+                    if !res.ok && !res.reports.is_empty() {
                         let failed: Vec<String> = res
                             .reports
                             .iter()
@@ -316,6 +340,9 @@ fn spawn_auto_sync_worker(
                     }
                 }
                 Err(err) => {
+                    if cfg.hub.enabled {
+                        retry = Some(SyncMode::HubOnly);
+                    }
                     tracing::warn!(
                         code = err.code.as_str(),
                         error = %err.message,
@@ -495,6 +522,9 @@ fn refresh_hub_tunnel_if_configured<'a>(
                     let st = Arc::clone(&state_for_connected);
                     tokio::spawn(async move {
                         ensure_online_master(&st).await;
+                        // The vault itself is durable. Reconcile it on every first
+                        // connection and reconnect, including after a daemon restart.
+                        trigger_auto_sync_if_enabled(&st).await;
                     });
                 });
                 let state_for_revoked = Arc::clone(state);
@@ -4678,7 +4708,7 @@ async fn handle_sync_run(
     params: serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
     let p: SyncRunParams = serde_json::from_value(params).unwrap_or_default();
-    let res = execute_sync_run(state, principal.as_str(), p).await?;
+    let res = execute_sync_run(state, principal.as_str(), p, SyncMode::Full).await?;
     Ok(serde_json::to_value(res).unwrap())
 }
 
@@ -4686,6 +4716,7 @@ async fn execute_sync_run(
     state: &Arc<Mutex<DaemonState>>,
     audit_actor: &str,
     p: SyncRunParams,
+    mode: SyncMode,
 ) -> Result<SyncRunResult, RpcError> {
     let sync_run_lock = {
         let st = state.lock().await;
@@ -4724,7 +4755,7 @@ async fn execute_sync_run(
     let mut reports: Vec<SyncPeerReport> = Vec::new();
 
     // LAN encrypted peer discovery + direct E2EE TCP bidirectional ciphertext sync.
-    if sync_config.lan_enabled {
+    if mode == SyncMode::Full && sync_config.lan_enabled {
         send_lan_probe_and_wait(state, crate::lan::LAN_PROBE_COLLECT_WAIT).await;
         let retired_ids: std::collections::HashSet<String> = list_retired_machine_ids(&paths)
             .unwrap_or_default()
