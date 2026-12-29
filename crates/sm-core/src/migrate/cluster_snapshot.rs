@@ -23,7 +23,7 @@ use crate::migrate::{acquire_mutation_lock, install};
 use crate::paths::SmPaths;
 use crate::platform::private_fs;
 use crate::policy::Policy;
-use crate::profile::{Profile, ProfileStore};
+use crate::profile::{local_secret_ref, Profile, ProfileStore};
 use crate::sync::SyncConfig;
 use crate::tombstone::{SyncItemKind, TombstoneStore};
 use crate::types::SyncScope;
@@ -66,6 +66,7 @@ pub fn export_cluster_vault_tar_gz(paths: &SmPaths) -> Result<Vec<u8>> {
 
         // Filter manifest strictly to Cluster-scoped, non-expired entries.
         let mut manifest = Manifest::load_from(paths)?;
+        let local_names = manifest.local_names();
         manifest
             .entries
             .retain(|meta| meta.scope == SyncScope::Cluster && !meta.is_expired());
@@ -113,7 +114,10 @@ pub fn export_cluster_vault_tar_gz(paths: &SmPaths) -> Result<Vec<u8>> {
                 let Ok(profile) = serde_json::from_slice::<Profile>(&raw) else {
                     continue;
                 };
-                if profile.scope() != SyncScope::Cluster || profile.is_expired() {
+                if profile.scope() != SyncScope::Cluster
+                    || profile.is_expired()
+                    || local_secret_ref(paths, &local_names, profile.all_secret_refs())?.is_some()
+                {
                     continue;
                 }
                 if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {

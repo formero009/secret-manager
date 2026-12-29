@@ -30,7 +30,9 @@ use crate::machine::{current_machine_id, MachineRecord, MachineStore};
 use crate::migrate::acquire_mutation_lock;
 use crate::paths::SmPaths;
 use crate::platform::private_fs;
-use crate::profile::{profile_file_path, validate_secret_ref_name, Profile, ProfileStore};
+use crate::profile::{
+    local_secret_ref, profile_file_path, validate_secret_ref_name, Profile, ProfileStore,
+};
 use crate::tombstone::{
     merge_tombstone_lists, tombstone_version_key, SyncItemKind, TombstoneRecord, TombstoneStore,
 };
@@ -327,6 +329,7 @@ pub fn export_sync_bundle(paths: &SmPaths) -> Result<SyncBundle> {
 
     let manifest = Manifest::load_from(paths)?;
     let (vault_lineage_id, recovery_lineage_id) = read_local_lineage(paths, &manifest)?;
+    let local_names = manifest.local_names();
     let mut secrets = Vec::with_capacity(manifest.entries.len());
     for meta in manifest.entries {
         if meta.scope != SyncScope::Cluster || meta.is_expired_at(now) {
@@ -342,11 +345,15 @@ pub fn export_sync_bundle(paths: &SmPaths) -> Result<SyncBundle> {
     }
     secrets.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
 
-    let mut profiles: Vec<Profile> = ProfileStore::list_all_unfiltered(paths)?
-        .into_iter()
-        .filter(|p| p.scope() == SyncScope::Cluster && !p.is_expired_at(now))
-        .collect();
-    profiles.sort_by(|a, b| a.name().cmp(b.name()));
+    let mut profiles = Vec::new();
+    for profile in ProfileStore::list_all_unfiltered(paths)? {
+        if profile.scope() == SyncScope::Cluster
+            && !profile.is_expired_at(now)
+            && local_secret_ref(paths, &local_names, profile.all_secret_refs())?.is_none()
+        {
+            profiles.push(profile);
+        }
+    }
 
     let mut machines = MachineStore::new(paths.clone()).list()?;
     machines.sort_by(|a, b| a.machine_id.cmp(&b.machine_id));
@@ -559,7 +566,7 @@ pub fn merge_sync_bundle(paths: &SmPaths, bundle: &SyncBundle) -> Result<SyncMer
     }
 
     // 2. Merge secrets (LWW + Tombstone, preserving name & id uniqueness and local isolation).
-    merge_secrets_locked(
+    let local_secrets = merge_secrets_locked(
         paths,
         remote_secrets,
         &tomb_by_id,
@@ -571,6 +578,7 @@ pub fn merge_sync_bundle(paths: &SmPaths, bundle: &SyncBundle) -> Result<SyncMer
     // 3. Merge profiles (LWW + Tombstone, preserving name & id uniqueness and local isolation).
     merge_profiles_locked(
         paths,
+        &local_secrets,
         &bundle.profiles,
         &tomb_by_id,
         &tomb_by_name,
@@ -619,7 +627,7 @@ fn merge_secrets_locked(
     tomb_by_name: &HashMap<(SyncItemKind, String), VersionKey>,
     now: DateTime<Utc>,
     summary: &mut SyncMergeSummary,
-) -> Result<()> {
+) -> Result<HashSet<String>> {
     let mut manifest = Manifest::load_from(paths)?;
     let local_entries = manifest.entries.clone();
     let mut local_preserved: Vec<EntryMeta> = Vec::new();
@@ -774,7 +782,7 @@ fn merge_secrets_locked(
         }
     }
 
-    Ok(())
+    Ok(local_only_names)
 }
 
 struct ProfileCandidate {
@@ -795,6 +803,7 @@ impl ProfileCandidate {
 
 fn merge_profiles_locked(
     paths: &SmPaths,
+    local_secrets: &HashSet<String>,
     remote_profiles: &[Profile],
     tomb_by_id: &HashMap<(SyncItemKind, String), VersionKey>,
     tomb_by_name: &HashMap<(SyncItemKind, String), VersionKey>,
@@ -834,6 +843,7 @@ fn merge_profiles_locked(
             || p.is_expired_at(now)
             || local_only_names.contains(p.name())
             || local_only_ids.contains(p.id())
+            || local_secret_ref(paths, local_secrets, p.all_secret_refs())?.is_some()
             || paths
                 .local_expiry(SyncItemKind::Profile, p.name())
                 .try_exists()?

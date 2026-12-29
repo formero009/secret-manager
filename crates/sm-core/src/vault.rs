@@ -18,6 +18,7 @@ use crate::migrate::acquire_mutation_lock;
 use crate::paths::SmPaths;
 use crate::platform::private_fs;
 use crate::policy::Policy;
+use crate::profile::ProfileStore;
 use crate::session::Session;
 use crate::sync::SyncConfig;
 use crate::tombstone::{SyncItemKind, TombstoneRecord, TombstoneStore};
@@ -56,6 +57,14 @@ impl Manifest {
 
     pub(crate) fn save_to(&self, paths: &SmPaths) -> Result<()> {
         write_json_private(&paths.manifest(), self)
+    }
+
+    pub(crate) fn local_names(&self) -> std::collections::HashSet<String> {
+        self.entries
+            .iter()
+            .filter(|e| e.scope == SyncScope::Local)
+            .map(|e| e.name.clone())
+            .collect()
     }
 
     fn find_by_name(&self, name: &str) -> Option<&EntryMeta> {
@@ -370,6 +379,23 @@ impl Vault {
         let was_local = marker.try_exists()?;
         if was_local {
             scope.get_or_insert(SyncScope::Local);
+        }
+        if scope == Some(SyncScope::Local)
+            && !manifest
+                .find_by_name(name)
+                .is_some_and(|e| e.scope == SyncScope::Local)
+        {
+            for profile in ProfileStore::list_all_unfiltered(&self.paths)? {
+                if profile.scope() == SyncScope::Cluster
+                    && !profile.is_expired_at(now)
+                    && profile.all_secret_refs().iter().any(|r| r == name)
+                {
+                    return Err(Error::InvalidInput(format!(
+                        "shared profile '{}' uses secret '{name}'; make the profile --local or change its reference first",
+                        profile.name()
+                    )));
+                }
+            }
         }
         let max_tomb_rev =
             TombstoneStore::max_revision_for_paths(&self.paths, SyncItemKind::Secret, name)?

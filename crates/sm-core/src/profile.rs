@@ -22,6 +22,24 @@ use crate::types::{
     default_revision, normalize_description, validate_description, SweepSummary, SyncScope,
 };
 
+/// A shared profile cannot resolve a known local name, even after expiry.
+pub(crate) fn local_secret_ref(
+    paths: &SmPaths,
+    local_names: &std::collections::HashSet<String>,
+    refs: Vec<String>,
+) -> Result<Option<String>> {
+    for name in refs {
+        if local_names.contains(&name)
+            || paths
+                .local_expiry(SyncItemKind::Secret, &name)
+                .try_exists()?
+        {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
 /// Profile action kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -862,6 +880,19 @@ impl ProfileStore {
         Ok(None)
     }
 
+    fn validate_shared_refs(&self, name: &str, refs: Vec<String>) -> Result<()> {
+        if refs.is_empty() || !self.paths.manifest().try_exists()? {
+            return Ok(());
+        }
+        let local_names = crate::vault::Manifest::load_from(&self.paths)?.local_names();
+        if let Some(reference) = local_secret_ref(&self.paths, &local_names, refs)? {
+            return Err(Error::InvalidInput(format!(
+                "shared profile '{name}' refers to local secret '{reference}'; use --local for the profile or reference a shared secret"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn set_ssh(&self, mut input: SshProfileInput) -> Result<SshProfile> {
         validate_profile_name(&input.name)?;
         let _mutation_lock = acquire_mutation_lock(&self.paths)?;
@@ -958,6 +989,9 @@ impl ProfileStore {
             updated_at: now,
         };
         profile.validate()?;
+        if scope == SyncScope::Cluster {
+            self.validate_shared_refs(&profile.name, profile.all_secret_refs())?;
+        }
         write_json_private(&profile_file_path(&self.paths, &profile.name)?, &profile)?;
         if prev_scope.is_none() {
             let marker = self
@@ -1068,6 +1102,9 @@ impl ProfileStore {
             updated_at: now,
         };
         profile.validate()?;
+        if scope == SyncScope::Cluster {
+            self.validate_shared_refs(&profile.name, profile.all_secret_refs())?;
+        }
         write_json_private(&profile_file_path(&self.paths, &profile.name)?, &profile)?;
         if prev_scope.is_none() {
             let marker = self

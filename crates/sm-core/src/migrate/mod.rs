@@ -693,17 +693,41 @@ mod tests {
         assert!(Vault::new(full.clone()).describe("private").is_ok());
         assert!(ProfileStore::new(full).get("private").is_ok());
 
-        profiles
+        let mut shared = profiles.get("shared").unwrap().as_config().unwrap().clone();
+        shared.data = json!({"auth": [{"$secret": "private"}]});
+        let err = profiles
             .set_config(ConfigProfileInput {
-                name: "shared".into(),
-                data: json!({"auth": {"$secret": "private"}}),
+                name: shared.name.clone(),
+                data: shared.data.clone(),
                 labels: vec![],
                 description: None,
                 via_machine: None,
                 scope: None,
                 expires_at: None,
             })
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(msg) if msg.contains("--local")));
+        assert!(matches!(vault.set_entry_with_options_and_master(
+            &keys.master_key, "shared", SecretKind::Token, "updated".into(),
+            None, Some(SyncScope::Local), None,
+        ), Err(Error::InvalidInput(msg)) if msg.contains("shared")));
+        assert_eq!(vault.describe("shared").unwrap().scope, SyncScope::Cluster);
+        export_join_package(
+            &source,
+            &dir.path().join("valid.smpkg"),
+            &key,
+            ExportOptions::default(),
+        )
+        .unwrap();
+
+        // Simulate a vault written by an older version. Keep the export guard
+        // and never publish an unusable profile in an incremental sync.
+        ProfileStore::write_profile_locked(&source, &crate::profile::Profile::Config(shared))
             .unwrap();
+        assert!(crate::sync::export_sync_bundle(&source)
+            .unwrap()
+            .profiles
+            .is_empty());
         let invalid = dir.path().join("invalid.smpkg");
         assert!(matches!(
             export_join_package(&source, &invalid, &key, ExportOptions::default()),
