@@ -314,6 +314,10 @@ pub struct SecretEnvBinding {
 pub struct UseRunParams {
     #[serde(default, rename = "with")]
     pub with_secrets: Vec<SecretEnvBinding>,
+    #[serde(default)]
+    pub with_files: Vec<SecretEnvBinding>,
+    #[serde(default)]
+    pub stdin_secret: Option<String>,
     pub argv: Vec<String>,
     #[serde(default)]
     pub cwd: Option<String>,

@@ -234,6 +234,23 @@ fn mcp_tools_list_has_no_get_and_list_works() {
     );
     assert!(!dtext.contains("mcp-secret-value"));
 
+    write_framed(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "use_run", "arguments": {
+                "stdin_secret": "api/tok",
+                "argv": ["cat"]
+            } }
+        }),
+    );
+    let run = read_framed(&mut reader);
+    assert_eq!(run["result"]["isError"], false);
+    assert!(run.to_string().contains("***REDACTED***"));
+    assert!(!run.to_string().contains("mcp-secret-value"));
+
     drop(stdin);
     let _ = child.wait();
 }

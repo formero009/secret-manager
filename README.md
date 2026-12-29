@@ -65,7 +65,7 @@ sm 的答案：**保管与使用分离，Agent 可用而不可见。**
 curl -fsSL https://raw.githubusercontent.com/formero009/secret-manager/feat/unified-installer/installer.sh | bash -s -- --ref feat/unified-installer
 ```
 
-**稳定版**在首个 [GitHub Release](https://github.com/formero009/secret-manager/releases) 发布后可用。安装器自动选择 macOS 或 Linux（glibc）的 x86_64 / ARM64 程序，核对 SHA-256 后安装，无需 Rust。
+**稳定版**从 [GitHub Releases](https://github.com/formero009/secret-manager/releases) 安装。安装器自动选择 macOS 或 Linux（glibc）的 x86_64 / ARM64 程序，核对 SHA-256 后安装，无需 Rust。
 
 ```bash
 curl -fsSL https://github.com/formero009/secret-manager/releases/latest/download/installer.sh | bash
@@ -87,7 +87,7 @@ sm daemon status
 
 ```bash
 curl -fsSLo installer.sh https://github.com/formero009/secret-manager/releases/latest/download/installer.sh
-bash installer.sh --version v0.2.0 --bin-dir "$HOME/bin" --no-skills
+bash installer.sh --version v0.3.0 --bin-dir "$HOME/bin" --no-skills
 ```
 
 已有源码时运行 `./scripts/install-local.sh`。已有可信的同平台构建时运行 `bash installer.sh --binary /path/to/sm`。两种方式均无需下载 Release。用 `bash installer.sh --help` 查看参数。
@@ -154,6 +154,8 @@ Agent ──MCP/RPC（agent token）▶ │  sm daemon  │ ── run / ssh / h
 | `sm policy list\|allow-host\|deny-host` | 查看或重签 `vault/policy.sig`（变更强制物理 TTY） |
 | `sm secret set\|get\|ls\|describe\|rm`（顶层亦有 `set`/`get`/`ls`/`describe`/`rm`） | 人用 CRUD（支持 `-k private-key`、`-d` 非敏感备注、`--ttl`、`--local`、`-y` 跳过删除确认；`get` 强制物理 TTY + Hub 根密码单次核验） |
 | `sm run -w NAME[=ENV] [-t 1m] -- cmd…` | 本机直接注入环境变量，输出自动脱敏 |
+| `sm run --stdin-secret NAME -- cmd…` | 原样写入标准输入后关闭，不追加换行 |
+| `sm run --with-file NAME=ENV -- cmd…` | 将 0600 临时文件的路径放入环境变量，命令结束后删除 |
 | `sm profile …` / `sm ssh` / `sm http` / `sm transfer` | 外部 profile 管理（`-d`/`--via`）、按受控机名无感跨机 `sm ssh <machine> [--machine] [--cwd <dir>] -- <cmd>` 与 4 MiB 流式 `sm transfer put/get [-r] [-M <machine>] <local> <machine>:<path>` |
 | `sm machine init\|invite\|exec\|export\|join\|set\|show\|ls\|rm\|keygen\|export-key` | 多机集群身份、一次性配对码入群（`join.smpkg` 离线兜底）、受控机名册与人用 `machine exec` |
 | `sm workspace add\|show\|ls\|rm\|files\|read\|write\|edit\|search\|exec` | 本机/跨机（`-M <machine>`）授权代码工作区管理与操作（`write` 正文走 stdin） |
@@ -385,7 +387,7 @@ sm completions powershell > sm.ps1
 
 ## 策略（`vault/policy.json` + `policy.sig`）
 
-本地 `sm run` 与 MCP `use_run` 无需逐个授权程序。升级后，旧策略中的 `run` 名单不再限制执行，无需手动重签。只将这些入口开放给可信调用方。程序可以读取注入值，`sm` 无法控制程序自行写入的文件、网络请求或经变换的输出。
+从 v0.3.0 开始，本地 `sm run` 与 MCP `use_run` 无需逐个授权程序。可以组合使用 `-w`、`--stdin-secret` 和 `--with-file`，每个环境变量名只能绑定一次。使用文件时，若守护进程被强制终止，临时文件可能残留在私有运行目录。升级后，旧策略中的 `run` 名单不再限制执行，无需手动重签。只将这些入口开放给可信调用方。程序可以读取注入值，`sm` 无法控制程序自行写入的文件、网络请求或经变换的输出。
 
 `sm init` 写入默认模板与独立 HMAC 签名文件 `policy.sig`（未签名篡改将被 daemon 拒绝），主要字段：
 

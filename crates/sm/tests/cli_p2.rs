@@ -84,6 +84,102 @@ fn run_injects_env_and_redacts_output() {
 }
 
 #[test]
+fn run_combines_stdin_env_and_private_files() {
+    let env = TestHubAndVault::new("p2-input", "p2-pass");
+    let fixtures = [
+        ("app/env", "fixture-env"),
+        ("app/stdin", "fixture-stdin"),
+        ("app/file", "fixture-file"),
+    ];
+    for (name, value) in fixtures {
+        env.set_secret(name, "token", value);
+    }
+    let marker = env._tmp.path().join("input-path");
+    let script = r#"
+from pathlib import Path
+import os, stat, sys
+path = Path(os.environ['APP_PATH'])
+Path(sys.argv[1]).write_text(str(path))
+assert stat.S_IMODE(path.stat().st_mode) == 0o600
+print(os.environ['APP_VALUE'])
+print(path)
+print(path.read_text(), file=sys.stderr)
+sys.stdout.write(sys.stdin.read())
+"#;
+    let result = sm_cmd(&env.home, &env.keystore_dir)
+        .args([
+            "run",
+            "--json",
+            "-w",
+            "app/env=APP_VALUE",
+            "--with-file",
+            "app/file=APP_PATH",
+            "--stdin-secret",
+            "app/stdin",
+            "--",
+            "python3",
+            "-c",
+            script,
+        ])
+        .arg(&marker)
+        .assert()
+        .success();
+    let response: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(response["exit_code"], 0);
+    assert_eq!(
+        response["stdout"],
+        "***REDACTED***\n***REDACTED***\n***REDACTED***"
+    );
+    assert_eq!(response["stderr"], "***REDACTED***\n");
+    let path = std::fs::read_to_string(&marker).unwrap();
+    assert!(!Path::new(&path).exists());
+
+    let timeout = sm_cmd(&env.home, &env.keystore_dir)
+        .args([
+            "run",
+            "--json",
+            "-t",
+            "1s",
+            "--with-file",
+            "app/file=APP_PATH",
+            "--",
+            "sh",
+            "-c",
+            r#"printf %s "$APP_PATH" > "$1"; head -c 4 "$APP_PATH"; exec sleep 30"#,
+            "sh",
+        ])
+        .arg(&marker)
+        .assert()
+        .success();
+    let result: serde_json::Value = serde_json::from_slice(&timeout.get_output().stdout).unwrap();
+    assert_eq!(result["timed_out"], true);
+    assert_eq!(result["stdout"], "***REDACTED***");
+    let second = std::fs::read_to_string(&marker).unwrap();
+    assert_ne!(path, second);
+    assert!(!Path::new(&second).exists());
+
+    let audit = std::fs::read_to_string(env.home.join("vault/audit.log")).unwrap();
+    let run_audit = audit.lines().find(|l| l.contains("use.run")).unwrap();
+    for (name, value) in fixtures {
+        assert!(run_audit.contains(name));
+        assert!(!audit.contains(value));
+    }
+    sm_cmd(&env.home, &env.keystore_dir)
+        .args([
+            "run",
+            "-w",
+            "app/env=APP",
+            "--with-file",
+            "app/file=APP",
+            "--",
+            "true",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("duplicate as_env"));
+}
+
+#[test]
 fn local_agent_can_run_interpreters_with_redacted_output() {
     let env = TestHubAndVault::new("p2-local", "p2-pass");
     let secret = "local-redaction-fixture";

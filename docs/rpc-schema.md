@@ -283,7 +283,11 @@
 
 ### 4.4 `use.run`
 
-将 secret 注入子进程环境后执行；**不把明文回给调用方**。
+可组合以下可选参数，所有凭据只传名称。
+
+- `with` 将凭据值绑定到环境变量。
+- `with_files` 与 `with` 使用相同的对象数组格式，环境变量指向临时文件。两组的 `as_env` 不能重名。
+- `stdin_secret` 为单个凭据名，原样写入后关闭标准输入。省略时标准输入为空。
 
 ```json
 {
@@ -398,7 +402,7 @@ MCP **不是**第二套内核：stdio MCP 进程以 **agent** principal + `agent
 |----------|----------|------|
 | `secret_list` | `secret.list` | 列出元数据 |
 | `secret_describe` | `secret.describe` | 单条元数据 |
-| `use_run` | `use.run` | 注入 env 执行 |
+| `use_run` | `use.run` | 环境变量、标准输入或私有临时文件注入 |
 | `use_ssh` | `use.ssh` | SSH 远程命令 |
 | `use_http` | `use.http` | HTTP + 模板展开 |
 

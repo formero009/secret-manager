@@ -140,11 +140,17 @@ enum Commands {
     /// Remove a secret
     #[command(visible_aliases = ["remove", "delete"])]
     Rm(RemoveNameArgs),
-    /// Run a command with secrets injected as environment variables
+    /// Run a trusted local command with credentials supplied by name
     Run {
         /// Secret bindings: NAME or NAME=ENV_VAR (ENV defaults from last path segment uppercased)
         #[arg(short = 'w', long = "with", value_name = "NAME[=ENV]")]
         with_secrets: Vec<String>,
+        /// Set ENV to a private temporary file containing the secret (repeatable)
+        #[arg(long = "with-file", value_name = "NAME[=ENV]")]
+        with_files: Vec<String>,
+        /// Write one secret to stdin without adding a newline, then close stdin
+        #[arg(long, value_name = "NAME")]
+        stdin_secret: Option<String>,
         /// Timeout duration (e.g. 500ms, 30s, 2m, 1h; default 60s)
         #[arg(
             short = 't',
@@ -2728,12 +2734,12 @@ fn parse_with_bindings(specs: &[String]) -> anyhow::Result<Vec<SecretEnvBinding>
     let mut out = Vec::new();
     for s in specs {
         if s.is_empty() {
-            anyhow::bail!(Error::InvalidInput("empty -w/--with binding".into()));
+            anyhow::bail!(Error::InvalidInput("empty secret binding".into()));
         }
         let (secret, as_env) = if let Some((name, env)) = s.split_once('=') {
             if name.is_empty() || env.is_empty() {
                 anyhow::bail!(Error::InvalidInput(
-                    "-w/--with expects NAME or NAME=ENV".into()
+                    "secret binding expects NAME or NAME=ENV".into()
                 ));
             }
             (name.to_string(), env.to_string())
@@ -2923,6 +2929,8 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
             }
             Commands::Run {
                 with_secrets,
+                with_files,
+                stdin_secret,
                 timeout_ms,
                 cwd,
                 json,
@@ -2935,9 +2943,10 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                 if argv.is_empty() {
                     anyhow::bail!(Error::InvalidInput("run requires a command".into()));
                 }
-                let bindings = parse_with_bindings(&with_secrets)?;
                 let params = UseRunParams {
-                    with_secrets: bindings,
+                    with_secrets: parse_with_bindings(&with_secrets)?,
+                    with_files: parse_with_bindings(&with_files)?,
+                    stdin_secret,
                     argv,
                     cwd,
                     timeout_ms,

@@ -1880,21 +1880,28 @@ async fn handle_use_run(
     if p.argv.is_empty() {
         return Err(RpcError::invalid_params("argv must not be empty"));
     }
-    for b in &p.with_secrets {
-        if b.secret.is_empty() || b.as_env.is_empty() {
-            return Err(RpcError::invalid_params(
-                "with[].secret and with[].as_env must be non-empty",
-            ));
-        }
-        if b.as_env.contains('=') || b.as_env.contains('\0') {
+    let mut env_names = std::collections::HashSet::new();
+    let mut secret_refs = Vec::new();
+    for b in p.with_secrets.iter().chain(&p.with_files) {
+        if b.as_env.is_empty() || b.as_env.contains(['=', '\0']) {
             return Err(RpcError::invalid_params("invalid as_env name"));
         }
+        if !env_names.insert(&b.as_env) {
+            return Err(RpcError::invalid_params("duplicate as_env name"));
+        }
+        secret_refs.push(b.secret.as_str());
+    }
+    if let Some(name) = p.stdin_secret.as_deref() {
+        secret_refs.push(name);
+    }
+    if secret_refs.iter().any(|name| name.is_empty()) {
+        return Err(RpcError::invalid_params("empty secret name"));
     }
 
     // Resolve secrets + verified policy under lock, then drop lock before exec.
     ensure_online_master(state).await;
     let argv0_name = sm_core::policy::binary_name(&p.argv[0]);
-    let (env_map, secret_values, secret_refs, paths) = {
+    let (values, paths) = {
         let mut st = state.lock().await;
         let master = st.keys.effective_master().ok_or_else(RpcError::locked)?;
 
@@ -1902,33 +1909,55 @@ async fn handle_use_run(
             let _ = audit_append(
                 &st.paths,
                 &AuditEvent::new(principal.as_str(), "use.run")
-                    .with_secret_refs(p.with_secrets.iter().map(|b| b.secret.clone()))
+                    .with_secret_refs(secret_refs.iter().copied())
                     .with_argv0(argv0_name.clone())
                     .with_result("policy_denied")
                     .with_error_code("policy_denied"),
             );
             RpcError::from_core(&e)
         })?;
-        let mut env_map = HashMap::new();
-        let mut secret_values = Vec::new();
-        let mut secret_refs = Vec::new();
-        for b in &p.with_secrets {
-            let payload = st
-                .vault
-                .get_with_master(&master, &b.secret)
-                .map_err(|e| RpcError::from_core(&e))?;
-            let val = SecretText::from(payload.value());
-            secret_values.push(val.clone());
-            secret_refs.push(b.secret.clone());
-            env_map.insert(b.as_env.clone(), val);
+        let mut values = HashMap::new();
+        for &name in &secret_refs {
+            if let std::collections::hash_map::Entry::Vacant(entry) = values.entry(name) {
+                let payload = st
+                    .vault
+                    .get_with_master(&master, name)
+                    .map_err(|e| RpcError::from_core(&e))?;
+                entry.insert(SecretText::from(payload.value()));
+            }
         }
-
-        (env_map, secret_values, secret_refs, st.paths.clone())
+        (values, st.paths.clone())
     };
+
+    let mut env = HashMap::new();
+    for b in &p.with_secrets {
+        env.insert(b.as_env.clone(), values[b.secret.as_str()].clone());
+    }
+    let stdin = p.stdin_secret.as_deref().map(|name| values[name].clone());
+    let mut files = Vec::new();
+    let mut secret_values = Vec::new();
+    for b in &p.with_files {
+        let file = sm_core::platform::write_private_temp(
+            &paths.runtime_dir(),
+            "run",
+            values[b.secret.as_str()].as_bytes(),
+        )
+        .map_err(|_| RpcError::exec_failed("cannot prepare private input file"))?;
+        let path = file
+            .path()
+            .to_str()
+            .ok_or_else(|| RpcError::exec_failed("invalid private input path"))?;
+        let path = SecretText::from(path);
+        env.insert(b.as_env.clone(), path.clone());
+        secret_values.push(path);
+        files.push(file);
+    }
+    secret_values.extend(values.into_values());
 
     let output = run_command(RunSpec {
         argv: p.argv,
-        env: env_map,
+        env,
+        stdin,
         cwd: p.cwd.map(PathBuf::from),
         timeout_ms: p.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
         max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
@@ -1939,8 +1968,12 @@ async fn handle_use_run(
         RpcError::exec_failed(clean)
     })?;
 
+    drop(files);
     let redact_stream = |bytes: &[u8]| {
-        // A capture limit can split a credential, defeating exact matching.
+        // Timeout or truncation can split a credential, defeating exact matching.
+        if output.timed_out && !secret_values.is_empty() && !bytes.is_empty() {
+            return (sm_actions::REDACTED.to_owned(), true);
+        }
         if bytes.len() >= DEFAULT_MAX_OUTPUT_BYTES && !secret_values.is_empty() {
             return (
                 format!("{} (output limit reached)", sm_actions::REDACTED),

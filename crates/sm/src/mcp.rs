@@ -46,6 +46,14 @@ pub fn is_forbidden_get_tool(name: &str) -> bool {
 }
 
 fn tool_defs() -> Value {
+    let run_binding = json!({
+        "type": "object",
+        "properties": {
+            "secret": { "type": "string" },
+            "as_env": { "type": "string" }
+        },
+        "required": ["secret", "as_env"]
+    });
     json!([
         {
             "name": "secret_list",
@@ -112,15 +120,17 @@ fn tool_defs() -> Value {
                 "properties": {
                     "with": {
                         "type": "array",
-                        "description": "Secret→env bindings",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "secret": { "type": "string" },
-                                "as_env": { "type": "string" }
-                            },
-                            "required": ["secret", "as_env"]
-                        }
+                        "description": "Bind environment variables to secret values",
+                        "items": run_binding
+                    },
+                    "with_files": {
+                        "type": "array",
+                        "description": "Bind environment variables to private temporary file paths",
+                        "items": run_binding
+                    },
+                    "stdin_secret": {
+                        "type": "string",
+                        "description": "Secret name for stdin. No newline is added."
                     },
                     "argv": {
                         "type": "array",
@@ -547,17 +557,7 @@ async fn call_tool(client: &mut RpcClient, name: &str, arguments: Value) -> Valu
             }
             client.call_raw("profile.get", json!({ "name": n })).await
         }
-        "use_run" => {
-            let mut params = arguments.0.clone();
-            if params.get("with").is_none() {
-                // accept missing with as empty
-                if let Some(obj) = params.as_object_mut() {
-                    obj.insert("with".into(), json!([]));
-                }
-            }
-            // rename is already "with" in schema; RPC also uses "with"
-            client.call_raw("use.run", params).await
-        }
+        "use_run" => client.call_raw("use.run", arguments.0.clone()).await,
         "use_ssh" => {
             if let Err(message) = validate_use_ssh_arguments(&arguments) {
                 return tool_error(message);

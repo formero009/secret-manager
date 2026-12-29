@@ -124,7 +124,9 @@ Agent 可 get/list；`data` 中 `$secret` **不展开**。
 }
 ```
 
-本机执行前校验策略签名，旧程序名单不再生效。仅向受信程序注入凭据。返回前替换本次注入的完整原值。注入凭据时，标准输出或标准错误达到 256 KiB 的捕获上限会隐藏该路输出，避免截断的凭据片段外露。
+`stdin_secret` 指定通过标准输入传递的凭据名。`with_files` 与 `with` 的格式相同，传给程序的是临时文件路径。两者可与 `with` 同时使用。
+
+本机执行前校验策略签名，旧程序名单不再生效。仅向受信程序注入凭据。返回前替换本次注入的完整原值。注入凭据时，标准输出或标准错误达到 256 KiB 的捕获上限会隐藏该路输出，避免截断的凭据片段外露。注入后若命令超时，两路已捕获的输出都会被隐藏。
 
 ### use.ssh
 
@@ -235,7 +237,7 @@ sm secret describe|info <name> [--json]                                         
 sm secret rm|remove|delete [-y|--yes] <name>                                                         # 顶层快捷: sm rm
 
 sm profile list|ls|show|set|clone|rm   # 外部 SSH / config profiles（-a/-f/-d/--via）
-sm run -w <name>[=ENV] [-t <duration>] [-C <cwd>] -- <cmd>...
+sm run [-w <name>[=ENV]] [--stdin-secret <name>] [--with-file <name>[=ENV]] [-t <duration>] [-C <cwd>] -- <cmd>...
 sm ssh <profile|machine|--host ...> [--machine] [--cwd <dir>] [-t <duration>] [--via <machine>] -- <remote command...>
 sm transfer put [-r] [-M <machine>|-p <profile>] [-t <duration>] [--via <machine>] <local> <remote|machine:path>
 sm transfer get [-r] [-M <machine>|-p <profile>] [-t <duration>] [--via <machine>] <remote|machine:path> <local>

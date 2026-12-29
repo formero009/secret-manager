@@ -1,11 +1,11 @@
-//! Execute a command with injected environment variables.
+//! Execute a command with injected environment variables and optional stdin.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -22,6 +22,7 @@ pub struct RunSpec {
     pub argv: Vec<String>,
     /// Extra env bindings (secret values already resolved).
     pub env: HashMap<String, SecretText>,
+    pub stdin: Option<SecretText>,
     pub cwd: Option<PathBuf>,
     pub timeout_ms: u64,
     pub max_output_bytes: usize,
@@ -35,7 +36,23 @@ pub struct RunOutput {
     pub timed_out: bool,
 }
 
-/// Spawn argv with env injection; capture stdout/stderr with size cap and timeout.
+// Drain each pipe even after reaching the capture limit so writers can exit.
+async fn capture(
+    mut stream: impl AsyncRead + Unpin,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<()> {
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&chunk[..n.min(max.saturating_sub(buf.len()))]);
+    }
+}
+
+/// Bound the child's lifetime and all pipe I/O by the same deadline.
 pub async fn run_command(spec: RunSpec) -> anyhow::Result<RunOutput> {
     if spec.argv.is_empty() {
         anyhow::bail!("argv must not be empty");
@@ -45,7 +62,11 @@ pub async fn run_command(spec: RunSpec) -> anyhow::Result<RunOutput> {
 
     let mut cmd = Command::new(program);
     cmd.args(args)
-        .stdin(Stdio::null())
+        .stdin(if spec.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -59,77 +80,42 @@ pub async fn run_command(spec: RunSpec) -> anyhow::Result<RunOutput> {
     }
 
     let mut child = cmd.spawn()?;
-    let mut stdout = child.stdout.take().expect("stdout piped");
-    let mut stderr = child.stderr.take().expect("stderr piped");
-
-    let max = spec.max_output_bytes;
-    let out_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            let n = stdout.read(&mut chunk).await?;
-            if n == 0 {
-                break;
-            }
-            let remain = max.saturating_sub(buf.len());
-            if remain == 0 {
-                // Drain without storing further.
-                continue;
-            }
-            buf.extend_from_slice(&chunk[..n.min(remain)]);
+    let input = child.stdin.take();
+    let out = child.stdout.take().expect("stdout piped");
+    let err = child.stderr.take().expect("stderr piped");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let write_input = async move {
+        if let (Some(mut writer), Some(value)) = (input, spec.stdin) {
+            writer.write_all(value.as_bytes()).await?;
         }
-        Ok::<Vec<u8>, std::io::Error>(buf)
-    });
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            let n = stderr.read(&mut chunk).await?;
-            if n == 0 {
-                break;
-            }
-            let remain = max.saturating_sub(buf.len());
-            if remain == 0 {
-                continue;
-            }
-            buf.extend_from_slice(&chunk[..n.min(remain)]);
-        }
-        Ok::<Vec<u8>, std::io::Error>(buf)
-    });
-
-    let wait_fut = child.wait();
-    let timed = timeout(Duration::from_millis(spec.timeout_ms.max(1)), wait_fut).await;
-
-    match timed {
-        Ok(Ok(status)) => {
-            let stdout = out_task.await??;
-            let stderr = err_task.await??;
-            Ok(RunOutput {
-                exit_code: status.code(),
-                stdout,
-                stderr,
-                timed_out: false,
-            })
-        }
+        Ok::<_, std::io::Error>(())
+    };
+    let io = async {
+        tokio::try_join!(
+            child.wait(),
+            write_input,
+            capture(out, &mut stdout, spec.max_output_bytes),
+            capture(err, &mut stderr, spec.max_output_bytes)
+        )
+    };
+    let status = match timeout(Duration::from_millis(spec.timeout_ms.max(1)), io).await {
+        Ok(Ok((status, ..))) => Some(status),
         Ok(Err(e)) => {
-            let _ = out_task.await;
-            let _ = err_task.await;
-            Err(e.into())
-        }
-        Err(_elapsed) => {
-            // Kill process group / child.
             let _ = child.kill().await;
-            let _ = child.wait().await;
-            let stdout = out_task.await.ok().and_then(|r| r.ok()).unwrap_or_default();
-            let stderr = err_task.await.ok().and_then(|r| r.ok()).unwrap_or_default();
-            Ok(RunOutput {
-                exit_code: None,
-                stdout,
-                stderr,
-                timed_out: true,
-            })
+            return Err(e.into());
         }
-    }
+        Err(_) => {
+            let _ = child.kill().await;
+            None
+        }
+    };
+    Ok(RunOutput {
+        exit_code: status.and_then(|s| s.code()),
+        stdout,
+        stderr,
+        timed_out: status.is_none(),
+    })
 }
 
 #[cfg(test)]
@@ -144,6 +130,7 @@ mod tests {
         let out = run_command(RunSpec {
             argv: vec!["printenv".into(), "SM_TEST_SECRET".into()],
             env,
+            stdin: None,
             cwd: None,
             timeout_ms: 5_000,
             max_output_bytes: 4096,
@@ -159,6 +146,8 @@ mod tests {
         let out = run_command(RunSpec {
             argv: vec!["sleep".into(), "30".into()],
             env: HashMap::new(),
+            // A full pipe must not prevent timeout when the child never reads.
+            stdin: Some(SecretText::from("x".repeat(1024 * 1024))),
             cwd: None,
             timeout_ms: 200,
             max_output_bytes: 1024,
