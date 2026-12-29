@@ -2458,6 +2458,15 @@ fn run_machine_join(
     auth_tokens::ensure_tokens(staged)?;
     publish_bound_vault(pending, &identity.machine_id, &k_keychain)?;
     notify_running_daemon_refresh(paths);
+    // A package join has no existing daemon on a fresh machine. Start it
+    // after publishing the vault so the first connection announces this node.
+    if sync_cfg.hub.enabled
+        && sync_cfg.auto_sync_on_change
+        && std::env::var_os("SM_NO_DAEMON").is_none()
+        && daemon::ensure_daemon_running(paths).is_err()
+    {
+        eprintln!("Cluster joined. Run `sm daemon start` to resume automatic sync.");
+    }
     if json {
         let res = MachineInitResult {
             machine_id: record.machine_id.clone(),

@@ -414,6 +414,14 @@ pub fn run_sm_in_pty(
     args: &[&str],
     inputs: &[&str],
 ) -> PtyOutput {
+    let mut cmd = Command::new(sm_bin());
+    cmd.env("SM_HOME", home)
+        .env("SM_DEVICE_KEYSTORE_DIR", keystore_dir);
+    run_command_in_pty(cmd, args, inputs)
+}
+
+#[cfg(unix)]
+pub fn run_command_in_pty(mut cmd: Command, args: &[&str], inputs: &[&str]) -> PtyOutput {
     use std::os::unix::io::FromRawFd;
     use std::os::unix::process::CommandExt;
 
@@ -434,10 +442,7 @@ pub fn run_sm_in_pty(
     let slave_stdout = unsafe { libc::dup(slave_fd) };
     assert!(slave_stdin >= 0 && slave_stdout >= 0, "dup slave fd failed");
 
-    let mut cmd = Command::new(sm_bin());
-    cmd.env("SM_HOME", home)
-        .env("SM_DEVICE_KEYSTORE_DIR", keystore_dir)
-        .args(args)
+    cmd.args(args)
         .stdin(unsafe { Stdio::from_raw_fd(slave_stdin) })
         .stdout(unsafe { Stdio::from_raw_fd(slave_stdout) })
         .stderr(Stdio::piped());

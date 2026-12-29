@@ -48,7 +48,7 @@ use sm_core::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch, Mutex, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time;
 use zeroize::Zeroizing;
@@ -412,6 +412,9 @@ pub enum HubToTunnelFrame {
     },
     Ping {
         ts: i64,
+        /// Optional invalidation hint; older v2 receivers ignore this field.
+        #[serde(default)]
+        sync_changed: bool,
     },
     Pong {
         ts: i64,
@@ -1359,6 +1362,7 @@ struct TunnelPeerHandle {
     tx: mpsc::Sender<HubToTunnelFrame>,
     pending: PendingRelayMap,
     pending_invites: PendingInviteMap,
+    sync_changed: Arc<Notify>,
     cancel_tx: watch::Sender<bool>,
 }
 
@@ -1453,6 +1457,17 @@ impl TunnelRegistry {
             pending: Arc::clone(&peer.pending),
             pending_invites: Arc::clone(&peer.pending_invites),
         })
+    }
+
+    fn notify_bundle_changed(&self, cluster_id: &str, source: &str) {
+        if let Some(cluster) = self.by_cluster.get(cluster_id) {
+            for peer in cluster.peers_by_id.values() {
+                if peer.machine_id != source {
+                    // Coalesce bursts without competing for the RPC relay queue.
+                    peer.sync_changed.notify_one();
+                }
+            }
+        }
     }
 
     fn online_ids(&self, cluster_id: &str) -> HashSet<String> {
@@ -2558,11 +2573,18 @@ async fn handle_client_session(
                         .store_bundle(&cluster_id, &machine_id, &sealed_bundle_b64)
                         .await
                     {
-                        Ok(_bytes) => HubResponse::Ok {
-                            bundles: None,
-                            peers: None,
-                            relay: None,
-                        },
+                        Ok(_bytes) => {
+                            state
+                                .registry
+                                .lock()
+                                .await
+                                .notify_bundle_changed(&cluster_id, &machine_id);
+                            HubResponse::Ok {
+                                bundles: None,
+                                peers: None,
+                                relay: None,
+                            }
+                        }
                         Err((code, message)) => HubResponse::Error { code, message },
                     }
                 }
@@ -2850,6 +2872,7 @@ async fn handle_tunnel_session(
     let pending: PendingRelayMap = Arc::new(Mutex::new(HashMap::new()));
     let pending_invites: PendingInviteMap = Arc::new(Mutex::new(HashMap::new()));
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let sync_changed = Arc::new(Notify::new());
 
     // Register BEFORE acknowledging authentication so the peer is guaranteed
     // to be routable as soon as the worker observes `ok: true`.
@@ -2866,6 +2889,7 @@ async fn handle_tunnel_session(
                 tx: tx.clone(),
                 pending: Arc::clone(&pending),
                 pending_invites: Arc::clone(&pending_invites),
+                sync_changed: Arc::clone(&sync_changed),
                 cancel_tx,
             },
         );
@@ -2918,7 +2942,14 @@ async fn handle_tunnel_session(
                     }
                 }
                 _ = ping_ticker.tick() => {
-                    if writer.write_frame(&HubToTunnelFrame::Ping { ts: now_unix_secs() }, MAX_HUB_FRAME_BYTES).await.is_err() {
+                    let ping = HubToTunnelFrame::Ping { ts: now_unix_secs(), sync_changed: false };
+                    if writer.write_frame(&ping, MAX_HUB_FRAME_BYTES).await.is_err() {
+                        break;
+                    }
+                }
+                _ = sync_changed.notified() => {
+                    let ping = HubToTunnelFrame::Ping { ts: now_unix_secs(), sync_changed: true };
+                    if writer.write_frame(&ping, MAX_HUB_FRAME_BYTES).await.is_err() {
                         break;
                     }
                 }
@@ -3174,6 +3205,25 @@ pub async fn sync_via_hub(
     hub_addr: &str,
     hub_token: &HubAuthToken,
 ) -> anyhow::Result<HubSyncReport> {
+    exchange_with_hub(paths, hub_addr, hub_token, true).await
+}
+
+/// Respond to an invalidation by pulling only. Publishing on receipt would
+/// trigger another invalidation on every peer and create a feedback loop.
+pub async fn pull_via_hub(
+    paths: &SmPaths,
+    hub_addr: &str,
+    hub_token: &HubAuthToken,
+) -> anyhow::Result<HubSyncReport> {
+    exchange_with_hub(paths, hub_addr, hub_token, false).await
+}
+
+async fn exchange_with_hub(
+    paths: &SmPaths,
+    hub_addr: &str,
+    hub_token: &HubAuthToken,
+    publish: bool,
+) -> anyhow::Result<HubSyncReport> {
     let local_identity =
         LocalMachineIdentity::load(paths).context("load local machine identity for hub sync")?;
     let cluster_key = local_identity
@@ -3231,6 +3281,10 @@ pub async fn sync_via_hub(
             .with_context(|| format!("merge bundle from peer '{}'", item.machine_id))?;
         accumulate_merge_summary(&mut report.merged, &delta);
         report.pulled_peers += 1;
+    }
+
+    if !publish {
+        return Ok(report);
     }
 
     let local_bundle = export_sync_bundle(paths).context("export local sync bundle")?;
@@ -3952,14 +4006,20 @@ pub fn spawn_hub_tunnel_worker(
         hub_token,
         local_identity,
         handler,
-        None,
-        None,
-        None,
+        HubTunnelCallbacks::default(),
     )
 }
 
-/// Callback invoked when the reverse tunnel connects or when the Hub signals revocation.
+/// Event notification on the authenticated reverse tunnel.
 pub type HubTunnelCallback = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+pub struct HubTunnelCallbacks {
+    pub on_invite: Option<HubInviteHandler>,
+    pub on_connected: Option<HubTunnelCallback>,
+    pub on_revoked: Option<HubTunnelCallback>,
+    pub on_sync_changed: Option<HubTunnelCallback>,
+}
 
 /// Variant of [`spawn_hub_tunnel_worker`] accepting optional `on_connected` and `on_revoked` hooks.
 #[allow(dead_code)]
@@ -3976,9 +4036,11 @@ pub fn spawn_hub_tunnel_worker_with_callbacks(
         hub_token,
         local_identity,
         handler,
-        None,
-        on_connected,
-        on_revoked,
+        HubTunnelCallbacks {
+            on_connected,
+            on_revoked,
+            ..Default::default()
+        },
     )
 }
 
@@ -3988,9 +4050,7 @@ pub fn spawn_hub_tunnel_worker_full(
     hub_token: HubAuthToken,
     local_identity: LocalMachineIdentity,
     handler: HubTunnelHandler,
-    invite_handler: Option<HubInviteHandler>,
-    on_connected: Option<HubTunnelCallback>,
-    on_revoked: Option<HubTunnelCallback>,
+    callbacks: HubTunnelCallbacks,
 ) -> HubTunnelHandle {
     let (state_tx, state_rx) = watch::channel((false, 0u64));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4001,9 +4061,7 @@ pub fn spawn_hub_tunnel_worker_full(
             hub_token,
             local_identity,
             handler,
-            invite_handler,
-            on_connected,
-            on_revoked,
+            callbacks,
             state_tx,
             shutdown_rx,
         )
@@ -4017,15 +4075,12 @@ pub fn spawn_hub_tunnel_worker_full(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_tunnel_worker_loop(
     hub_addr: String,
     hub_token: HubAuthToken,
     local_identity: LocalMachineIdentity,
     handler: HubTunnelHandler,
-    invite_handler: Option<HubInviteHandler>,
-    on_connected: Option<HubTunnelCallback>,
-    on_revoked: Option<HubTunnelCallback>,
+    callbacks: HubTunnelCallbacks,
     state_tx: watch::Sender<(bool, u64)>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -4069,7 +4124,7 @@ async fn run_tunnel_worker_loop(
                 backoff = TUNNEL_BACKOFF_INITIAL;
                 connect_count = connect_count.saturating_add(1);
                 let _ = state_tx.send((true, connect_count));
-                if let Some(cb) = &on_connected {
+                if let Some(cb) = &callbacks.on_connected {
                     cb();
                 }
                 tracing::info!(
@@ -4083,7 +4138,7 @@ async fn run_tunnel_worker_loop(
                     Arc::clone(&cluster_key),
                     Arc::clone(&replay_guard),
                     Arc::clone(&handler),
-                    invite_handler.clone(),
+                    &callbacks,
                     &mut shutdown_rx,
                 )
                 .await
@@ -4094,7 +4149,7 @@ async fn run_tunnel_worker_loop(
                         machine_id = %local_identity.machine_id,
                         "hub reported this machine is revoked; stopping tunnel"
                     );
-                    if let Some(cb) = &on_revoked {
+                    if let Some(cb) = &callbacks.on_revoked {
                         cb();
                     }
                     break;
@@ -4110,7 +4165,7 @@ async fn run_tunnel_worker_loop(
                         machine_id = %local_identity.machine_id,
                         "hub rejected tunnel handshake: machine revoked"
                     );
-                    if let Some(cb) = &on_revoked {
+                    if let Some(cb) = &callbacks.on_revoked {
                         cb();
                     }
                     break;
@@ -4146,7 +4201,7 @@ async fn run_single_tunnel_connection(
     cluster_key: Arc<zeroize::Zeroizing<[u8; 32]>>,
     replay_guard: Arc<Mutex<E2eeReplayGuard>>,
     handler: HubTunnelHandler,
-    invite_handler: Option<HubInviteHandler>,
+    callbacks: &HubTunnelCallbacks,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<bool> {
     let mut was_revoked = false;
@@ -4218,7 +4273,12 @@ async fn run_single_tunnel_connection(
                 was_revoked = true;
                 break;
             }
-            HubToTunnelFrame::Ping { ts } => {
+            HubToTunnelFrame::Ping { ts, sync_changed } => {
+                if sync_changed {
+                    if let Some(cb) = &callbacks.on_sync_changed {
+                        cb();
+                    }
+                }
                 if out_tx.send(TunnelToHubFrame::Pong { ts }).await.is_err() {
                     break;
                 }
@@ -4229,7 +4289,7 @@ async fn run_single_tunnel_connection(
                 invite_id,
                 payload_json,
             } => {
-                let Some(inv_handler) = invite_handler.clone() else {
+                let Some(inv_handler) = callbacks.on_invite.clone() else {
                     let _ = out_tx
                         .send(TunnelToHubFrame::InviteRelayResponse {
                             request_id,

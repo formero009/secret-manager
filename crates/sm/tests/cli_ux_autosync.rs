@@ -241,6 +241,12 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
         "sync status should display auto_sync_on_change: {status_stdout}"
     );
 
+    // Force Hub-only transport on both nodes, including the join template.
+    sm_cmd(&home_a, &ks_a)
+        .args(["sync", "config", "lan", "off"])
+        .assert()
+        .success();
+
     let mig_key = dir.path().join("mig.key");
     let join_pkg = dir.path().join("join.smpkg");
     sm_cmd(&home_a, &ks_a)
@@ -268,7 +274,7 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
         .success();
     assert!(join_pkg.is_file());
 
-    // 3. Node B joins with ONE command using only join.smpkg + mig.key via real PTY, then starts daemon.
+    // 3. Node B joins with ONE command and starts its own Hub tunnel.
     let join_out = run_sm_in_pty(
         &home_b,
         &ks_b,
@@ -302,10 +308,6 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
         "staging bootstrap credentials must be wiped after join"
     );
 
-    sm_cmd(&home_b, &ks_b)
-        .args(["daemon", "start"])
-        .assert()
-        .success();
     wait_socket(&home_b.join("runtime/smd.sock"), Duration::from_secs(8));
     wait_daemon_unlocked(&home_b, &ks_b, Duration::from_secs(8));
 
@@ -326,6 +328,21 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
         .unwrap()
         .to_string();
 
+    let a_paths = sm_core::SmPaths::from_root(&home_a);
+    let b_paths = sm_core::SmPaths::from_root(&home_b);
+    let roster = sm_core::MachineStore::new(a_paths);
+    wait_for("new node never reached the old node's roster", || {
+        roster.get("node-b").is_ok()
+    });
+    let local_b = sm_core::LocalMachineIdentity::load(&b_paths).unwrap();
+    let cluster_key = local_b.cluster_key_bytes().unwrap();
+    let bundle_b = hub
+        .data_dir
+        .join("bundles")
+        .join(sm_core::derive_cluster_id(&cluster_key))
+        .join(format!("{node_b_id}.smsync"));
+    let initial_b = std::fs::read(&bundle_b).unwrap();
+
     // 4. Write `auto/key` on Node A WITHOUT running `sm sync` manually!
     let auto_secret_val = "AUTO_SYNCED_SECRET_VALUE_981234";
     sm_cmd(&home_a, &ks_a)
@@ -341,8 +358,7 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
         .assert()
         .success();
 
-    // 5. On Node B, connect as MCP Agent: verify `sync_status`, pull via `sync_now`,
-    //    and observe `auto/key` in `secret_list` (with zero plaintext exposure).
+    // 5. On Node B, observe the change by reading only.
     let mut mcp_b = McpSession::spawn(&home_b, &ks_b);
 
     let mcp_status = mcp_b.call_tool("sync_status", serde_json::json!({}));
@@ -357,22 +373,8 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
     );
     assert!(!mcp_status.to_string().contains(&hub_token));
 
-    // Poll `sync_now` via MCP until Node A's debounced auto-sync has pushed to the Hub
-    // and Node B's agent pull merges `auto/key`.
-    let start = Instant::now();
-    let mut synced = false;
-    while start.elapsed() < Duration::from_secs(8) {
-        let sync_res = mcp_b.call_tool("sync_now", serde_json::json!({}));
-        assert_eq!(sync_res["isError"], false, "{sync_res}");
-        assert!(
-            !sync_res.to_string().contains(auto_secret_val),
-            "sync_now must never leak secret plaintext"
-        );
-        assert!(
-            !sync_res.to_string().contains(&hub_token),
-            "sync_now must never leak hub token"
-        );
-
+    assert_eq!(mcp_status["structuredContent"]["lan_enabled"], false);
+    wait_for("Hub notification did not refresh Node B", || {
         let list_res = mcp_b.call_tool("secret_list", serde_json::json!({}));
         assert_eq!(list_res["isError"], false, "{list_res}");
         assert!(!list_res.to_string().contains(auto_secret_val));
@@ -380,19 +382,19 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        if entries.iter().any(|e| {
+        entries.iter().any(|e| {
             e["name"] == "auto/key"
                 && e["description"] == "Pushed automatically by daemon auto-sync"
-        }) {
-            synced = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(120));
-    }
-    assert!(
-        synced,
-        "Node B MCP agent did not receive auto/key pushed by Node A's background auto-sync"
-    );
+        })
+    });
+    // Pulling an update must not re-encrypt or re-publish B's snapshot.
+    std::thread::sleep(Duration::from_millis(450));
+    assert!(std::fs::read(&bundle_b).unwrap() == initial_b);
+
+    let sync_res = mcp_b.call_tool("sync_now", serde_json::json!({}));
+    assert_eq!(sync_res["isError"], false, "{sync_res}");
+    assert!(!sync_res.to_string().contains(auto_secret_val));
+    assert!(!sync_res.to_string().contains(&hub_token));
 
     // Agent still cannot read secret plaintext.
     let denied_get = mcp_b.call_tool("secret_get", serde_json::json!({ "name": "auto/key" }));
@@ -405,6 +407,29 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
 
     // 6. Verify `--auto-sync false` toggle and retired-machine remote bundle GC (`pruned_bundles`).
     drop(mcp_b);
+    sm_cmd(&home_b, &ks_b)
+        .args(["sync", "config", "auto", "off"])
+        .assert()
+        .success();
+    sm_cmd(&home_a, &ks_a)
+        .args([
+            "profile",
+            "set",
+            "while-paused",
+            "-a",
+            "config",
+            "--data",
+            "{}",
+        ])
+        .assert()
+        .success();
+    sm_cmd(&home_a, &ks_a).arg("sync").assert().success();
+    std::thread::sleep(Duration::from_millis(600));
+    let b_profiles = sm_core::ProfileStore::new(b_paths);
+    assert!(b_profiles.get("while-paused").is_err());
+    sm_cmd(&home_b, &ks_b).arg("sync").assert().success();
+    assert!(b_profiles.get("while-paused").is_ok());
+
     sm_cmd(&home_b, &ks_b)
         .args(["daemon", "stop"])
         .assert()

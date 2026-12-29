@@ -30,8 +30,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{
-    extract_recovery_key, run_sm_in_pty, sm_bin, wait_daemon_unlocked, wait_socket, DaemonGuard,
-    TestHub,
+    extract_recovery_key, run_command_in_pty, sm_bin, wait_daemon_unlocked, wait_socket,
+    DaemonGuard, TestHub,
 };
 use fs_err as fs;
 use sm_actions::sha256_hex;
@@ -288,9 +288,9 @@ fn bootstrap_lan_and_hub_cluster(
         .unwrap()
         .success());
 
-    let join_out = run_sm_in_pty(
-        &home_b,
-        &ks_b,
+    // The joining daemon must inherit the same isolated discovery port.
+    let join_out = run_command_in_pty(
+        sm_node_cmd(&home_b, &ks_b, lan_port),
         &[
             "machine",
             "join",

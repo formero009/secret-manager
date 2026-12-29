@@ -150,15 +150,31 @@ impl InMemoryKeyState {
 enum SyncMode {
     Full,
     HubOnly,
+    HubPull,
+}
+
+impl SyncMode {
+    fn hub_retry(self) -> Self {
+        match self {
+            Self::Full | Self::HubOnly => Self::HubOnly,
+            Self::HubPull => Self::HubPull,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 struct AutoSyncController {
     notify: Arc<Notify>,
     pending: Arc<AtomicBool>,
+    hub_changed: Arc<AtomicBool>,
 }
 
 impl AutoSyncController {
+    fn pull_from_hub(&self) {
+        self.hub_changed.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
     fn trigger(&self) {
         self.pending.store(true, Ordering::SeqCst);
         self.notify.notify_one();
@@ -283,11 +299,16 @@ fn spawn_auto_sync_worker(
                 backoff = HUB_RETRY_MIN;
             }
             tokio::time::sleep(AUTO_SYNC_DEBOUNCE).await;
+            // Full work already includes a pull. Never downgrade a pending
+            // upload when the Hub notifies us about another machine's write.
+            let hub_changed = controller.hub_changed.swap(false, Ordering::SeqCst);
             let mode = if controller.pending.swap(false, Ordering::SeqCst) {
                 retry = None;
                 SyncMode::Full
             } else if let Some(mode) = retry.take() {
                 mode
+            } else if hub_changed {
+                SyncMode::HubPull
             } else {
                 continue;
             };
@@ -303,7 +324,7 @@ fn spawn_auto_sync_worker(
             };
             if !cfg.auto_sync_on_change
                 || !has_any_enabled_sync_backend(&cfg)
-                || (mode == SyncMode::HubOnly && !cfg.hub.enabled)
+                || (mode != SyncMode::Full && !cfg.hub.enabled)
             {
                 continue;
             }
@@ -312,7 +333,7 @@ fn spawn_auto_sync_worker(
                     // A missing LAN peer is handled by discovery. Retry the Hub alone
                     // so a disconnected Hub never replays successful LAN exchanges.
                     if res.reports.iter().any(|r| r.backend == "hub" && !r.ok) {
-                        retry = Some(SyncMode::HubOnly);
+                        retry = Some(mode.hub_retry());
                     }
                     if !res.ok && !res.reports.is_empty() {
                         let failed: Vec<String> = res
@@ -341,7 +362,7 @@ fn spawn_auto_sync_worker(
                 }
                 Err(err) => {
                     if cfg.hub.enabled {
-                        retry = Some(SyncMode::HubOnly);
+                        retry = Some(mode.hub_retry());
                     }
                     tracing::warn!(
                         code = err.code.as_str(),
@@ -489,7 +510,7 @@ fn refresh_hub_tunnel_if_configured<'a>(
     state: &'a Arc<Mutex<DaemonState>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
-        let (hub_tunnel_slot, desired) = {
+        let (hub_tunnel_slot, desired, auto_sync) = {
             let st = state.lock().await;
             let slot = Arc::clone(&st.hub_tunnel);
             let desired = if st.keys.revoked || st.keys.paused_online {
@@ -497,7 +518,7 @@ fn refresh_hub_tunnel_if_configured<'a>(
             } else {
                 compute_desired_hub_tunnel(&st.paths)
             };
-            (slot, desired)
+            (slot, desired, st.auto_sync.clone())
         };
 
         let mut slot_guard = hub_tunnel_slot.lock().await;
@@ -572,9 +593,12 @@ fn refresh_hub_tunnel_if_configured<'a>(
                     hub_token,
                     local_identity,
                     handler,
-                    Some(invite_handler),
-                    Some(on_connected),
-                    Some(on_revoked),
+                    crate::hub::HubTunnelCallbacks {
+                        on_invite: Some(invite_handler),
+                        on_connected: Some(on_connected),
+                        on_revoked: Some(on_revoked),
+                        on_sync_changed: Some(Arc::new(move || auto_sync.pull_from_hub())),
+                    },
                 );
                 *slot_guard = Some(ActiveHubTunnel { key, handle });
             }
@@ -4859,7 +4883,12 @@ async fn execute_sync_run(
 
     // Zero-trust Hub blind storage sync backend.
     if let Some((hub_url, hub_token)) = hub_sync_creds {
-        let report = match crate::hub::sync_via_hub(&paths, &hub_url, &hub_token).await {
+        let exchange = if mode == SyncMode::HubPull {
+            crate::hub::pull_via_hub(&paths, &hub_url, &hub_token).await
+        } else {
+            crate::hub::sync_via_hub(&paths, &hub_url, &hub_token).await
+        };
+        let report = match exchange {
             Ok(r) => {
                 let _ = audit_append(
                     &paths,
