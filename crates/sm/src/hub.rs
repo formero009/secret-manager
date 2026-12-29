@@ -3061,8 +3061,9 @@ async fn connect_and_authenticate(
     let cluster_namespace = validate_cluster_namespace(cluster_id)
         .map_err(|msg| HubClientError::InvalidRequest(msg.into()))?;
     let addr = parse_hub_addr(hub_addr)?;
-    let mut stream = TcpStream::connect(&addr)
+    let mut stream = time::timeout(DEFAULT_HUB_AUTH_TIMEOUT, TcpStream::connect(&addr))
         .await
+        .context("timed out connecting to hub")?
         .with_context(|| format!("connect to hub {addr}"))?;
     let _ = stream.set_nodelay(true);
 
@@ -3112,7 +3113,12 @@ async fn connect_and_authenticate(
         client_nonce_b64: encode_base64(&client_nonce),
         mac_b64,
     };
-    write_frame(&mut stream, &auth, MAX_AUTH_FRAME_BYTES).await?;
+    time::timeout(
+        DEFAULT_HUB_AUTH_TIMEOUT,
+        write_frame(&mut stream, &auth, MAX_AUTH_FRAME_BYTES),
+    )
+    .await
+    .context("timed out sending hub authentication")??;
 
     let result: HubAuthResultFrame = time::timeout(
         DEFAULT_HUB_AUTH_TIMEOUT,
@@ -3162,7 +3168,9 @@ async fn send_client_request(
     req: &HubRequest,
     timeout: Duration,
 ) -> anyhow::Result<HubResponse> {
-    transport.write_frame(req, MAX_HUB_FRAME_BYTES).await?;
+    time::timeout(timeout, transport.write_frame(req, MAX_HUB_FRAME_BYTES))
+        .await
+        .map_err(|_| HubClientError::RelayTimeout("timed out sending hub request".into()))??;
     let resp = time::timeout(timeout, transport.read_frame(MAX_HUB_FRAME_BYTES))
         .await
         .map_err(|_| HubClientError::RelayTimeout("timed out waiting for hub response".into()))??

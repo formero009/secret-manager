@@ -840,8 +840,14 @@ fn create_reusable_udp_socket(bind_ip: Ipv4Addr, port: u16) -> io::Result<std::n
 
 async fn send_udp_best_effort(udp: &UdpSocket, packet: &[u8], targets: &[SocketAddr]) {
     for target in targets {
-        if let Err(err) = udp.send_to(packet, *target).await {
-            tracing::trace!(target = %target, error = %err, "LAN UDP beacon send skipped");
+        // Discovery is best effort. A blocked interface must not hold the
+        // service slot (or a foreground sync) indefinitely.
+        match tokio::time::timeout(Duration::from_millis(100), udp.send_to(packet, *target)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::trace!(target = %target, error = %err, "LAN UDP beacon send skipped")
+            }
+            Err(_) => tracing::debug!(target = %target, "LAN UDP beacon send timed out"),
         }
     }
 }
