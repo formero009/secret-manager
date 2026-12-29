@@ -482,6 +482,12 @@ pub fn merge_sync_bundle(paths: &SmPaths, bundle: &SyncBundle) -> Result<SyncMer
     let lineage_backfill = verify_bundle_lineage(paths, bundle)?;
     let mut summary = SyncMergeSummary::default();
 
+    // The sweep itself records deletions. Include them in both the conflict
+    // indexes and the final union saved below, while still holding the lock.
+    let now = Utc::now();
+    Vault::sweep_expired_locked(paths, now)?;
+    ProfileStore::sweep_expired_locked(paths, now)?;
+
     // 1. Merge tombstones (union by `(kind, id)`, keeping highest version).
     let local_tombstones = TombstoneStore::load_all(paths)?;
     let merged_tombstones = merge_tombstone_lists(&local_tombstones, &bundle.tombstones);
@@ -551,10 +557,6 @@ pub fn merge_sync_bundle(paths: &SmPaths, bundle: &SyncBundle) -> Result<SyncMer
             manifest.save_to(paths)?;
         }
     }
-
-    let now = Utc::now();
-    Vault::sweep_expired_locked(paths, now)?;
-    ProfileStore::sweep_expired_locked(paths, now)?;
 
     // 2. Merge secrets (LWW + Tombstone, preserving name & id uniqueness and local isolation).
     merge_secrets_locked(
@@ -1458,6 +1460,67 @@ mod tests {
                 .value(),
             "val-from-b"
         );
+    }
+
+    #[test]
+    fn expiry_during_merge_prevents_stale_secret_and_profile_revival() {
+        for other_deletion in [false, true] {
+            let (_base, a, b, _, _, _, master, _guard) = setup_cluster_pair();
+            let vault = Vault::new(a.clone());
+            let profiles = ProfileStore::new(a.clone());
+            let config = |expires_at| ConfigProfileInput {
+                name: "session/config".into(),
+                data: json!({"region":"west"}),
+                labels: vec![],
+                description: None,
+                via_machine: None,
+                scope: None,
+                expires_at,
+            };
+            vault
+                .set_with_master(&master, "session", SecretKind::Blob, "old".into())
+                .unwrap();
+            profiles.set_config(config(None)).unwrap();
+            merge_sync_bundle(&b, &export_sync_bundle(&a).unwrap()).unwrap();
+            if other_deletion {
+                let peer = Vault::new(b.clone());
+                peer.set_with_master(&master, "other", SecretKind::Blob, "sample".into())
+                    .unwrap();
+                peer.rm_with_master(&master, "other").unwrap();
+            }
+            let stale = export_sync_bundle(&b).unwrap();
+            let deadline = Some(Some(Utc::now() - chrono::Duration::seconds(1)));
+            vault
+                .set_entry_with_options_and_master(
+                    &master,
+                    "session",
+                    SecretKind::Blob,
+                    "new".into(),
+                    None,
+                    None,
+                    deadline,
+                )
+                .unwrap();
+            profiles.set_config(config(deadline)).unwrap();
+            for _ in 0..2 {
+                merge_sync_bundle(&a, &stale).unwrap();
+                let result = export_sync_bundle(&a).unwrap();
+                assert!(result.secrets.is_empty() && result.profiles.is_empty());
+                for name in ["session", "session/config"] {
+                    assert!(result
+                        .tombstones
+                        .iter()
+                        .any(|t| t.name == name && t.revision == 3));
+                }
+                assert_eq!(
+                    result.tombstones.iter().any(|t| t.name == "other"),
+                    other_deletion
+                );
+                merge_sync_bundle(&b, &result).unwrap();
+                let peer = export_sync_bundle(&b).unwrap();
+                assert!(peer.secrets.is_empty() && peer.profiles.is_empty());
+            }
+        }
     }
 
     #[test]
