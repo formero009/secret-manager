@@ -7,8 +7,9 @@ on:
 jobs:
   platform-pm1:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-22.04, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -17,9 +18,11 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
-      - run: cargo build
-      - if: matrix.os == 'ubuntu-latest'
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - run: cargo build --locked --release -p sm
+      - run: cargo test --locked --release --workspace --no-fail-fast -- --test-threads=1
+      - if: runner.os == 'Linux'
         run: docker build --file scripts/linux-acceptance/Dockerfile --tag sm-pm1-linux-acceptance .
-      - if: matrix.os == 'ubuntu-latest'
+      - if: runner.os == 'Linux'
         run: docker run --rm sm-pm1-linux-acceptance

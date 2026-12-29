@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -79,6 +80,8 @@ class Acceptance:
         self.base_env.update(
             {
                 "SM_HOME": str(home),
+                "SM_DEVICE_KEYSTORE_DIR": str(self.work / "keystore"),
+                "SM_LAN_BIND_IP": "127.0.0.1",
                 "SM_KNOWN_HOSTS": str(known_hosts),
             }
         )
@@ -224,7 +227,8 @@ class Acceptance:
     def rpc_ok(self, principal: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
         response = self.rpc_raw(principal, method, params)
         if "error" in response:
-            fail("RPC action failed")
+            code = response["error"].get("data", {}).get("sm_code")
+            fail(f"RPC {method} failed ({code})")
         return response
 
     def start_http(self) -> str:
@@ -317,41 +321,68 @@ class Acceptance:
         self.known_hosts.touch()
         self.known_hosts.chmod(0o600)
 
-        self.run_sm(["init"], extra_env={"SM_PASSWORD": VAULT_PASSWORD, "SM_NO_DAEMON": "1"})
+        # The current CLI needs a device binding and a live Hub for online unlock.
+        data = self.work / "hub"
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        addr = f"127.0.0.1:{port}"
+        self.run_sm(
+            ["hub", "init", "--data-dir", str(data), "--root-password-stdin"],
+            input_text=VAULT_PASSWORD + "\n",
+        )
+        hub = subprocess.Popen(
+            [str(self.sm), "hub", "run", "--listen", addr,
+             "--data-dir", str(data), "-k", str(data / "hub.token")],
+            env=self.env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            for _ in range(100):
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=1):
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                fail("temporary Hub did not start")
+            self.run_sm(
+                ["init", "--name", "linux", "--hub", f"smhub://{addr}",
+                 "-k", str(data / "hub.token"), "--password-stdin"],
+                input_text=VAULT_PASSWORD + "\n",
+            )
+            self.run_sm(["daemon", "start"])
+            self.run_sm(["unlock"])
+            self.check_actions()
+        finally:
+            self.run_sm(["daemon", "stop"], check=False)
+            hub.terminate()
+            hub.wait(timeout=5)
+
+    def check_actions(self) -> None:
         self.run_sm(
             ["set", "ssh/target", "--kind", "password"],
             input_text=TARGET_PASSWORD + "\n",
-            extra_env={"SM_NO_DAEMON": "1"},
         )
         self.run_sm(
             ["set", "ssh/jump", "--kind", "password"],
             input_text=JUMP_PASSWORD + "\n",
-            extra_env={"SM_NO_DAEMON": "1"},
         )
         self.run_sm(
             ["set", "api/token", "--kind", "token"],
             input_text=TOKEN_VALUE + "\n",
-            extra_env={"SM_NO_DAEMON": "1"},
         )
         self.run_sm(
             ["set", "ssh/target-key", "--kind", "private-key"],
             input_text=self.private_key,
-            extra_env={"SM_NO_DAEMON": "1"},
         )
 
-        # Human get is permitted, but its plaintext is only held in this
-        # process and is never printed by the harness.
-        human_get = self.run_sm(["get", "api/token"], extra_env={"SM_NO_DAEMON": "1"})
-        if TOKEN_VALUE not in human_get.stdout:
-            fail("human secret.get did not return the secret")
-
-        # Keep the acceptance transfer small while exercising both put and get
-        # policy rejection paths without allocating a 100 MiB fixture.
-        policy_path = self.home / "vault" / "policy.json"
-        policy = json.loads(policy_path.read_text(encoding="utf-8"))
-        policy["transfer"]["max_bytes_human"] = 64
-        policy["transfer"]["max_bytes_agent"] = 64
-        policy_path.write_text(json.dumps(policy), encoding="utf-8")
+        # No secret retrieval over a pipe. Interactive get has its own CLI test.
+        human_get = self.run_sm(["get", "api/token"], check=False)
+        self.assert_clean(human_get.stdout + human_get.stderr)
+        if human_get.returncode == 0:
+            fail("non-interactive secret.get was accepted")
 
         profile_dir = self.work / "profiles"
         profile_dir.mkdir(parents=True, exist_ok=True)
@@ -399,9 +430,7 @@ class Acceptance:
                 "api_key": {"$secret": "api/token"},
             },
         }
-        self.run_sm(["daemon", "start"])
         self.run_sm(["daemon", "status"])
-        self.run_sm(["unlock"], extra_env={"SM_PASSWORD": VAULT_PASSWORD})
 
         for name, document in (
             ("direct", direct_profile),
@@ -426,9 +455,9 @@ class Acceptance:
         )
         if "human-key-ok" not in human_key_ssh.stdout:
             fail("human private-key SSH action failed")
-        human_run = self.run_sm(["run", "--", "printf", "human-run"])
-        if "human-run" not in human_run.stdout:
-            fail("human run action failed")
+        human_run = self.run_sm(["run", "--", "printf", "human-run"], check=False)
+        if human_run.returncode == 0 or "policy_denied" not in human_run.stderr:
+            fail("default signed policy did not reject unapproved human run")
 
         http_url = self.start_http()
         try:
@@ -649,9 +678,14 @@ class Acceptance:
                 fail("MCP transfer get did not create the local file")
             self.assert_response_excludes(mcp_result, mcp_body)
 
-            oversized_body = "x" * 65
+            # Use sparse files just over the real signed limit. Never edit policy.json.
+            policy = json.loads(self.run_sm(["policy", "list", "--json"]).stdout)
+            oversized_size = policy["transfer"]["max_bytes_agent"] + 1
+            oversized_body = "oversized-transfer-body"
             oversized_put_local = self.work / "oversized-put.txt"
-            oversized_put_local.write_text(oversized_body, encoding="utf-8")
+            with oversized_put_local.open("wb") as stream:
+                stream.write(oversized_body.encode())
+                stream.truncate(oversized_size)
             oversized_put = self.rpc_raw(
                 "agent",
                 "use.transfer",
@@ -671,7 +705,7 @@ class Acceptance:
                 "use.ssh",
                 {
                     "profile": "direct-key",
-                    "command": ["truncate", "-s", "65", "/tmp/pm1-oversized-get.txt"],
+                    "command": ["truncate", "-s", str(oversized_size), "/tmp/pm1-oversized-get.txt"],
                 },
             )
             if oversized_seed["result"]["exit_code"] != 0:
@@ -717,9 +751,6 @@ class Acceptance:
                 fail("audit output contains a fixture secret")
         finally:
             self.stop_http()
-
-        self.run_sm(["daemon", "stop"])
-
 
 def main() -> int:
     parser = argparse.ArgumentParser()
