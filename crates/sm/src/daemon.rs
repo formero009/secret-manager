@@ -5032,9 +5032,31 @@ pub fn stop_daemon(paths: &SmPaths) -> anyhow::Result<()> {
         &peer.executable,
         std::time::Duration::from_secs(3),
     )?;
+    // A terminating process can disappear from the process table before
+    // the kernel releases its file lock. Don't report a successful stop
+    // or unlink another instance's socket until we own the singleton.
+    let _lock = wait_for_daemon_lock(paths)?;
+    if fs::read_to_string(&pid_path)? != pid_text {
+        anyhow::bail!("daemon PID changed during shutdown; refusing cleanup");
+    }
     local_rpc_transport().remove(&sock)?;
     private_fs().remove_private(&pid_path)?;
     Ok(())
+}
+
+fn wait_for_daemon_lock(paths: &SmPaths) -> anyhow::Result<sm_core::PrivateLock> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match private_fs().acquire_lock(&paths.daemon_lock_file()) {
+            Ok(lock) => return Ok(lock),
+            Err(sm_core::Error::Io(e))
+                if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(e).context("could not confirm daemon lock release"),
+        }
+    }
 }
 
 fn stop_without_rpc_peer(sock: &Path, pid_path: &Path) -> anyhow::Result<()> {
@@ -5139,6 +5161,25 @@ mod tests {
     use std::thread;
     #[cfg(unix)]
     use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_waits_for_the_previous_instance_to_release_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SmPaths::from_root(dir.path());
+        private_fs()
+            .ensure_private_dir(&paths.runtime_dir())
+            .unwrap();
+        let held = private_fs()
+            .acquire_lock(&paths.daemon_lock_file())
+            .unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            drop(held);
+        });
+        let _lock = wait_for_daemon_lock(&paths).unwrap();
+        release.join().unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
