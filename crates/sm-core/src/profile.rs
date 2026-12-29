@@ -844,16 +844,22 @@ impl ProfileStore {
         now: DateTime<Utc>,
         scope: &mut Option<SyncScope>,
     ) -> Result<Option<Profile>> {
+        let marker = self.paths.local_expiry(SyncItemKind::Profile, name);
         match self.get_raw(name) {
             Ok(p) if p.is_expired_at(now) => {
-                scope.get_or_insert(p.scope());
+                if p.scope() == SyncScope::Local {
+                    private_fs().atomic_write_private(&marker, &[])?;
+                }
                 self.delete_locked(name)?;
-                Ok(None)
             }
-            Ok(p) => Ok(Some(p)),
-            Err(Error::NotFound(_)) => Ok(None),
-            Err(err) => Err(err),
+            Ok(p) => return Ok(Some(p)),
+            Err(Error::NotFound(_)) => {}
+            Err(err) => return Err(err),
         }
+        if marker.try_exists()? {
+            scope.get_or_insert(SyncScope::Local);
+        }
+        Ok(None)
     }
 
     pub fn set_ssh(&self, mut input: SshProfileInput) -> Result<SshProfile> {
@@ -953,6 +959,12 @@ impl ProfileStore {
         };
         profile.validate()?;
         write_json_private(&profile_file_path(&self.paths, &profile.name)?, &profile)?;
+        if prev_scope.is_none() {
+            let marker = self
+                .paths
+                .local_expiry(SyncItemKind::Profile, &profile.name);
+            private_fs().remove_private(&marker)?;
+        }
         if let Some(tombstone) = scope_downgrade_tombstone {
             TombstoneStore::record_locked(&self.paths, tombstone)?;
         }
@@ -1057,6 +1069,12 @@ impl ProfileStore {
         };
         profile.validate()?;
         write_json_private(&profile_file_path(&self.paths, &profile.name)?, &profile)?;
+        if prev_scope.is_none() {
+            let marker = self
+                .paths
+                .local_expiry(SyncItemKind::Profile, &profile.name);
+            private_fs().remove_private(&marker)?;
+        }
         if let Some(tombstone) = scope_downgrade_tombstone {
             TombstoneStore::record_locked(&self.paths, tombstone)?;
         }
@@ -1213,6 +1231,10 @@ impl ProfileStore {
         let mut summary = SweepSummary::default();
 
         for (path, p) in expired {
+            if p.scope() == SyncScope::Local {
+                let marker = paths.local_expiry(SyncItemKind::Profile, p.name());
+                private_fs().atomic_write_private(&marker, &[])?;
+            }
             if path.is_file() {
                 private_fs().remove_private(&path)?;
             }
@@ -1380,6 +1402,34 @@ mod tests {
         assert_ne!(old.id, renewed.id);
         assert_eq!(store.get("desktop").unwrap().scope(), SyncScope::Local);
         assert_eq!(TombstoneStore::load_all(store.paths()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn swept_local_profile_stays_local_unless_explicitly_shared() {
+        let (_dir, store) = store();
+        let mut config = ConfigProfileInput {
+            name: "desktop".into(),
+            data: json!({}),
+            labels: vec![],
+            description: None,
+            via_machine: None,
+            scope: Some(SyncScope::Local),
+            expires_at: Some(Some(Utc::now() - chrono::Duration::seconds(1))),
+        };
+        let reopened = ProfileStore::new(store.paths().clone());
+        for scope in [None, Some(SyncScope::Cluster)] {
+            store.set_config(config.clone()).unwrap();
+            assert_eq!(store.sweep_expired().unwrap().removed_local, 1);
+            assert!(store.list(None).unwrap().is_empty());
+            let mut renewed = config.clone();
+            renewed.scope = scope;
+            renewed.expires_at = None;
+            let profile = reopened.set_config(renewed).unwrap();
+            assert_eq!(profile.scope, scope.unwrap_or(SyncScope::Local));
+        }
+        config.scope = None;
+        config.expires_at = None;
+        assert_eq!(store.set_config(config).unwrap().scope, SyncScope::Cluster);
     }
 
     #[test]

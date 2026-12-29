@@ -360,11 +360,16 @@ impl Vault {
         let _mutation_lock = acquire_mutation_lock(&self.paths)?;
         let mut manifest = self.load_manifest()?;
         let now = Utc::now();
-        // Recreate expired items exactly as after a sweep. Never implicitly
-        // promote an existing local-only name to cluster scope.
+        let marker = self.paths.local_expiry(SyncItemKind::Secret, name);
         if let Some(expired) = manifest.find_by_name(name).filter(|e| e.is_expired_at(now)) {
-            scope.get_or_insert(expired.scope);
+            if expired.scope == SyncScope::Local {
+                private_fs().atomic_write_private(&marker, &[])?;
+            }
             self.remove_entry_locked(&mut manifest, name)?;
+        }
+        let was_local = marker.try_exists()?;
+        if was_local {
+            scope.get_or_insert(SyncScope::Local);
         }
         let max_tomb_rev =
             TombstoneStore::max_revision_for_paths(&self.paths, SyncItemKind::Secret, name)?
@@ -438,6 +443,9 @@ impl Vault {
         };
 
         self.save_manifest(&manifest)?;
+        if was_local {
+            private_fs().remove_private(&marker)?;
+        }
         if let Some(tombstone) = scope_downgrade_tombstone {
             TombstoneStore::record_locked(&self.paths, tombstone)?;
         }
@@ -638,6 +646,8 @@ impl Vault {
         for meta in &expired {
             match meta.scope {
                 SyncScope::Local => {
+                    let marker = paths.local_expiry(SyncItemKind::Secret, &meta.name);
+                    private_fs().atomic_write_private(&marker, &[])?;
                     summary.removed_local += 1;
                 }
                 SyncScope::Cluster => {
@@ -1254,6 +1264,14 @@ mod tests {
         assert_eq!(tombs.len(), 1);
         assert_eq!(tombs[0].name, "exp/cluster");
         assert_eq!(tombs[0].id, exp_cluster.id);
+
+        let reopened = Vault::new(v.paths().clone());
+        let recreated = reopened
+            .set_with_master(&mk, "exp/local", SecretKind::Token, "renewed".into())
+            .unwrap();
+        assert_eq!(recreated.scope, SyncScope::Local);
+        assert_eq!(recreated.expires_at, None);
+        assert_ne!(recreated.id, exp_local.id);
     }
 
     #[test]

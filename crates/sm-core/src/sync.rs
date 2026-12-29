@@ -657,6 +657,9 @@ fn merge_secrets_locked(
             || remote.meta.is_expired_at(now)
             || local_only_names.contains(&remote.meta.name)
             || local_only_ids.contains(&remote.meta.id)
+            || paths
+                .local_expiry(SyncItemKind::Secret, &remote.meta.name)
+                .try_exists()?
         {
             summary.skipped += 1;
             continue;
@@ -831,6 +834,9 @@ fn merge_profiles_locked(
             || p.is_expired_at(now)
             || local_only_names.contains(p.name())
             || local_only_ids.contains(p.id())
+            || paths
+                .local_expiry(SyncItemKind::Profile, p.name())
+                .try_exists()?
         {
             summary.skipped += 1;
             continue;
@@ -2037,6 +2043,9 @@ mod tests {
                 })
                 .unwrap();
         }
+        vault_b
+            .set_with_master(&mk, "exp/local-on-a", SecretKind::Token, "shared".into())
+            .unwrap();
         let bundle_b_live = export_sync_bundle(&paths_b).unwrap();
         let sum_live = merge_sync_bundle(&paths_a, &bundle_b_live).unwrap();
         assert_eq!(sum_live.secrets_added, 0);

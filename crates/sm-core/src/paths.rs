@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use fs_err as fs;
+use sha2::{Digest, Sha256};
 
 use crate::platform::{platform_paths, private_fs};
+use crate::tombstone::SyncItemKind;
 
 /// Resolved `$SM_HOME` or default `~/.sm` layout.
 #[derive(Debug, Clone)]
@@ -67,6 +69,16 @@ impl SmPaths {
 
     pub fn machine_record_path(&self, machine_id: &str) -> PathBuf {
         self.machines_dir().join(format!("{machine_id}.json"))
+    }
+
+    /// Only the name digest survives local expiry. Keep this outside the
+    /// vault so neither sync bundles nor machine exports carry the marker.
+    pub(crate) fn local_expiry(&self, kind: SyncItemKind, name: &str) -> PathBuf {
+        self.root.join("expired-local").join(format!(
+            "{}-{:x}",
+            kind.as_str(),
+            Sha256::digest(name.as_bytes())
+        ))
     }
 
     /// Cluster-shared soft-delete tombstones (`$SM_HOME/vault/tombstones.json`).
