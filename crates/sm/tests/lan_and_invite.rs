@@ -786,19 +786,6 @@ fn invite_code_lan_and_hub_join_e2e_single_use_and_device_binding() {
 
     let shared_val = "cluster-shared-secret-8842";
     set_secret(&home_a, &ks_a, lan_port, "shared/lan-join", shared_val, &[]);
-    let allow_out = run_sm_lan_in_pty(
-        &home_a,
-        &ks_a,
-        lan_port,
-        &["policy", "allow-run", "sm_test_env_echo"],
-        &[root_pw],
-    );
-    assert!(
-        allow_out.status.success(),
-        "policy allow-run on A failed: stdout={} stderr={}",
-        allow_out.stdout,
-        allow_out.stderr
-    );
     set_secret(
         &home_a,
         &ks_a,

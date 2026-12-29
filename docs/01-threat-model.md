@@ -30,14 +30,14 @@
 | T5 | 日志 / audit 落明文 | audit 只记 ref、action、结果码、目标 host 等元数据 |
 | T6 | 磁盘上 vault 被直接读取 | KDF（口令/恢复密钥）+ AEAD；条目级加密 |
 | T7 | package v2 丢失或被篡改 | 独立迁移密钥 + authenticated encryption；错误 key/篡改在写目标前失败；导入后仍需原口令/恢复密钥 |
-| T8 | 误用 `run` 执行 `echo $TOKEN` | 命令 allowlist；agent 默认更严；高危需 human 确认 |
+| T8 | 本机程序误将凭据原值打印至标准输出或标准错误 | daemon 在返回执行结果前脱敏，只审计引用和执行元数据 |
 | T9 | 跳板链路上多跳凭据泄漏 | jump 每跳独立 secret ref；材料只在 sm 控制的 ssh 调用中注入 |
 | T10 | Windows Named Pipe 被抢占并窃取 token | 随机 endpoint、protected DACL、拒绝远程客户端；发送 token 前验证 server PID/SID/image |
 | T11 | 恶意迁移归档做路径逃逸或资源耗尽 | 严格 allowlist、entry type/碰撞检查、大小上限、同父目录私有 staging 和原子安装 |
 
 ## 缓解但不根治（Accept residual）
 
-- **合法 `run` 内外泄**：命令本身若把 env 发到网络，工具只能靠 allowlist/确认降低概率，不能数学消除
+- **本机执行**。本地 CLI 和 MCP 均能启动用户权限下的任意程序。程序及其子进程能读取注入的凭据，可能自行保存、转发或变换输出。调用方和程序必须可信。工作区沙箱只约束工作区接口。
 - **本机恶意软件在 vault 已解锁时读内存**：MVP 不防 root；可文档化为威胁假设
 - **同一 OS 用户权限下的任意进程**：可直接复制密文 vault；迁移密钥保护 package，不是本机 DLP
 - **用户主动 `get` 后粘贴进聊天**：产品无法阻止人；可在 `get` 时警告

@@ -326,38 +326,12 @@ fn tty_get_no_disk_session_rpc_secret_get_disabled_and_hub_rate_limit() {
 }
 
 #[test]
-fn run_blocks_interpreters_detects_policy_tamper_and_allows_signed_allowlist() {
+fn local_run_redacts_and_still_detects_policy_tampering() {
     let env = TestHubAndVault::new("mac-policy", "PolicyRoot#4");
     let secret = "top-secret-run-value-555";
     env.set_secret("api/token", "token", secret);
 
     let helper = compile_env_echo_helper(env._tmp.path(), "safe_echo_tool");
-
-    // 1. Default least-privilege policy denies even safe binary before authorization.
-    sm_cmd(&env.home, &env.keystore_dir)
-        .args([
-            "run",
-            "-w",
-            "api/token=API_TOK",
-            "--",
-            helper.to_str().unwrap(),
-            "API_TOK",
-        ])
-        .assert()
-        .failure();
-
-    // 2. Authorize via real PTY `sm policy allow-run` (re-signs policy.sig).
-    let allow_out = run_sm_in_pty(
-        &env.home,
-        &env.keystore_dir,
-        &["policy", "allow-run", "safe_echo_tool"],
-        &[&env.root_password],
-    );
-    assert!(
-        allow_out.status.success(),
-        "policy allow-run failed: {}",
-        allow_out.stderr
-    );
 
     let run_ok = sm_cmd(&env.home, &env.keystore_dir)
         .args([
@@ -376,32 +350,10 @@ fn run_blocks_interpreters_detects_policy_tamper_and_allows_signed_allowlist() {
     assert_eq!(run_json["redacted"], true);
     assert!(!run_json.to_string().contains(secret));
 
-    // 3. Even if someone authorizes `sh` / `bash` / `python3` / `env` / `printenv` / `base64`,
-    //    unbypassable blocklist rejects every single one when injecting secrets.
-    for bad in ["sh", "bash", "python3", "env", "printenv", "base64"] {
-        let out = run_sm_in_pty(
-            &env.home,
-            &env.keystore_dir,
-            &["policy", "allow-run", bad],
-            &[&env.root_password],
-        );
-        assert!(out.status.success());
-        let denied = sm_cmd(&env.home, &env.keystore_dir)
-            .args(["run", "-w", "api/token=API_TOK", "--", bad])
-            .output()
-            .unwrap();
-        assert!(!denied.status.success(), "expected {bad} to be denied");
-        assert!(
-            String::from_utf8_lossy(&denied.stderr).contains("forbidden"),
-            "expected forbidden message for {bad}, got: {}",
-            String::from_utf8_lossy(&denied.stderr)
-        );
-    }
-
-    // 4. Tampering policy.json directly on disk fails HMAC signature check in daemon.
+    // A signed policy must still be intact, even for local execution.
     let policy_path = env.home.join("vault/policy.json");
     let raw = std::fs::read_to_string(&policy_path).unwrap();
-    let tampered = raw.replace("\"human_allow_all\": false", "\"human_allow_all\": true");
+    let tampered = raw.replace("\"human_allow_all\": true", "\"human_allow_all\": false");
     std::fs::write(&policy_path, tampered).unwrap();
     let tampered_run = sm_cmd(&env.home, &env.keystore_dir)
         .args([
@@ -429,14 +381,6 @@ fn three_layer_disaster_recovery_offline_hub_rebuild_and_full_vault_restore() {
     env.set_secret("prod/master-token", "token", secret);
 
     let helper = compile_env_echo_helper(env._tmp.path(), "dr_echo_tool");
-    let allow_out = run_sm_in_pty(
-        &env.home,
-        &env.keystore_dir,
-        &["policy", "allow-run", "dr_echo_tool"],
-        &[&env.root_password],
-    );
-    assert!(allow_out.status.success());
-
     // Save a raw vault/ backup directory before wiping everything later.
     let backup_dir = env._tmp.path().join("vault-backup");
     copy_dir_recursive(&env.home.join("vault"), &backup_dir);

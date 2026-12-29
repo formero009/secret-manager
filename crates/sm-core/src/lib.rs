@@ -69,10 +69,7 @@ pub use paths::SmPaths;
 pub use platform::{
     platform_paths, private_fs, PlatformPaths, PrivateFs, PrivateLock, PrivateTemp,
 };
-pub use policy::{
-    is_forbidden_secret_run_binary, HttpPolicy, Policy, PolicyPrincipal, TransferPolicy,
-    DEFAULT_POLICY_JSON,
-};
+pub use policy::{HttpPolicy, Policy, PolicyPrincipal, TransferPolicy, DEFAULT_POLICY_JSON};
 pub use profile::{
     collect_secret_refs, validate_config_data, validate_ssh_host, validate_ssh_user,
     validate_strict_host_key_checking, ConfigProfile, ConfigProfileInput, JumpHop, Profile,

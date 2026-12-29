@@ -13,52 +13,9 @@ use crate::platform::private_fs;
 
 const POLICY_SIG_PREFIX: &[u8] = b"sm/policy-v1:";
 
-/// Unbypassable high-risk interpreters / env-dump binaries rejected whenever
-/// `use.run` injects any secret (`!with_secrets.is_empty()`), regardless of
-/// principal or allowlist configuration.
-const FORBIDDEN_SECRET_RUN_EXACT: &[&str] = &[
-    "sh",
-    "bash",
-    "zsh",
-    "dash",
-    "fish",
-    "ksh",
-    "csh",
-    "tcsh",
-    "cmd",
-    "powershell",
-    "pwsh",
-    "python",
-    "python3",
-    "node",
-    "deno",
-    "bun",
-    "perl",
-    "ruby",
-    "php",
-    "lua",
-    "env",
-    "printenv",
-    "awk",
-    "sed",
-    "base64",
-    "xxd",
-    "hexdump",
-    "od",
-    "cat",
-    "tee",
-    "dd",
-];
-
-const FORBIDDEN_SECRET_RUN_VERSIONED_PREFIXES: &[&str] =
-    &["python", "perl", "ruby", "php", "lua", "node"];
-
 /// Default `vault/policy.json` written at `sm init`.
 ///
 /// Field notes:
-/// - `run.human_allow_all`: false by default (least privilege).
-/// - `run.human_allowed_binaries`: empty by default; grant via `sm policy allow-run`.
-/// - `run.agent_allowed_binaries`: agent `use.run` allowlist (basename of argv[0]).
 /// - `http.human_allow_all` / `http.human_allowed_hosts`: human HTTP host policy.
 /// - `http.agent_allow_localhost`: agent may call loopback without explicit hosts.
 /// - `http.agent_allowed_hosts`: extra hosts for agent (`*.example.com` ok).
@@ -66,11 +23,6 @@ const FORBIDDEN_SECRET_RUN_VERSIONED_PREFIXES: &[&str] =
 /// - `transfer.*`: path-level scp put/get size and local path constraints.
 pub const DEFAULT_POLICY_JSON: &str = r#"{
   "version": 1,
-  "run": {
-    "human_allow_all": false,
-    "human_allowed_binaries": [],
-    "agent_allowed_binaries": ["gh", "curl"]
-  },
   "http": {
     "human_allow_all": true,
     "human_allowed_hosts": [],
@@ -94,8 +46,6 @@ pub struct Policy {
     #[serde(default = "default_version")]
     pub version: u32,
     #[serde(default)]
-    pub run: RunPolicy,
-    #[serde(default)]
     pub http: HttpPolicy,
     #[serde(default)]
     pub transfer: TransferPolicy,
@@ -107,19 +57,6 @@ pub struct Policy {
 
 fn default_version() -> u32 {
     1
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunPolicy {
-    /// If true, human may run allow-unrestricted non-forbidden binaries (defaults to false).
-    #[serde(default)]
-    pub human_allow_all: bool,
-    /// Optional extra / restrictive allowlist for human when `human_allow_all` is false.
-    #[serde(default)]
-    pub human_allowed_binaries: Vec<String>,
-    /// Agent must match this allowlist (empty = deny all agent runs).
-    #[serde(default)]
-    pub agent_allowed_binaries: Vec<String>,
 }
 
 /// Host allowlist for `use.http`.
@@ -188,7 +125,6 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             version: 1,
-            run: RunPolicy::default(),
             http: HttpPolicy::default(),
             transfer: TransferPolicy::default(),
             workspace_allow_unsandboxed_linux: false,
@@ -203,16 +139,6 @@ impl Default for TransferPolicy {
             max_bytes_agent: default_max_bytes_agent(),
             allow_path_parent: false,
             local_path_prefixes: Vec::new(),
-        }
-    }
-}
-
-impl Default for RunPolicy {
-    fn default() -> Self {
-        Self {
-            human_allow_all: false,
-            human_allowed_binaries: Vec::new(),
-            agent_allowed_binaries: vec!["gh".into(), "curl".into()],
         }
     }
 }
@@ -305,60 +231,6 @@ impl Policy {
         DEFAULT_POLICY_JSON
     }
 
-    /// Check whether principal may execute `argv[0]` under run policy when injecting secrets.
-    ///
-    /// High-risk interpreters and environment-dump utilities are unconditionally blocked
-    /// whenever `has_secrets` is true, regardless of principal or allowlist configuration.
-    pub fn check_run_binary_with_secrets(
-        &self,
-        principal: PolicyPrincipal,
-        argv0: &str,
-        has_secrets: bool,
-    ) -> std::result::Result<String, String> {
-        let binary = binary_name(argv0);
-        if has_secrets && is_forbidden_secret_run_binary(&binary) {
-            return Err(format!(
-                "binary '{binary}' is forbidden when injecting secrets; use 'sm ssh', 'sm transfer', or 'sm http' instead"
-            ));
-        }
-        match principal {
-            PolicyPrincipal::Human => {
-                if self.run.human_allow_all {
-                    return Ok(binary);
-                }
-                if allowlist_contains(&self.run.human_allowed_binaries, &binary) {
-                    Ok(binary)
-                } else {
-                    Err(format!(
-                        "binary '{binary}' is not in human run allowlist (authorize with 'sm policy allow-run {binary}')"
-                    ))
-                }
-            }
-            PolicyPrincipal::Agent => {
-                if allowlist_contains(&self.run.agent_allowed_binaries, &binary) {
-                    Ok(binary)
-                } else {
-                    Err(format!(
-                        "binary '{binary}' is not in agent run allowlist (authorize with 'sm policy allow-run {binary} --agent')"
-                    ))
-                }
-            }
-        }
-    }
-
-    /// Check whether principal may execute `argv[0]` under run policy (conservatively assumes secrets).
-    pub fn check_run_binary(
-        &self,
-        principal: PolicyPrincipal,
-        argv0: &str,
-    ) -> std::result::Result<String, String> {
-        self.check_run_binary_with_secrets(principal, argv0, true)
-    }
-
-    /// Check whether principal may HTTP to `host` under global + optional profile allowlists.
-    ///
-    /// `profile_hosts` is an optional per-profile allowlist (empty = no extra restriction).
-    /// When non-empty, host must match both global policy and the profile list.
     /// Max transfer size for principal.
     pub fn transfer_max_bytes(&self, principal: PolicyPrincipal) -> u64 {
         match principal {
@@ -509,7 +381,7 @@ pub fn load_from_path(path: &Path) -> Result<Policy> {
     }
 }
 
-/// Basename of argv[0] for allowlist matching (handles both `/` and `\`).
+/// Basename of argv[0] for audit records (handles both `/` and `\`).
 pub fn binary_name(argv0: &str) -> String {
     let normalized = argv0.rsplit(['/', '\\']).next().unwrap_or(argv0);
     if normalized.is_empty() {
@@ -517,29 +389,6 @@ pub fn binary_name(argv0: &str) -> String {
     } else {
         normalized.to_string()
     }
-}
-
-/// Returns true if `binary` is a high-risk interpreter or environment-dump utility
-/// that must never receive injected secret environment variables via `sm run`.
-pub fn is_forbidden_secret_run_binary(argv0: &str) -> bool {
-    let base = binary_name(argv0).to_ascii_lowercase();
-    let base = base.strip_suffix(".exe").unwrap_or(&base);
-    if FORBIDDEN_SECRET_RUN_EXACT.contains(&base) {
-        return true;
-    }
-    FORBIDDEN_SECRET_RUN_VERSIONED_PREFIXES
-        .iter()
-        .any(|prefix| {
-            base.strip_prefix(prefix).is_some_and(|rest| {
-                !rest.is_empty()
-                    && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-                    && rest.bytes().any(|b| b.is_ascii_digit())
-            })
-        })
-}
-
-fn allowlist_contains(list: &[String], binary: &str) -> bool {
-    list.iter().any(|b| b == binary)
 }
 
 fn is_localhost_host(host_l: &str) -> bool {
@@ -590,51 +439,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_human_denies_by_default_and_blocks_interpreters() {
-        let p = Policy::default();
-        assert!(p
-            .check_run_binary(PolicyPrincipal::Human, "/usr/bin/printenv")
-            .is_err());
-        assert!(p
-            .check_run_binary(PolicyPrincipal::Human, "my-safe-tool")
-            .is_err());
-
-        // Even with human_allow_all = true, forbidden interpreters are blocked when injecting secrets.
-        let mut permissive = Policy::default();
-        permissive.run.human_allow_all = true;
-        for bad in [
-            "sh",
-            "/bin/bash",
-            "zsh",
-            "python3",
-            "/usr/bin/python3.11",
-            "node",
-            "env",
-            "printenv",
-            "base64",
-            "cat",
-            "dd",
-            "awk",
-            "sed",
-            "pwsh.exe",
-        ] {
-            assert!(
-                permissive
-                    .check_run_binary_with_secrets(PolicyPrincipal::Human, bad, true)
-                    .is_err(),
-                "expected {bad} to be blocked"
-            );
-            assert!(
-                permissive
-                    .check_run_binary_with_secrets(PolicyPrincipal::Agent, bad, true)
-                    .is_err(),
-                "expected agent {bad} to be blocked"
-            );
-        }
-        // Without secret injection, non-allowlisted check uses normal allowlist rules.
-        assert!(permissive
-            .check_run_binary_with_secrets(PolicyPrincipal::Human, "env", false)
-            .is_ok());
+    fn signed_legacy_run_policy_keeps_other_restrictions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SmPaths::from_root(tmp.path());
+        private_fs().ensure_private_dir(&paths.vault_dir()).unwrap();
+        let master = MasterKey::generate();
+        let legacy = br#"{"version":1,"run":{"human_allow_all":false,"human_allowed_binaries":["ap"]},"http":{"human_allow_all":false}}"#;
+        Policy::write_raw_signed(&paths, &master, legacy).unwrap();
+        let policy = Policy::load_verified(&paths, &master).unwrap();
+        assert!(!policy.http.human_allow_all);
+        assert!(serde_json::to_value(policy).unwrap().get("run").is_none());
+        assert_eq!(fs_err::read(paths.policy_json()).unwrap(), legacy);
     }
 
     #[test]
@@ -644,13 +459,11 @@ mod tests {
         private_fs().ensure_private_dir(&paths.vault_dir()).unwrap();
         let master = MasterKey::generate();
         let mut policy = Policy::default();
-        policy.run.human_allowed_binaries.push("mytool".into());
+        policy.http.human_allow_all = false;
         Policy::write_signed(&paths, &master, &policy).unwrap();
 
         let loaded = Policy::load_verified(&paths, &master).unwrap();
-        assert!(loaded
-            .check_run_binary(PolicyPrincipal::Human, "mytool")
-            .is_ok());
+        assert!(!loaded.http.human_allow_all);
 
         // Wrong master key rejected.
         let other = MasterKey::generate();
@@ -667,15 +480,6 @@ mod tests {
             Policy::load_verified(&paths, &master),
             Err(Error::PolicyDenied(_))
         ));
-    }
-
-    #[test]
-    fn agent_allowlist() {
-        let p = Policy::default();
-        assert!(p.check_run_binary(PolicyPrincipal::Agent, "gh").is_ok());
-        assert!(p
-            .check_run_binary(PolicyPrincipal::Agent, "printenv")
-            .is_err());
     }
 
     #[test]

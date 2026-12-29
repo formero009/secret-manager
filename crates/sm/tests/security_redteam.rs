@@ -905,11 +905,6 @@ fn redteam_forged_forwarded_via_transfer_prefix_boundary_and_atomic_get() {
     // Configure & sign vault/policy.json: only `<tmp>/work` allowed, agent max_bytes = 32.
     let policy_json = serde_json::json!({
         "version": 1,
-        "run": {
-            "human_allow_all": false,
-            "human_allowed_binaries": [],
-            "agent_allowed_binaries": ["gh", "curl"]
-        },
         "http": {
             "human_allow_all": true,
             "human_allowed_hosts": [],

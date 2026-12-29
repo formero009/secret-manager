@@ -1013,18 +1013,6 @@ enum PolicyCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Allow a binary for `sm run` (requires TTY root password and re-signs policy.sig)
-    AllowRun {
-        binary: String,
-        #[arg(long)]
-        agent: bool,
-    },
-    /// Remove a binary from `sm run` allowlist (requires TTY root password and re-signs policy.sig)
-    DenyRun {
-        binary: String,
-        #[arg(long)]
-        agent: bool,
-    },
     /// Allow a host for `sm http` (requires TTY root password and re-signs policy.sig)
     AllowHost {
         host: String,
@@ -2006,15 +1994,6 @@ fn run_policy_cmd(paths: &SmPaths, cmd: PolicyCmd) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&policy)?);
             } else {
-                println!("run.human_allow_all:       {}", policy.run.human_allow_all);
-                println!(
-                    "run.human_allowed_binaries: {:?}",
-                    policy.run.human_allowed_binaries
-                );
-                println!(
-                    "run.agent_allowed_binaries: {:?}",
-                    policy.run.agent_allowed_binaries
-                );
                 println!("http.human_allow_all:      {}", policy.http.human_allow_all);
                 println!(
                     "http.human_allowed_hosts:  {:?}",
@@ -2029,40 +2008,6 @@ fn run_policy_cmd(paths: &SmPaths, cmd: PolicyCmd) -> anyhow::Result<()> {
                     policy.http.agent_allowed_hosts
                 );
             }
-            Ok(())
-        }
-        PolicyCmd::AllowRun { binary, agent } => {
-            mutate_signed_policy(paths, |policy| {
-                let target = if agent {
-                    &mut policy.run.agent_allowed_binaries
-                } else {
-                    &mut policy.run.human_allowed_binaries
-                };
-                if !target.iter().any(|b| b == &binary) {
-                    target.push(binary.clone());
-                }
-            })?;
-            println!(
-                "Allowed '{}' for {} `sm run` and re-signed policy.sig",
-                binary,
-                if agent { "agent" } else { "human" }
-            );
-            Ok(())
-        }
-        PolicyCmd::DenyRun { binary, agent } => {
-            mutate_signed_policy(paths, |policy| {
-                let target = if agent {
-                    &mut policy.run.agent_allowed_binaries
-                } else {
-                    &mut policy.run.human_allowed_binaries
-                };
-                target.retain(|b| b != &binary);
-            })?;
-            println!(
-                "Removed '{}' from {} `sm run` allowlist and re-signed policy.sig",
-                binary,
-                if agent { "agent" } else { "human" }
-            );
             Ok(())
         }
         PolicyCmd::AllowHost { host, agent } => {

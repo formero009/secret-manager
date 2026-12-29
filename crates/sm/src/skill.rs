@@ -1119,7 +1119,7 @@ mod tests {
         assert!(EMBEDDED_SKILL_MD.contains("sm offline-unlock"));
         assert!(EMBEDDED_SKILL_MD.contains("sm hub rebuild"));
         assert!(EMBEDDED_SKILL_MD.contains("sm disaster-recover"));
-        assert!(EMBEDDED_SKILL_MD.contains("sm policy allow-run"));
+        assert!(EMBEDDED_SKILL_MD.contains("sm policy allow-host"));
         assert!(EMBEDDED_SKILL_MD.contains("sm skill status"));
         assert!(EMBEDDED_SKILL_MD.contains("sm skill install"));
         assert!(

@@ -455,9 +455,9 @@ class Acceptance:
         )
         if "human-key-ok" not in human_key_ssh.stdout:
             fail("human private-key SSH action failed")
-        human_run = self.run_sm(["run", "--", "printf", "human-run"], check=False)
-        if human_run.returncode == 0 or "policy_denied" not in human_run.stderr:
-            fail("default signed policy did not reject unapproved human run")
+        human_run = self.run_sm(["run", "--", "printf", "human-run"])
+        if human_run.stdout.strip() != "human-run":
+            fail("local CLI run failed")
 
         http_url = self.start_http()
         try:
@@ -511,12 +511,14 @@ class Acceptance:
                 {"argv": ["curl", "-fsS", http_url], "with": []},
             )
             if agent_run["result"]["exit_code"] != 0:
-                fail("agent allowlisted run failed")
-            denied_run = self.rpc_raw(
-                "agent", "use.run", {"argv": ["sh", "-c", "true"], "with": []}
-            )
-            if denied_run.get("error", {}).get("data", {}).get("sm_code") != "policy_denied":
-                fail("agent run policy did not deny an unallowlisted binary")
+                fail("local agent run failed")
+            shell = self.rpc_ok(
+                "agent", "use.run",
+                {"argv": ["sh", "-c", 'printf "%s" "$SERVICE_TOKEN" >&2'],
+                 "with": [{"secret": "api/token", "as_env": "SERVICE_TOKEN"}]},
+            )["result"]
+            if shell["exit_code"] != 0 or shell["stderr"] != "***REDACTED***":
+                fail("local agent stderr redaction failed")
 
             direct = self.rpc_ok(
                 "agent", "use.ssh", {"profile": "direct", "command": ["printf", "direct-ok"]}

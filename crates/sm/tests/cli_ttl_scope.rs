@@ -72,20 +72,6 @@ fn cli_ttl_expiry_blocks_get_describe_run_http_and_profile_show() {
         .assert()
         .success();
 
-    // Authorize `echo` (non-forbidden binary) via signed policy so `sm run` reaches TTL check.
-    let allow_out = run_sm_in_pty(
-        home,
-        ks,
-        &["policy", "allow-run", "echo"],
-        &[&env.root_password],
-    );
-    assert!(
-        allow_out.status.success(),
-        "policy allow-run echo failed: stdout={} stderr={}",
-        allow_out.stdout,
-        allow_out.stderr
-    );
-
     // Mutually exclusive flags are rejected by CLI parser.
     sm_cmd(home, ks)
         .args(["set", "bad/ttl", "-k", "token", "--ttl", "10s", "--persist"])

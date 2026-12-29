@@ -3,7 +3,7 @@ name: sm
 description: Secret broker, SSH/HTTP/file-transfer proxy, sandboxed multi-machine code workspaces, encrypted vault sync, and human-only terminal handoff via `sm`. Use when tasks involve stored credentials, `{"$secret":"..."}` config profiles, remote SSH commands or `scp`-style transfers, `{{secret:name}}` HTTP calls, managed machines or `via` intranet relay, authorized cross-machine workspaces, `--ttl` expiry, `--local` secrets, or handing sensitive `sm` admin/recovery commands to the user.
 ---
 
-`sm` is a local-first secret broker: agents discover metadata and execute actions by reference while secrets stay inside the daemon. Plaintext retrieval, vault mutations, policy signing, cluster admission, and recovery belong to the user's physical terminal.
+`sm` is a local-first secret broker: agents discover metadata and execute actions by reference while the daemon supplies credentials directly to trusted programs. Plaintext retrieval, vault mutations, policy signing, cluster admission, and recovery belong to the user's physical terminal.
 
 ## 1. Entry & Discovery First
 
@@ -15,7 +15,7 @@ Prefer `sm` MCP tools whenever connected. Fall back to read-only or brokered `sm
    - `machine_list` (CLI: `sm machine ls [--json]`) — inspect managed machines in the cluster (`name`, `machine_id`, `platform`, `description`, `hub_enabled`).
    - `sync_status` / `sync_now(peer?)` (CLI: `sm sync status [--json]`, `sm sync [-p <peer>] [--json]`) — check LAN/Hub sync connectivity (`lan_enabled`, `hub_enabled`, `auto_sync_on_change`, `hub_tunnel_connected`) or pull/push encrypted `SMSYNC1\0` updates across human-configured backends.
 2. **Route by target type** — choose the right tool family before executing:
-   - **External target** (ordinary servers, jump hosts, HTTP APIs without `sm`) → `use_ssh`, `use_transfer`, `use_http`, `use_run` (with optional `via` to relay through a managed machine).
+   - **External target** (ordinary servers, jump hosts, HTTP APIs without `sm`) → `use_ssh`, `use_transfer`, `use_http` (with optional `via` to relay through a managed machine).
    - **Managed machine** (own hosts joined to the `sm` cluster with authorized repos) → `workspace_*` for UTF-8 code reading, editing, searching, and sandboxed build/test execution.
    - **Archives / binaries vs source code** → use `use_transfer` for path-level file/directory transfer (no file body in tool output); use `workspace_*` for bounded UTF-8 source slices inside authorized workspaces.
 3. **Use references directly** — pass secret names, profile names, or `{{secret:name}}` templates into broker tools; keep plaintext out of prompts, files, and shell arguments.
@@ -29,7 +29,7 @@ Prefer `sm` MCP tools whenever connected. Fall back to read-only or brokered `sm
 | Remote command | `use_ssh` | `sm ssh <profile> [-t 2m] [--via <m>] -- <cmd...>` | Pass `profile` + `command` string array (argv boundary) or `script` for multi-line shell (`command` and `script` are mutually exclusive). Batch related checks into one `script` to reuse jump/auth. |
 | File upload / download | `use_transfer` | `sm transfer put\|get [-r] -p <profile> [--via <m>] <src> <dst>` | Path-level transfer (`direction: put\|get`, `local_path`, `remote_path`, optional `recursive`). Returns transfer summary only; use this for archives/binaries instead of base64 over SSH. |
 | Authenticated HTTP | `use_http` | `sm http <url> [-X POST] [-H "Authorization: Bearer {{secret:ref}}"] [-d <body>\|--data-stdin] [-p <profile>] [--via <m>]` | Place `{{secret:name}}` in URL/headers/body; daemon expands server-side and redacts response. Subject to host allowlist. |
-| Local CLI with env secret | `use_run` | `sm run -w <name>[=ENV] [-t 1m] [-C <cwd>] -- <cmd...>` | Allowlisted local binaries only (e.g. `gh`, `curl`). Default policy blocks interpreters and env dumpers; use `use_ssh` for remote hosts and `use_http` for APIs. |
+| Trusted local program | `use_run` | `sm run -w <name>[=ENV] [-t 1m] [-C <cwd>] -- <cmd...>` | Local execution needs no per-program grant. Use secret names only. The program can access the injected values. Never request plaintext or dump the environment. |
 
 **Intranet relay (`via`)**: Pass `via: "<machine>"` on `use_ssh`, `use_transfer`, or `use_http` to route through a managed machine that can reach private targets (overrides `via_machine` on the profile; pass `via: "local"` to force local execution). Relay is single-hop (`max_hops = 1`), and `{{secret:...}}` expands only on the target managed machine.
 
@@ -79,8 +79,6 @@ sm workspace add <dir> -n <alias> -m <readonly|workspace-dev|full> [-d "<desc>"]
 ### Policy Changes (`vault/policy.sig` HMAC Re-sign, Physical TTY Required)
 ```bash
 sm policy list
-sm policy allow-run <binary> [--agent]
-sm policy deny-run <binary> [--agent]
 sm policy allow-host <host> [--agent]
 sm policy deny-host <host> [--agent]
 ```
@@ -120,7 +118,7 @@ sm disaster-recover --backup <vault-or-smpkg> --name <name> [-k <mig-key>] [--hu
 | `locked` | Local or target managed machine vault is locked. | Identify which machine is locked (`sync_status` / target `machine`), then ask the user to run `sm unlock` (online) or `sm offline-unlock --ttl 2h` (offline) on that machine. |
 | `expired` | Secret or profile TTL elapsed. | Confirm the item name via `secret_describe` / `profile_get`, then ask the user to refresh it (`sm set ... --ttl <dur>` or `--persist`). |
 | `permission_denied` | Action requires human principal (plaintext read, vault/policy/sync/workspace admin, or `peer.exec`/`peer.transfer`). | Switch to the matching broker tool (`use_*` / `workspace_*`), or hand the exact terminal command from Section 3 to the user. |
-| `policy_denied` | Blocked by binary/host/transfer policy or workspace sandbox/blacklist. | Route to the intended tool (`use_ssh`/`use_http`/`use_transfer` instead of `use_run`; avoid sensitive paths or `.git/hooks`). If legitimately needed, ask the user to update policy via `sm policy allow-run\|allow-host` or adjust workspace mode. |
+| `policy_denied` | Invalid policy signature, host, transfer, or workspace restriction. | Verify the target and policy. Use the relevant broker tool and keep workspace restrictions intact. |
 | `peer_unreachable` | Target managed machine is offline, unreachable on LAN, or disconnected from Hub. | Inspect `machine_list` and `sync_status`; ask the user to verify the peer's `sm daemon status`, LAN reachability, or `sm hub online`, or use `via: "local"` if direct access exists. |
 | `workspace_conflict` | `workspace_edit` target text matched zero/multiple times, or `workspace_write` hit `overwrite: false`. | Call `workspace_read` to refresh exact file lines, then retry with a unique `old_text`, `replace_all: true`, or `overwrite: true` as appropriate. |
 | `sync_auth_failed` | Cluster key mismatch, invalid Hub token, or foreign vault `lineage_id`. | Stop retrying sync; ask the user to inspect `sm sync config show`, verify the Hub token secret, and confirm the peer joined the same cluster (`sm machine join`) rather than running a separate `sm init`. |

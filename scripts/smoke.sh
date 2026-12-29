@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # sm macOS/Linux smoke:
 # temporary local Hub -> init --hub -> set(--desc) -> list/describe -> policy list
-# -> run(printenv blocked, no plaintext leak)
+# -> run(local injection and redaction)
 # -> workspace CLI + MCP (files/write/read/edit/search/exec, .env block, redact)
 # -> migrate v2 -> sync status / lan config -> completions.
 # Uses temporary SM_HOME and SM_DEVICE_KEYSTORE_DIR only; never touches ~/.sm or login keychain.
@@ -99,12 +99,9 @@ if echo "$DESC_OUT" | grep -q "$SECRET_VAL"; then
   exit 1
 fi
 
-echo "==> run --with printenv (expect denied by policy and no leak)"
-RUN_OUT="$("$SM_BIN" run --with api/tok=SMOKE_TOK -- printenv SMOKE_TOK 2>&1 || true)"
-if echo "$RUN_OUT" | grep -q "$SECRET_VAL"; then
-  echo "PLAINTEXT LEAK in run output" >&2
-  exit 1
-fi
+echo "==> local injection and redaction"
+RUN_OUT="$("$SM_BIN" run --with api/tok=SMOKE_TOK -- printenv SMOKE_TOK 2>/dev/null)"
+[[ "$RUN_OUT" == '***REDACTED***' ]]
 
 echo "==> workspace CLI + MCP checks"
 WS_DIR="$TMP/smoke-workspace"

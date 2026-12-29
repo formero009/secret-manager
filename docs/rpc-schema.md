@@ -123,7 +123,7 @@
 | `profile.get` | ✅ | ✅（仅元数据/refs） |
 | `profile.set` | ✅ | ❌ |
 | `profile.delete` | ✅ | ❌ |
-| `use.run` | ✅ | ✅（更严 allowlist） |
+| `use.run` | ✅ 本机程序免逐项授权 | ✅ 仅限本机，免逐项授权 |
 | `use.ssh` | ✅ | ✅ |
 | `use.http` | ✅ | ✅ |
 
@@ -309,7 +309,7 @@
 }
 ```
 
-策略：`policy.json` → `run.agent_allowed_binaries` 等。
+调用方和本机程序须可信。远端节点禁止转发此方法，旧策略中的程序名单不再生效。
 
 ### 4.5 `use.ssh`
 

@@ -106,7 +106,7 @@ fn tool_defs() -> Value {
         },
         {
             "name": "use_run",
-            "description": "Run an allowlisted LOCAL program with secrets injected as environment variables by the sm daemon. Pass secret names (not values). Do NOT invoke sm, ssh, or a remote command here: use use_ssh with a saved SSH profile instead. Output may be redacted; do not request or echo secret plaintext.",
+            "description": "Run a trusted LOCAL program with credentials supplied by the daemon. No per-program authorization is required. The program can read the injected values. Pass secret names (not values). Do NOT invoke sm, ssh, or a remote command here: use use_ssh with a saved SSH profile instead. Output may be redacted; do not request or echo secret plaintext.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

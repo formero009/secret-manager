@@ -1,10 +1,10 @@
-//! P2: use.run with signed allowlist, interpreter blocklist, redaction, and audit.
+//! Local use.run, output redaction and audit.
 
 #![cfg(unix)]
 
 mod common;
 
-use common::{compile_env_echo_helper, run_sm_in_pty, sm_cmd, TestHubAndVault};
+use common::{compile_env_echo_helper, sm_cmd, TestHubAndVault};
 use predicates::prelude::*;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -53,15 +53,6 @@ fn run_injects_env_and_redacts_output() {
     env.set_secret("api/github", "token", secret);
     let helper = compile_env_echo_helper(env._tmp.path(), "p2_env_echo");
 
-    // Authorize safe helper via signed policy (PTY).
-    let allow = run_sm_in_pty(
-        &env.home,
-        &env.keystore_dir,
-        &["policy", "allow-run", "p2_env_echo"],
-        &[&env.root_password],
-    );
-    assert!(allow.status.success(), "stderr={}", allow.stderr);
-
     let assert = sm_cmd(&env.home, &env.keystore_dir)
         .args([
             "run",
@@ -93,17 +84,23 @@ fn run_injects_env_and_redacts_output() {
 }
 
 #[test]
-fn agent_not_on_allowlist_and_forbidden_interpreter_policy_denied() {
-    let env = TestHubAndVault::new("p2-deny", "p2-pass");
-    let secret = "agent-deny-secret-value";
+fn local_agent_can_run_interpreters_with_redacted_output() {
+    let env = TestHubAndVault::new("p2-local", "p2-pass");
+    let secret = "local-redaction-fixture";
     env.set_secret("api/github", "token", secret);
-    let helper = compile_env_echo_helper(env._tmp.path(), "p2_unlisted");
-
     let sock = env.home.join("runtime/smd.sock");
     let agent_token = std::fs::read_to_string(env.home.join("runtime/agent.token")).unwrap();
     let agent_token = agent_token.trim();
 
-    for bin in [helper.to_str().unwrap(), "printenv", "sh"] {
+    for argv in [
+        vec!["printenv", "GITHUB_TOKEN"],
+        vec!["sh", "-c", r#"printf '%s' "$GITHUB_TOKEN" >&2"#],
+        vec![
+            "python3",
+            "-c",
+            "import os; print(os.environ['GITHUB_TOKEN'])",
+        ],
+    ] {
         let resp = rpc_call(
             &sock,
             "agent",
@@ -111,34 +108,38 @@ fn agent_not_on_allowlist_and_forbidden_interpreter_policy_denied() {
             "use.run",
             serde_json::json!({
                 "with": [{ "secret": "api/github", "as_env": "GITHUB_TOKEN" }],
-                "argv": [bin, "GITHUB_TOKEN"],
+                "argv": argv,
                 "timeout_ms": 5000
             }),
         );
-        assert!(resp.get("error").is_some(), "{resp}");
-        assert_eq!(resp["error"]["data"]["sm_code"], "policy_denied");
         assert!(!resp.to_string().contains(secret));
+        assert_eq!(resp["result"]["exit_code"], 0);
+        assert_eq!(resp["result"]["redacted"], true);
+        assert!(resp["result"].to_string().contains("***REDACTED***"));
     }
-
-    let audit = std::fs::read_to_string(env.home.join("vault/audit.log")).unwrap_or_default();
-    assert!(audit.contains("policy_denied"), "{audit}");
+    let capped = rpc_call(
+        &sock,
+        "agent",
+        agent_token,
+        "use.run",
+        serde_json::json!({
+            "with": [{ "secret": "api/github", "as_env": "GITHUB_TOKEN" }],
+            "argv": ["python3", "-c", "import os; print('x'*(256*1024-10) + os.environ['GITHUB_TOKEN'])"]
+        }),
+    );
+    assert_eq!(capped["result"]["redacted"], true);
+    assert!(!capped.to_string().contains(&secret[..10]));
+    let audit = std::fs::read_to_string(env.home.join("vault/audit.log")).unwrap();
+    assert!(audit.contains("python3"));
     assert!(!audit.contains(secret));
 }
 
 #[test]
-fn agent_allowlisted_binary_runs_redacted() {
+fn local_agent_binary_runs_redacted() {
     let env = TestHubAndVault::new("p2-agent", "p2-pass");
     let secret = "agent-ok-secret-value-99";
     env.set_secret("api/github", "token", secret);
     let helper = compile_env_echo_helper(env._tmp.path(), "p2_agent_ok");
-
-    let allow = run_sm_in_pty(
-        &env.home,
-        &env.keystore_dir,
-        &["policy", "allow-run", "p2_agent_ok", "--agent"],
-        &[&env.root_password],
-    );
-    assert!(allow.status.success(), "stderr={}", allow.stderr);
 
     let sock = env.home.join("runtime/smd.sock");
     let agent_token = std::fs::read_to_string(env.home.join("runtime/agent.token")).unwrap();
@@ -172,14 +173,6 @@ fn human_cli_run_success_without_json() {
     let secret = "cli-plain-path-secret";
     env.set_secret("api/github", "token", secret);
     let helper = compile_env_echo_helper(env._tmp.path(), "p2_plain_echo");
-
-    let allow = run_sm_in_pty(
-        &env.home,
-        &env.keystore_dir,
-        &["policy", "allow-run", "p2_plain_echo"],
-        &[&env.root_password],
-    );
-    assert!(allow.status.success(), "stderr={}", allow.stderr);
 
     sm_cmd(&env.home, &env.keystore_dir)
         .args([

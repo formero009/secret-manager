@@ -1893,39 +1893,22 @@ async fn handle_use_run(
 
     // Resolve secrets + verified policy under lock, then drop lock before exec.
     ensure_online_master(state).await;
-    let (env_map, secret_values, secret_refs, argv, cwd, timeout_ms, paths, argv0_name) = {
+    let argv0_name = sm_core::policy::binary_name(&p.argv[0]);
+    let (env_map, secret_values, secret_refs, paths) = {
         let mut st = state.lock().await;
         let master = st.keys.effective_master().ok_or_else(RpcError::locked)?;
 
-        let policy = Policy::load_verified(&st.paths, &master).map_err(|e| {
+        Policy::load_verified(&st.paths, &master).map_err(|e| {
             let _ = audit_append(
                 &st.paths,
                 &AuditEvent::new(principal.as_str(), "use.run")
                     .with_secret_refs(p.with_secrets.iter().map(|b| b.secret.clone()))
-                    .with_argv0(sm_core::policy::binary_name(&p.argv[0]))
+                    .with_argv0(argv0_name.clone())
                     .with_result("policy_denied")
                     .with_error_code("policy_denied"),
             );
             RpcError::from_core(&e)
         })?;
-        let argv0 = p.argv[0].as_str();
-        let has_secrets = !p.with_secrets.is_empty();
-        let argv0_name =
-            match policy.check_run_binary_with_secrets(principal.to_policy(), argv0, has_secrets) {
-                Ok(name) => name,
-                Err(msg) => {
-                    let _ = audit_append(
-                        &st.paths,
-                        &AuditEvent::new(principal.as_str(), "use.run")
-                            .with_secret_refs(p.with_secrets.iter().map(|b| b.secret.clone()))
-                            .with_argv0(sm_core::policy::binary_name(argv0))
-                            .with_result("policy_denied")
-                            .with_error_code("policy_denied"),
-                    );
-                    return Err(RpcError::policy_denied(msg));
-                }
-            };
-
         let mut env_map = HashMap::new();
         let mut secret_values = Vec::new();
         let mut secret_refs = Vec::new();
@@ -1940,25 +1923,14 @@ async fn handle_use_run(
             env_map.insert(b.as_env.clone(), val);
         }
 
-        let cwd = p.cwd.as_ref().map(PathBuf::from);
-        let timeout_ms = p.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-        (
-            env_map,
-            secret_values,
-            secret_refs,
-            p.argv.clone(),
-            cwd,
-            timeout_ms,
-            st.paths.clone(),
-            argv0_name,
-        )
+        (env_map, secret_values, secret_refs, st.paths.clone())
     };
 
     let output = run_command(RunSpec {
-        argv: argv.clone(),
+        argv: p.argv,
         env: env_map,
-        cwd,
-        timeout_ms,
+        cwd: p.cwd.map(PathBuf::from),
+        timeout_ms: p.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
         max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
     })
     .await
@@ -1967,8 +1939,18 @@ async fn handle_use_run(
         RpcError::exec_failed(clean)
     })?;
 
-    let (stdout, r1) = redact_bytes(&output.stdout, &secret_values);
-    let (stderr, r2) = redact_bytes(&output.stderr, &secret_values);
+    let redact_stream = |bytes: &[u8]| {
+        // A capture limit can split a credential, defeating exact matching.
+        if bytes.len() >= DEFAULT_MAX_OUTPUT_BYTES && !secret_values.is_empty() {
+            return (
+                format!("{} (output limit reached)", sm_actions::REDACTED),
+                true,
+            );
+        }
+        redact_bytes(bytes, &secret_values)
+    };
+    let (stdout, r1) = redact_stream(&output.stdout);
+    let (stderr, r2) = redact_stream(&output.stderr);
     let redacted = r1 || r2;
 
     // Drop secret material from this scope ASAP (values only used for redaction above).

@@ -31,7 +31,7 @@ sm 的答案：**保管与使用分离，Agent 可用而不可见。**
 - 🔐 **三层分片容灾加密** — `S_hub`（Hub 在线分片）+ `K_keychain`（本机系统钥匙串）+ `emergency_slot`（离线应急胶囊）+ 256-bit `disaster_slot`（离线灾难恢复槽）；Argon2id + XChaCha20-Poly1305 认证加密
 - 🙅 **Agent 永远读不到明文 & 防拖库** — human/agent 双通道，废除 daemon 免密 `secret.get` RPC；人工查看明文必须真实物理 TTY + Hub 根密码单次交互核验（在线防爆破限流）；agent 调用 `secret.get` 恒为 `permission_denied`
 - ▶️ **代执行，不交明文**
-  - `run`：把 secret 注入子进程环境变量，默认禁止任意解释器/环境转储，`policy.json` 受 `policy.sig` HMAC 签名防篡改，本轮输出自动脱敏
+  - `run` 在本机按名称注入凭据，可直接使用 Python、Shell 及其他受信程序。标准输出和错误输出中的本次凭据原值会被替换。
   - `ssh`：外部服务器密码 / 私钥 / 跳板链执行远程命令，或直接 `sm ssh <machine> -- <cmd>` 按受控机器名无感跨机执行
   - `transfer`：外部服务器 `scp` 风格传输，或 `sm transfer put/get <machine>:<path>` 受控机器间流式加密传文件
   - `http`：`{{secret:name}}` 模板展开 + 主机白名单策略
@@ -51,7 +51,7 @@ sm 的答案：**保管与使用分离，Agent 可用而不可见。**
 |------|------|
 | AI Agent 调用付费 API | Key 存 vault，Agent 走 `use_http` 或 config profile，上下文无明文 |
 | Agent SSH 远程运维 | 密码 / 私钥 / 跳板链代执行远程命令，可多命令合并复用连接 |
-| CLI 工具鉴权 | `sm run -w api/github=GITHUB_TOKEN -- gh api user`，密钥只存在于该进程 |
+| CLI 工具鉴权 | `sm run -w api/github=GITHUB_TOKEN -- gh api user`，凭据传入目标进程，子进程可能继承 |
 | 个人密码管理 | `set` / `get` / `list`，值走 stdin，从不进入命令行参数 |
 | 换机 / 备份 | `migrate export` / `import`，完整校验后原子安装，导入后仍保持上锁 |
 
@@ -151,9 +151,9 @@ Agent ──MCP/RPC（agent token）▶ │  sm daemon  │ ── run / ssh / h
 | `sm init [--name <name>] [--hub <url> -k <token-file>] [--password-stdin]` | 创建三层分片 vault 与根口令 / base32 恢复密钥 |
 | `sm unlock` / `lock` / `status` / `offline-unlock --ttl <dur>` | 会话管理；离线应急解锁强制物理 TTY |
 | `sm disaster-recover --backup <path> --name <name>` | 新机凭根密码 + RecoveryKey 灾备恢复（强制物理 TTY） |
-| `sm policy list\|allow-run\|deny-run\|allow-host\|deny-host` | 查看或重签 `vault/policy.sig`（变更强制物理 TTY） |
+| `sm policy list\|allow-host\|deny-host` | 查看或重签 `vault/policy.sig`（变更强制物理 TTY） |
 | `sm secret set\|get\|ls\|describe\|rm`（顶层亦有 `set`/`get`/`ls`/`describe`/`rm`） | 人用 CRUD（支持 `-k private-key`、`-d` 非敏感备注、`--ttl`、`--local`、`-y` 跳过删除确认；`get` 强制物理 TTY + Hub 根密码单次核验） |
-| `sm run -w NAME[=ENV] [-t 1m] -- cmd…` | 注入 env 后执行（默认禁任意解释器/环境转储，受 `policy.sig` 签名保护） |
+| `sm run -w NAME[=ENV] [-t 1m] -- cmd…` | 本机直接注入环境变量，输出自动脱敏 |
 | `sm profile …` / `sm ssh` / `sm http` / `sm transfer` | 外部 profile 管理（`-d`/`--via`）、按受控机名无感跨机 `sm ssh <machine> [--machine] [--cwd <dir>] -- <cmd>` 与 4 MiB 流式 `sm transfer put/get [-r] [-M <machine>] <local> <machine>:<path>` |
 | `sm machine init\|invite\|exec\|export\|join\|set\|show\|ls\|rm\|keygen\|export-key` | 多机集群身份、一次性配对码入群（`join.smpkg` 离线兜底）、受控机名册与人用 `machine exec` |
 | `sm workspace add\|show\|ls\|rm\|files\|read\|write\|edit\|search\|exec` | 本机/跨机（`-M <machine>`）授权代码工作区管理与操作（`write` 正文走 stdin） |
@@ -385,13 +385,12 @@ sm completions powershell > sm.ps1
 
 ## 策略（`vault/policy.json` + `policy.sig`）
 
+本地 `sm run` 与 MCP `use_run` 无需逐个授权程序。升级后，旧策略中的 `run` 名单不再限制执行，无需手动重签。只将这些入口开放给可信调用方。程序可以读取注入值，`sm` 无法控制程序自行写入的文件、网络请求或经变换的输出。
+
 `sm init` 写入默认模板与独立 HMAC 签名文件 `policy.sig`（未签名篡改将被 daemon 拒绝），主要字段：
 
 | 字段 | 含义 |
 |------|------|
-| `run.human_allow_all` | human `sm run` 是否允许任意二进制（默认 true） |
-| `run.human_allowed_binaries` | `human_allow_all=false` 时的 basename 白名单 |
-| `run.agent_allowed_binaries` | agent `use.run` 白名单（默认 `gh`, `curl`） |
 | `http.human_allow_all` / `http.human_allowed_hosts` | human HTTP 主机策略 |
 | `http.agent_allow_localhost` | agent 默认可访问 loopback |
 | `http.agent_allowed_hosts` | agent 额外主机（支持 `*.example.com`） |

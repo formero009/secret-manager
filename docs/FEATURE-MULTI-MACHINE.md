@@ -15,7 +15,7 @@
 3. **两层机器模型与外部借道触达**：严格区分安装了 `sm` 的**受控机器（Managed Machine）**与未安装 `sm` 的**外部普通目标（External Target）**；允许对外部目标的 `use.ssh`、`use.transfer`、`use.http` 通过 Profile 默认 `via_machine` 或请求级 `via` 参数透明路由至指定受控机器代为发起。
 4. **跨机代码工作区沙箱（`workspace.*`）**：仅针对受控机器上由人显式 `sm workspace add` 授权的代码目录，向 Agent 提供受限 UTF-8 源码片段读写、搜索与三级 OS 沙箱 Shell 执行；与面向大文件/二进制制品的路径级 `use.transfer` 严格分工。
 5. **唯一双轨多机互联路线**：收敛移除受控机器间的 `git`、`s3` 与 `direct SSH`（`MachineSshEndpoint` / `sm peer-rpc`）后端，统一采用 **LAN 加密自动发现直连（优先） + `sm hub`（异地穿透与离线盲存兜底）**，兼容局域网零中转低延迟与无公网 IP 异地 NAT 穿透，无需依赖第三方云存储或托管明文服务。
-6. **三层分片容灾与强化边界**：引入 `S_hub`（Hub 在线分片）+ `K_keychain`（本机系统钥匙串）+ `emergency_slot`（离线应急胶囊）+ `disaster_slot`（256-bit 离线灾难恢复槽）；废除 daemon 免密 `secret.get` RPC，人工查看明文强制物理 TTY + Hub 根密码单次交互核验（在线限流防爆破）；`sm run` 默认禁任意解释器/环境转储并受 `policy.sig` HMAC 签名保护。
+6. **三层分片容灾与强化边界**：引入 `S_hub`（Hub 在线分片）+ `K_keychain`（本机系统钥匙串）+ `emergency_slot`（离线应急胶囊）+ `disaster_slot`（256-bit 离线灾难恢复槽）；废除 daemon 免密 `secret.get` RPC，人工查看明文强制物理 TTY + Hub 根密码单次交互核验（在线限流防爆破）；`sm run` 允许本机受信程序按名称接收凭据，远端不能转发该操作。
 7. **日常易用增强**：支持条目级 `--ttl` 过期、`--local` 纯本机隔离作用域、一次性配对码免传文件入群（`sm machine invite` / `sm machine join --code`，保留 `join.smpkg` 离线兜底），以及按机器名无感跨机执行（`sm ssh <machine> -- <cmd>`）与流式传文件（`sm transfer put/get <machine>:<path>`）。
 
 ---
@@ -252,7 +252,7 @@ $SM_HOME/                                # 默认 ~/.sm（Windows 为 %USERPROFI
 - **在线双分片日常解锁**：`S_hub`（由 `sm hub` 保管的在线加密分片）+ `K_keychain`（本机系统钥匙串保存的本机分片），缺一不可；单点失守（仅窃取磁盘或仅攻破 Hub）无法恢复主密钥。
 - **离线应急胶囊（`emergency_slot`）**：面向断网 / Hub 宕机场景的本地应急槽，允许通过独立应急口令临时解锁，不依赖 Hub 在线。
 - **256-bit 离线灾难恢复槽（`disaster_slot`）**：一次性展示的 base32 256-bit 随机恢复密钥，可在钥匙串与 Hub 同时损毁时恢复 vault 并重建在线分片。
-- **防拖库与策略防篡改**：daemon 废除免密 `secret.get` RPC；人工查看明文必须处于真实物理 TTY 并完成 Hub 根密码单次交互核验（在线时由 Hub 执行防爆破限流）；`sm run` 默认禁止任意解释器/环境转储，`vault/policy.json` 受独立 HMAC 签名文件 `policy.sig` 保护。
+- **防拖库与策略防篡改**：daemon 废除免密 `secret.get` RPC；人工查看明文必须处于真实物理 TTY 并完成 Hub 根密码单次交互核验（在线时由 Hub 执行防爆破限流）；`sm run` 本机免逐项授权，`vault/policy.json` 受独立 HMAC 签名文件 `policy.sig` 保护。
 
 ### 4.2 零明文条目级增量同步（`SyncBundle`）
 

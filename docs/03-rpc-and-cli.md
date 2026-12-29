@@ -35,7 +35,7 @@ MCP adapter ┘         │
 | `secret.get` | ⚠️ 废除 daemon 免密 RPC（人工仅物理 TTY + Hub 根密码单次交互核验） | ❌ |
 | `secret.set` / `secret.delete` | ✅（支持 `--ttl`、`--local`） | ❌ |
 | `profile.list` / `get` / `set` / `delete` | ✅ | list/get(meta) ✅；改 ❌ |
-| `use.run` | ✅（默认禁任意解释器/环境转储，受 `policy.sig` 保护） | ✅（更严策略，受 `policy.sig` 保护） |
+| `use.run` | ✅ 本机程序免逐项授权 | ✅ 仅限本机，免逐项授权 |
 | `use.ssh` | ✅ | ✅ |
 | `use.transfer` | ✅ | ✅（可更严：大小/路径） |
 | `use.http` | ✅ | ✅ |
@@ -124,7 +124,7 @@ Agent 可 get/list；`data` 中 `$secret` **不展开**。
 }
 ```
 
-策略：`policy.run.allowed_binaries`、`policy.run.agent_require_confirm` 等。
+本机执行前校验策略签名，旧程序名单不再生效。仅向受信程序注入凭据。返回前替换本次注入的完整原值。注入凭据时，标准输出或标准错误达到 256 KiB 的捕获上限会隐藏该路输出，避免截断的凭据片段外露。
 
 ### use.ssh
 
@@ -226,7 +226,7 @@ sm unlock | lock | status [--json]
 sm offline-unlock [--ttl <duration>]                                                                 # 离线应急内存解锁（仅物理 TTY）
 sm disaster-recover --backup <path> --name <name> [-k <key-file>] [--hub <url> --hub-token-file <f>] # 凭根密码 + RecoveryKey 灾备恢复（仅物理 TTY）
 sm passwd [--password-stdin]
-sm policy list [--json] | allow-run|deny-run <bin> [--agent] | allow-host|deny-host <host> [--agent] # 变更需物理 TTY 根密码重签 policy.sig
+sm policy list [--json] | allow-host|deny-host <host> [--agent] # 变更需物理 TTY 根密码重签 policy.sig
 
 sm secret set <name> -k password|private-key|token|blob [-d <text>] [--ttl <duration>] [--local]   # 顶层快捷: sm set
 sm secret get <name>                                                                                 # 仅真实物理 TTY + Hub 根密码单次交互核验（顶层快捷: sm get）

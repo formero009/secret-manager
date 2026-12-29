@@ -2,7 +2,7 @@
 //! - Strict `SM_DEVICE_KEYSTORE_DIR` isolation (never touches host macOS Keychain / Linux keyring).
 //! - Real Unix PTY execution (`libc::openpty` + `setsid` + `ioctl(TIOCSCTTY)`) for `/dev/tty` prompts.
 //! - Ephemeral `sm hub` + sharded `sm init` + `sm daemon` lifecycle guards.
-//! - Safe non-forbidden test binary (`sm_test_env_echo`) compiled once per test dir.
+//! - Local test executable compiled once per test directory.
 
 #![allow(dead_code)]
 
@@ -543,9 +543,7 @@ pub fn run_command_in_pty(mut cmd: Command, args: &[&str], inputs: &[&str]) -> P
     }
 }
 
-/// Compile a minimal non-forbidden helper binary (`sm_test_env_echo`) that prints
-/// the value of the env var passed as argv[1]. Used to test allowlisted `sm run`
-/// injection and redaction without triggering the interpreter/env-dump blocklist.
+/// Compile a minimal executable that echoes one requested variable for redaction tests.
 pub fn compile_env_echo_helper(dir: &Path, binary_name: &str) -> PathBuf {
     let src_path = dir.join(format!("{binary_name}.rs"));
     let bin_path = dir.join(binary_name);
