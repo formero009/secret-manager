@@ -20,6 +20,9 @@ pub struct PrivateTemp {
 pub struct PrivateDir {
     path: PathBuf,
     identity: PrivateDirIdentity,
+    // Keep the inode live even when a different directory replaces this path.
+    #[cfg(unix)]
+    _directory: File,
     cleanup: bool,
 }
 
@@ -297,9 +300,14 @@ mod unix {
                             let _ = fs::remove_dir(&path);
                             return Err(error);
                         }
-                        let meta = fs::symlink_metadata(&path)?;
+                        let directory = OpenOptions::new()
+                            .read(true)
+                            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                            .open(&path)?;
+                        let meta = directory.metadata()?;
                         return Ok(PrivateDir {
                             path,
+                            _directory: directory,
                             identity: PrivateDirIdentity {
                                 device: meta.dev(),
                                 inode: meta.ino(),
