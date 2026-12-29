@@ -895,7 +895,7 @@ fn merge_profiles_locked(
 
     for local_name in local_cluster_by_name.keys() {
         if !by_name.contains_key(local_name) {
-            let path = profile_file_path(paths, local_name);
+            let path = profile_file_path(paths, local_name)?;
             if path.is_file() {
                 private_fs().remove_private(&path)?;
             }
@@ -1460,6 +1460,55 @@ mod tests {
                 .value(),
             "val-from-b"
         );
+    }
+
+    #[test]
+    fn legacy_and_new_profile_names_coexist_through_sync_and_backup() {
+        let (base, a, b, _, _, _, _, _guard) = setup_cluster_pair();
+        let source = ProfileStore::new(a.clone());
+        let target = ProfileStore::new(b.clone());
+        let config = |name: &str| ConfigProfileInput {
+            name: name.into(),
+            data: json!({"owner":name}),
+            labels: vec![],
+            description: None,
+            via_machine: None,
+            scope: None,
+            expires_at: None,
+        };
+        let original = source.set_config(config("team/db")).unwrap();
+        std::fs::rename(
+            profile_file_path(&a, "team/db").unwrap(),
+            a.profiles_dir().join("team__db.json"),
+        )
+        .unwrap();
+        assert!(matches!(source.get("team__db"), Err(Error::NotFound(_))));
+        assert!(matches!(source.delete("team__db"), Err(Error::NotFound(_))));
+        assert_eq!(
+            source.set_config(config("team/db")).unwrap().id,
+            original.id
+        );
+
+        target.set_config(config("team__db")).unwrap();
+        merge_sync_bundle(&a, &export_sync_bundle(&b).unwrap()).unwrap();
+        let key = MigrationKey::generate();
+        let package = base.path().join("both.smpkg");
+        let restored = SmPaths::from_root(base.path().join("restored"));
+        export_package(&a, &package, &key, ExportOptions::default()).unwrap();
+        import_package(&package, &restored, &key).unwrap();
+        let backup = ProfileStore::new(restored);
+        for name in ["team/db", "team__db"] {
+            assert_eq!(
+                backup.get(name).unwrap().as_config().unwrap().data["owner"],
+                name
+            );
+        }
+        target.delete("team__db").unwrap();
+        merge_sync_bundle(&a, &export_sync_bundle(&b).unwrap()).unwrap();
+        assert!(matches!(source.get("team__db"), Err(Error::NotFound(_))));
+        assert_eq!(source.get("team/db").unwrap().id(), original.id);
+        source.delete("team/db").unwrap();
+        assert!(source.list(None).unwrap().is_empty());
     }
 
     #[test]

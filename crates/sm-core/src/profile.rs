@@ -8,7 +8,8 @@ use chrono::{DateTime, Utc};
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
@@ -762,10 +763,6 @@ impl ProfileStore {
         private_fs().ensure_private_dir(&self.paths.profiles_dir())
     }
 
-    fn profile_path(&self, name: &str) -> PathBufSafe {
-        PathBufSafe(profile_file_path(&self.paths, name))
-    }
-
     pub fn list(&self, action_filter: Option<ProfileAction>) -> Result<Vec<Profile>> {
         let now = Utc::now();
         let mut out: Vec<Profile> = Self::list_all_unfiltered(&self.paths)?
@@ -790,21 +787,30 @@ impl ProfileStore {
                 continue;
             }
             if let Ok(p) = read_json_value(&path).and_then(profile_from_value) {
+                validate_profile_name(p.name())?;
+                if !path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| profile_filename_matches(p.name(), n))
+                {
+                    return Err(Error::InvalidInput(
+                        "profile filename does not match stored name".into(),
+                    ));
+                }
                 out.push(p);
             }
         }
         out.sort_by(|a, b| a.name().cmp(b.name()));
+        if out.windows(2).any(|pair| pair[0].name() == pair[1].name()) {
+            return Err(Error::InvalidInput("duplicate stored profile name".into()));
+        }
         Ok(out)
     }
 
     fn get_raw(&self, name: &str) -> Result<Profile> {
-        validate_profile_name(name)?;
-        let path = self.profile_path(name).0;
-        if !path.is_file() {
-            return Err(Error::NotFound(format!("profile not found: {name}")));
-        }
-        let value = read_json_value(&path)?;
-        profile_from_value(value)
+        resolve_profile_file(&self.paths, name)?
+            .1
+            .ok_or_else(|| Error::NotFound(format!("profile not found: {name}")))
     }
 
     /// Return the stored sync scope for `name` without filtering expiry.
@@ -946,7 +952,7 @@ impl ProfileStore {
             updated_at: now,
         };
         profile.validate()?;
-        write_json_private(&self.profile_path(&profile.name).0, &profile)?;
+        write_json_private(&profile_file_path(&self.paths, &profile.name)?, &profile)?;
         if let Some(tombstone) = scope_downgrade_tombstone {
             TombstoneStore::record_locked(&self.paths, tombstone)?;
         }
@@ -1050,7 +1056,7 @@ impl ProfileStore {
             updated_at: now,
         };
         profile.validate()?;
-        write_json_private(&self.profile_path(&profile.name).0, &profile)?;
+        write_json_private(&profile_file_path(&self.paths, &profile.name)?, &profile)?;
         if let Some(tombstone) = scope_downgrade_tombstone {
             TombstoneStore::record_locked(&self.paths, tombstone)?;
         }
@@ -1124,11 +1130,9 @@ impl ProfileStore {
     }
 
     fn delete_locked(&self, name: &str) -> Result<()> {
-        let path = self.profile_path(name).0;
-        if !path.is_file() {
-            return Err(Error::NotFound(format!("profile not found: {name}")));
-        }
-        let existing = profile_from_value(read_json_value(&path)?)?;
+        let (path, existing) = resolve_profile_file(&self.paths, name)?;
+        let existing =
+            existing.ok_or_else(|| Error::NotFound(format!("profile not found: {name}")))?;
         let max_tomb_rev = if existing.scope() == SyncScope::Cluster {
             TombstoneStore::max_revision_for_paths(
                 &self.paths,
@@ -1172,21 +1176,10 @@ impl ProfileStore {
         paths: &SmPaths,
         now: DateTime<Utc>,
     ) -> Result<SweepSummary> {
-        let dir = paths.profiles_dir();
-        if !dir.is_dir() {
-            return Ok(SweepSummary::default());
-        }
         let mut expired = Vec::new();
-        for ent in fs::read_dir(&dir)? {
-            let ent = ent?;
-            let path = ent.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            if let Ok(p) = read_json_value(&path).and_then(profile_from_value) {
-                if p.is_expired_at(now) {
-                    expired.push((path, p));
-                }
+        for p in Self::list_all_unfiltered(paths)? {
+            if p.is_expired_at(now) {
+                expired.push((profile_file_path(paths, p.name())?, p));
             }
         }
         if expired.is_empty() {
@@ -1254,14 +1247,56 @@ impl ProfileStore {
     pub(crate) fn write_profile_locked(paths: &SmPaths, profile: &Profile) -> Result<()> {
         profile.validate()?;
         private_fs().ensure_private_dir(&paths.profiles_dir())?;
-        write_json_private(&profile_file_path(paths, profile.name()), profile)
+        write_json_private(&profile_file_path(paths, profile.name())?, profile)
     }
 }
 
-pub(crate) fn profile_file_path(paths: &SmPaths, name: &str) -> std::path::PathBuf {
-    // Store as sanitized filename; name may contain '/'.
-    let safe = name.replace('/', "__");
-    paths.profiles_dir().join(format!("{safe}.json"))
+// A bounded, lowercase disk key works on case-insensitive filesystems too.
+// The '~' prefix cannot occur in a legacy filename. The name in the JSON
+// remains authoritative even if a file was misplaced or two keys conflict.
+fn profile_filename(name: &str) -> String {
+    format!("~{:x}.json", Sha256::digest(name.as_bytes()))
+}
+
+fn legacy_profile_filename(name: &str) -> String {
+    format!("{}.json", name.replace('/', "__"))
+}
+
+pub(crate) fn profile_filename_matches(name: &str, filename: &str) -> bool {
+    filename == profile_filename(name) || filename == legacy_profile_filename(name)
+}
+
+/// Update existing files in place. A legacy path can be shared by multiple
+/// spellings, so only use it if the stored profile matches the requested one.
+fn resolve_profile_file(paths: &SmPaths, name: &str) -> Result<(PathBuf, Option<Profile>)> {
+    validate_profile_name(name)?;
+    let dir = paths.profiles_dir();
+    let path = dir.join(profile_filename(name));
+    if path.try_exists()? {
+        let stored = profile_from_value(read_json_value(&path)?)?;
+        if stored.name() != name {
+            return Err(Error::InvalidInput(
+                "profile filename does not match stored name".into(),
+            ));
+        }
+        return Ok((path, Some(stored)));
+    }
+
+    let legacy = legacy_profile_filename(name);
+    if legacy.len() <= 255 {
+        let old_path = dir.join(legacy);
+        if old_path.is_file() {
+            let stored = profile_from_value(read_json_value(&old_path)?)?;
+            if stored.name() == name {
+                return Ok((old_path, Some(stored)));
+            }
+        }
+    }
+    Ok((path, None))
+}
+
+pub(crate) fn profile_file_path(paths: &SmPaths, name: &str) -> Result<PathBuf> {
+    Ok(resolve_profile_file(paths, name)?.0)
 }
 
 fn normalize_optional_selector(raw: Option<String>) -> Result<Option<String>> {
@@ -1277,8 +1312,6 @@ fn normalize_optional_selector(raw: Option<String>) -> Result<Option<String>> {
         }
     }
 }
-
-struct PathBufSafe(std::path::PathBuf);
 
 fn write_json_private<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let data = serde_json::to_vec_pretty(value)
@@ -1350,6 +1383,33 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_names_do_not_overwrite_or_delete_another_profile() {
+        let (_dir, store) = store();
+        let config = |name: &str| ConfigProfileInput {
+            name: name.into(),
+            data: json!({"owner":name}),
+            labels: vec![],
+            description: None,
+            via_machine: None,
+            scope: None,
+            expires_at: None,
+        };
+        for name in ["team/db", "team__db", "Team/db", &"x".repeat(256)] {
+            store.set_config(config(name)).unwrap();
+            assert_eq!(
+                store.get(name).unwrap().as_config().unwrap().data["owner"],
+                name
+            );
+        }
+        assert_eq!(store.list(None).unwrap().len(), 4);
+        store.delete("team/db").unwrap();
+        assert!(matches!(store.get("team/db"), Err(Error::NotFound(_))));
+        for name in ["team__db", "Team/db"] {
+            assert_eq!(store.get(name).unwrap().name(), name);
+        }
+    }
+
+    #[test]
     fn crud_roundtrip() {
         let (_dir, s) = store();
         let p = s
@@ -1372,7 +1432,7 @@ mod tests {
         assert_eq!(p.name, "prod");
         assert!(!p.id.is_empty());
         // disk has no password plaintext field value beyond secret ref name
-        let raw = fs::read_to_string(s.profile_path("prod").0).unwrap();
+        let raw = fs::read_to_string(profile_file_path(s.paths(), "prod").unwrap()).unwrap();
         assert!(raw.contains("ssh/prod"));
         assert!(!raw.contains("hunter2"));
 
@@ -1472,7 +1532,7 @@ mod tests {
         assert_eq!(cfg.data["model"], "gpt-4o");
         assert_eq!(cfg.data["api_key"]["$secret"], "llm/openai");
         // no plaintext key material
-        let raw = fs::read_to_string(s.profile_path("llm/openai").0).unwrap();
+        let raw = fs::read_to_string(profile_file_path(s.paths(), "llm/openai").unwrap()).unwrap();
         assert!(!raw.contains("sk-"));
         assert!(raw.contains("$secret"));
 

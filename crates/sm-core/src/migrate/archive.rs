@@ -759,8 +759,7 @@ fn validate_snapshot(stage: &Path, source: SnapshotSource) -> Result<()> {
             if !profile_names.insert(profile_name.clone()) {
                 return Err(Error::UnsafeMigrationArchive);
             }
-            let expected_filename = format!("{}.json", profile_name.replace('/', "__"));
-            if expected_filename != name {
+            if !crate::profile::profile_filename_matches(&profile_name, name) {
                 return Err(Error::UnsafeMigrationArchive);
             }
             for reference in profile.all_secret_refs() {
