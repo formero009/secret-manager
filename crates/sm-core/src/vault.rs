@@ -493,8 +493,30 @@ impl Vault {
         let meta = manifest
             .find_by_name(name)
             .ok_or_else(|| Error::NotFound(name.to_string()))?;
+        self.read_payload(master, meta)
+    }
+
+    /// Visit readable values for output redaction using one manifest snapshot.
+    /// Keep processing the remaining entries if one file disappeared during sync.
+    pub fn visit_redaction_values(
+        &self,
+        master: &MasterKey,
+        mut visit: impl FnMut(&str),
+    ) -> Result<()> {
+        let manifest = self.load_manifest()?;
+        for meta in &manifest.entries {
+            if let Ok(payload) = self.read_payload(master, meta) {
+                if !payload.value().is_empty() {
+                    visit(payload.value());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_payload(&self, master: &MasterKey, meta: &EntryMeta) -> Result<SecretPayload> {
         if meta.is_expired() {
-            return Err(Error::Expired(name.to_string()));
+            return Err(Error::Expired(meta.name.clone()));
         }
         let entry_path = self.paths.entry_path(&meta.id);
         private_fs().validate_private_regular_file(&entry_path)?;

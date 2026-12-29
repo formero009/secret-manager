@@ -1493,8 +1493,8 @@ async fn handle_method(
             ensure_online_master(state).await;
             let mut st = state.lock().await;
             let entries = st.vault.list().map_err(|e| RpcError::from_core(&e))?;
-            let master = st.keys.effective_master();
-            let known_secrets = collect_known_secrets(&st.vault, master.as_ref());
+            let known_secrets = description_secrets(&mut st, entries.iter().any(|e| e.description.is_some()));
+            drop(st);
             let list_entries = entries
                 .iter()
                 .map(|m| {
@@ -1518,8 +1518,8 @@ async fn handle_method(
                 .vault
                 .describe(&p.name)
                 .map_err(|e| RpcError::from_core(&e))?;
-            let master = st.keys.effective_master();
-            let known_secrets = collect_known_secrets(&st.vault, master.as_ref());
+            let known_secrets = description_secrets(&mut st, meta.description.is_some());
+            drop(st);
             let mut res = SecretDescribeResult::from(&meta);
             res.description = redact_optional_str(res.description, &known_secrets);
             drop(known_secrets);
@@ -1604,8 +1604,8 @@ async fn handle_method(
             };
             let store = ProfileStore::new(st.paths.clone());
             let profiles = store.list(filter).map_err(|e| RpcError::from_core(&e))?;
-            let master = st.keys.effective_master();
-            let known_secrets = collect_known_secrets(&st.vault, master.as_ref());
+            let known_secrets = description_secrets(&mut st, profiles.iter().any(|p| p.description().is_some()));
+            drop(st);
             let items = profiles
                 .iter()
                 .map(|prof| {
@@ -1628,8 +1628,8 @@ async fn handle_method(
                 sm_core::Error::NotFound(n) => RpcError::not_found(n),
                 other => RpcError::from_core(&other),
             })?;
-            let master = st.keys.effective_master();
-            let known_secrets = collect_known_secrets(&st.vault, master.as_ref());
+            let known_secrets = description_secrets(&mut st, profile.description().is_some());
+            drop(st);
             redact_profile_description(&mut profile, &known_secrets);
             drop(known_secrets);
             // Never expands $secret refs — agent-safe package of non-sensitive config + refs.
@@ -3093,21 +3093,18 @@ async fn handle_use_http(
 
 // --- Multi-machine helpers: redaction, via_machine routing, machine.*, workspace.*, sync.* ---
 
+fn description_secrets(state: &mut DaemonState, has_description: bool) -> Vec<SecretText> {
+    if !has_description {
+        return Vec::new();
+    }
+    let master = state.keys.effective_master();
+    collect_known_secrets(&state.vault, master.as_ref())
+}
+
 fn collect_known_secrets(vault: &Vault, master: Option<&MasterKey>) -> Vec<SecretText> {
-    let Some(master) = master else {
-        return Vec::new();
-    };
-    let Ok(entries) = vault.list() else {
-        return Vec::new();
-    };
-    let mut secrets = Vec::with_capacity(entries.len());
-    for meta in entries {
-        if let Ok(payload) = vault.get_with_master(master, &meta.name) {
-            let val = payload.value();
-            if !val.is_empty() {
-                secrets.push(SecretText::from(val));
-            }
-        }
+    let mut secrets = Vec::new();
+    if let Some(master) = master {
+        let _ = vault.visit_redaction_values(master, |value| secrets.push(SecretText::from(value)));
     }
     secrets
 }
@@ -3805,8 +3802,9 @@ async fn handle_machine_list(
     let records = MachineStore::new(st.paths.clone())
         .list()
         .map_err(|e| RpcError::from_core(&e))?;
-    let master = st.keys.effective_master();
-    let known_secrets = collect_known_secrets(&st.vault, master.as_ref());
+    let known_secrets =
+        description_secrets(&mut st, records.iter().any(|r| r.description.is_some()));
+    drop(st);
     let machines = records
         .iter()
         .map(|r| {
@@ -4243,12 +4241,13 @@ async fn handle_workspace_list(
     let entries = WorkspaceStore::new(st.paths.clone())
         .list()
         .map_err(|e| RpcError::from_core(&e))?;
-    let master = st.keys.effective_master();
-    let known_secrets = collect_known_secrets(&st.vault, master.as_ref());
+    let known_secrets =
+        description_secrets(&mut st, entries.iter().any(|e| e.description.is_some()));
     let local_name = LocalMachineIdentity::load_optional(&st.paths)
         .ok()
         .flatten()
         .map(|id| id.name.clone());
+    drop(st);
     let workspaces = entries
         .iter()
         .map(|w| {
