@@ -159,9 +159,9 @@ SM_HOME="$HOME_B" SM_DEVICE_KEYSTORE_DIR="$KS_B" "$SM_BIN" migrate import "$BACK
 
 echo "==> completions check"
 COMP_OUT="$("$SM_BIN" completions zsh)"
-echo "$COMP_OUT" | grep -q 'private-key'
-echo "$COMP_OUT" | grep -q 'offline-unlock'
-echo "$COMP_OUT" | grep -q 'files'
-echo "$COMP_OUT" | grep -q 'exec'
+grep -q 'private-key' <<<"$COMP_OUT"
+grep -q 'offline-unlock' <<<"$COMP_OUT"
+grep -q 'files' <<<"$COMP_OUT"
+grep -q 'exec' <<<"$COMP_OUT"
 
 echo "OK smoke passed"
