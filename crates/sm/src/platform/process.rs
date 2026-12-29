@@ -43,6 +43,7 @@ pub(crate) static PROCESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::ne
 mod unix {
     use super::*;
     use std::fs::OpenOptions;
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::thread;
     use std::time::Instant;
@@ -73,7 +74,10 @@ mod unix {
         ) -> anyhow::Result<()> {
             private_fs().atomic_write_private(log, &[])?;
             let log_file = OpenOptions::new().append(true).open(log)?;
+            // A joining CLI can be the session leader of a short-lived TTY.
+            // Leave its foreground process group before the terminal closes.
             Command::new(&executable.path)
+                .process_group(0)
                 .args(["daemon", "run"])
                 .env("SM_HOME", home)
                 .stdin(Stdio::null())
