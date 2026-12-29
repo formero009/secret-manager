@@ -179,6 +179,9 @@ fn sorted_children(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 pub(crate) fn build_gzip_payload(snapshot: &Path, output: &Path) -> Result<GzipPayloadStats> {
+    // Validate the actual snapshot, including the final set of shareable
+    // entries in a join package, before creating an unusable backup.
+    validate_snapshot(snapshot, SnapshotSource::Export)?;
     let payload_files = collect_payload_files(snapshot)?;
     let file_bytes = payload_files
         .iter()
@@ -628,7 +631,16 @@ pub(crate) fn validate_v2_snapshot(
     validate_vault_snapshot(stage)
 }
 
+enum SnapshotSource {
+    Export,
+    Import,
+}
+
 pub(crate) fn validate_vault_snapshot(stage: &Path) -> Result<()> {
+    validate_snapshot(stage, SnapshotSource::Import)
+}
+
+fn validate_snapshot(stage: &Path, source: SnapshotSource) -> Result<()> {
     let manifest: Manifest = read_json(&stage.join("vault/manifest.json"))?;
     if manifest.format_version != VAULT_FORMAT_VERSION {
         return Err(Error::UnsupportedPackage);
@@ -716,12 +728,15 @@ pub(crate) fn validate_vault_snapshot(stage: &Path) -> Result<()> {
             if expected_filename != name {
                 return Err(Error::UnsafeMigrationArchive);
             }
-            if profile
-                .all_secret_refs()
-                .iter()
-                .any(|reference| !secret_names.contains(reference))
-            {
-                return Err(Error::UnsafeMigrationArchive);
+            for reference in profile.all_secret_refs() {
+                if !secret_names.contains(&reference) {
+                    return Err(match source {
+                        SnapshotSource::Export => Error::InvalidInput(format!(
+                            "profile '{profile_name}' refers to missing secret '{reference}' in export snapshot"
+                        )),
+                        SnapshotSource::Import => Error::UnsafeMigrationArchive,
+                    });
+                }
             }
         }
     }

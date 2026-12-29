@@ -580,6 +580,34 @@ mod tests {
     }
 
     #[test]
+    fn export_rejects_missing_profile_references_before_publishing() {
+        let (_source_dir, source, output_dir, _backup, key) = fixture_package(false);
+        let profiles = ProfileStore::new(source.clone());
+        profiles
+            .set_config(ConfigProfileInput {
+                name: "service".into(),
+                data: json!({"auth": {"$secret": "missing/value"}}),
+                labels: vec![],
+                description: None,
+                via_machine: None,
+                scope: None,
+                expires_at: None,
+            })
+            .unwrap();
+        let package = output_dir.path().join("export.smpkg");
+        for export in [export_package, export_join_package] {
+            let error = export(&source, &package, &key, ExportOptions::default()).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput(message)
+                if message.contains("service") && message.contains("missing/value")));
+            assert!(!package.exists());
+        }
+        profiles.delete("service").unwrap();
+        export_package(&source, &package, &key, ExportOptions::default()).unwrap();
+        let target = SmPaths::from_root(output_dir.path().join("restored"));
+        import_package(&package, &target, &key).unwrap();
+    }
+
+    #[test]
     fn package_v2_roundtrip_internal_stages() {
         let source_dir = tempdir().unwrap();
         let output_dir = tempdir().unwrap();
