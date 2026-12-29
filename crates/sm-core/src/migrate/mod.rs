@@ -203,6 +203,7 @@ pub fn export_join_package_with_hub_token(
     )?;
     drop(_mutation_lock);
 
+    archive::retain_cluster_items(snapshot.path())?;
     envelope::write_v2_from_snapshot(snapshot.path(), &parent, dest, key, options)
 }
 
@@ -286,6 +287,11 @@ pub fn import_join_package_with_hub_token(
         serde_json::from_slice(&join_bytes).map_err(|_| Error::UnsafeMigrationArchive)?;
     bootstrap.validate()?;
 
+    if archive::retain_cluster_items(stage.path())? {
+        // Expiration during transit or a local-only dependency can leave
+        // a dangling reference. Never publish a partial profile graph.
+        archive::validate_vault_snapshot(stage.path())?;
+    }
     let stage_paths = SmPaths::from_root(stage.path());
     let existing_machines = MachineStore::new(stage_paths.clone()).list()?;
     if existing_machines.iter().any(|m| m.name == machine_name) {
@@ -605,6 +611,84 @@ mod tests {
         export_package(&source, &package, &key, ExportOptions::default()).unwrap();
         let target = SmPaths::from_root(output_dir.path().join("restored"));
         import_package(&package, &target, &key).unwrap();
+    }
+
+    #[test]
+    fn join_package_excludes_local_and_expired_items_but_full_backup_preserves_local() {
+        use crate::types::SyncScope;
+
+        let dir = tempdir().unwrap();
+        let _ks_guard = crate::keystore::test_keystore_guard(&dir.path().join("ks"));
+        let source = SmPaths::from_root(dir.path().join("source"));
+        let vault = Vault::new(source.clone());
+        let keys = vault.init_sharded("test-only", "desk", None, None).unwrap();
+        let profiles = ProfileStore::new(source.clone());
+        let expired = chrono::Utc::now() - chrono::Duration::minutes(1);
+        for (name, scope, expiry) in [
+            ("shared", SyncScope::Cluster, None),
+            ("private", SyncScope::Local, None),
+            ("expired", SyncScope::Cluster, Some(expired)),
+        ] {
+            vault
+                .set_entry_with_options_and_master(
+                    &keys.master_key,
+                    name,
+                    SecretKind::Token,
+                    name.to_owned(),
+                    None,
+                    Some(scope),
+                    Some(expiry),
+                )
+                .unwrap();
+            profiles
+                .set_config(ConfigProfileInput {
+                    name: name.into(),
+                    data: json!({"auth": {"$secret": name}}),
+                    labels: vec![],
+                    description: None,
+                    via_machine: None,
+                    scope: Some(scope),
+                    expires_at: Some(expiry),
+                })
+                .unwrap();
+        }
+
+        let key = MigrationKey::generate();
+        let package = dir.path().join("join.smpkg");
+        export_join_package(&source, &package, &key, ExportOptions::default()).unwrap();
+        // Inspect through ordinary import so filtering on join cannot mask
+        // an export that already sent private data to another machine.
+        let restored = SmPaths::from_root(dir.path().join("restored"));
+        import_package(&package, &restored, &key).unwrap();
+        assert_eq!(fs::read_dir(restored.entries_dir()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(restored.profiles_dir()).unwrap().count(), 1);
+        assert!(Vault::new(restored.clone()).describe("shared").is_ok());
+        assert!(ProfileStore::new(restored).get("shared").is_ok());
+
+        let backup = dir.path().join("backup.smpkg");
+        export_package(&source, &backup, &key, ExportOptions::default()).unwrap();
+        let full = SmPaths::from_root(dir.path().join("full"));
+        import_package(&backup, &full, &key).unwrap();
+        assert!(Vault::new(full.clone()).describe("private").is_ok());
+        assert!(ProfileStore::new(full).get("private").is_ok());
+
+        profiles
+            .set_config(ConfigProfileInput {
+                name: "shared".into(),
+                data: json!({"auth": {"$secret": "private"}}),
+                labels: vec![],
+                description: None,
+                via_machine: None,
+                scope: None,
+                expires_at: None,
+            })
+            .unwrap();
+        let invalid = dir.path().join("invalid.smpkg");
+        assert!(matches!(
+            export_join_package(&source, &invalid, &key, ExportOptions::default()),
+            Err(Error::InvalidInput(message)) if message.contains("shared") && message.contains("private")
+        ));
+        assert!(!invalid.exists());
     }
 
     #[test]

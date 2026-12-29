@@ -21,6 +21,7 @@ use crate::platform::private_fs::private_fs;
 use crate::policy::Policy;
 use crate::profile::Profile;
 use crate::tombstone::TombstoneFile;
+use crate::types::SyncScope;
 use crate::vault::Manifest;
 
 pub const CHUNK_SIZE: u64 = 1024 * 1024;
@@ -105,6 +106,40 @@ pub(crate) fn snapshot_vault(
         copy_required_tree(&paths.machines_dir(), snapshot, "vault/machines")?;
     }
     Ok(())
+}
+
+/// Only used on a private staging copy. Older join packages may contain
+/// machine-local items, so apply the same filter before installing them.
+pub(crate) fn retain_cluster_items(stage: &Path) -> Result<bool> {
+    let paths = SmPaths::from_root(stage);
+    let now = chrono::Utc::now();
+    let mut manifest = Manifest::load_from(&paths)?;
+    let mut changed = false;
+    for entry in &manifest.entries {
+        if entry.scope != SyncScope::Cluster || entry.is_expired_at(now) {
+            Uuid::parse_str(&entry.id).map_err(|_| Error::UnsafeMigrationArchive)?;
+            let path = paths.entry_path(&entry.id);
+            private_fs().validate_private_regular_file(&path)?;
+            private_fs().remove_private(&path)?;
+            changed = true;
+        }
+    }
+    if changed {
+        manifest
+            .entries
+            .retain(|entry| entry.scope == SyncScope::Cluster && !entry.is_expired_at(now));
+        manifest.save_to(&paths)?;
+    }
+    if paths.profiles_dir().is_dir() {
+        for path in sorted_children(&paths.profiles_dir())? {
+            let profile: Profile = read_json(&path)?;
+            if profile.scope() != SyncScope::Cluster || profile.is_expired_at(now) {
+                private_fs().remove_private(&path)?;
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
 }
 
 fn copy_required_file(source: &Path, snapshot: &Path, relative: &str) -> Result<()> {
