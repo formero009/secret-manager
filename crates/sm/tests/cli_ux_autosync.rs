@@ -330,7 +330,7 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
 
     let a_paths = sm_core::SmPaths::from_root(&home_a);
     let b_paths = sm_core::SmPaths::from_root(&home_b);
-    let roster = sm_core::MachineStore::new(a_paths);
+    let roster = sm_core::MachineStore::new(a_paths.clone());
     wait_for("new node never reached the old node's roster", || {
         roster.get("node-b").is_ok()
     });
@@ -427,8 +427,29 @@ fn single_file_join_auto_sync_mcp_sync_now_and_retired_gc() {
     std::thread::sleep(Duration::from_millis(600));
     let b_profiles = sm_core::ProfileStore::new(b_paths);
     assert!(b_profiles.get("while-paused").is_err());
-    sm_cmd(&home_b, &ks_b).arg("sync").assert().success();
-    assert!(b_profiles.get("while-paused").is_ok());
+    let a_profiles = sm_core::ProfileStore::new(a_paths);
+    sm_cmd(&home_b, &ks_b)
+        .args([
+            "profile",
+            "set",
+            "from-paused",
+            "-a",
+            "config",
+            "--data",
+            "{}",
+        ])
+        .assert()
+        .success();
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(a_profiles.get("from-paused").is_err());
+    sm_cmd(&home_b, &ks_b)
+        .args(["sync", "config", "auto", "on"])
+        .assert()
+        .success();
+    wait_for(
+        "resuming auto-sync did not reconcile both directions",
+        || b_profiles.get("while-paused").is_ok() && a_profiles.get("from-paused").is_ok(),
+    );
 
     sm_cmd(&home_b, &ks_b)
         .args(["daemon", "stop"])

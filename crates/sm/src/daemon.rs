@@ -200,12 +200,14 @@ pub struct DaemonState {
     lan_service: Arc<Mutex<Option<crate::lan::LanServiceHandle>>>,
     peer_transfers: Arc<Mutex<crate::peer_transfer::PeerTransferSessions>>,
     auto_sync: AutoSyncController,
+    auto_sync_paused: bool,
     sync_run_lock: Arc<Mutex<()>>,
 }
 
 impl DaemonState {
     pub fn new(paths: SmPaths, build_id: String) -> Self {
         let vault = Vault::new(paths.clone());
+        let auto_sync_paused = SyncConfig::load(&paths).is_ok_and(|cfg| !cfg.auto_sync_on_change);
         Self {
             paths,
             vault,
@@ -219,6 +221,7 @@ impl DaemonState {
                 crate::peer_transfer::PeerTransferSessions::default(),
             )),
             auto_sync: AutoSyncController::default(),
+            auto_sync_paused,
             sync_run_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -4697,10 +4700,20 @@ async fn handle_sync_status(
     refresh_hub_tunnel_if_configured(state).await;
     refresh_lan_service_if_configured(state).await;
     let (local, config, peer_count) = {
-        let st = state.lock().await;
+        let mut st = state.lock().await;
         let local =
             LocalMachineIdentity::load_optional(&st.paths).map_err(|e| RpcError::from_core(&e))?;
         let config = SyncConfig::load(&st.paths).map_err(|e| RpcError::from_core(&e))?;
+        // Config writes refresh the daemon via sync.status. A live tunnel
+        // won't reconnect on resume, so reconcile once at this transition.
+        if st.auto_sync_paused
+            && config.auto_sync_on_change
+            && local.is_some()
+            && has_any_enabled_sync_backend(&config)
+        {
+            st.auto_sync.trigger();
+        }
+        st.auto_sync_paused = !config.auto_sync_on_change;
         let machines = MachineStore::new(st.paths.clone())
             .list()
             .map_err(|e| RpcError::from_core(&e))?;
