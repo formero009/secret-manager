@@ -427,16 +427,21 @@ pub fn convert_legacy_v1(
 }
 
 /// Acquire the lock shared by export snapshots and every vault/profile
-/// mutation. A non-blocking lock failure is exposed as a stable migration
-/// conflict rather than a platform-specific errno.
+/// mutation. Background sync briefly holds the same lock. Retry only lock
+/// contention, before starting the operation, for at most 63 ms of backoff.
 pub(crate) fn acquire_mutation_lock(paths: &SmPaths) -> Result<PrivateLock> {
     private_fs().ensure_private_dir(&paths.runtime_dir())?;
-    private_fs()
-        .acquire_lock(&paths.migration_lock_file())
-        .map_err(|error| match error {
-            Error::Io(io) if lock_is_busy(&io) => Error::MigrationInProgress,
-            other => other,
-        })
+    let path = paths.migration_lock_file();
+    let mut delays = [1, 2, 4, 8, 16, 32].into_iter();
+    loop {
+        match private_fs().acquire_lock(&path) {
+            Err(Error::Io(io)) if lock_is_busy(&io) => {
+                let delay = delays.next().ok_or(Error::MigrationInProgress)?;
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1137,6 +1142,21 @@ mod tests {
         }
 
         drop(source_dir);
+    }
+
+    #[test]
+    fn mutation_waits_for_a_short_sync_snapshot() {
+        let dir = tempdir().unwrap();
+        let paths = SmPaths::from_root(dir.path().join("home"));
+        private_fs().ensure_private_dir(paths.root()).unwrap();
+        let snapshot = acquire_mutation_lock(&paths).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop(snapshot);
+        });
+        let write = acquire_mutation_lock(&paths);
+        release.join().unwrap();
+        assert!(write.is_ok(), "short sync must not reject a write");
     }
 
     #[test]
