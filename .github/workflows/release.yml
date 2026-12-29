@@ -1,0 +1,111 @@
+name: Installer and release
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+    paths:
+      - installer.sh
+      - scripts/install-local.sh
+      - scripts/test-installer.sh
+      - .github/workflows/release.yml
+  pull_request:
+    paths:
+      - installer.sh
+      - scripts/install-local.sh
+      - scripts/test-installer.sh
+      - .github/workflows/release.yml
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and verify native executable
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          test "$(rustc -vV | awk '/^host:/ {print $2}')" = "$TARGET"
+          cargo build --locked --release -p sm
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            test "$(target/release/sm --version)" = "sm ${GITHUB_REF_NAME#v}"
+            cargo test --release --workspace --locked --no-fail-fast -- --test-threads=1
+          fi
+          cp target/release/sm "sm-$TARGET"
+      - name: Check install, upgrade and rollback
+        run: ./scripts/test-installer.sh
+      - name: Verify Hub service and preserve existing state on upgrade
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          data=/var/lib/sm-hub
+          sudo useradd --system --user-group --no-create-home --home-dir "$data" --shell /usr/sbin/nologin smhub
+          sudo install -d -m 0700 -o smhub -g smhub "$data"
+          sudo install -m 0755 target/release/sm /usr/local/bin/sm-ci
+          openssl rand -hex 32 | sudo -u smhub /usr/local/bin/sm-ci hub init --data-dir "$data" --root-password-stdin
+          before=$(sudo sha256sum "$data"/hub.token "$data"/hub_state.json)
+          sudo bash installer.sh --hub --binary target/release/sm --listen 127.0.0.1:19443
+          sudo bash installer.sh --hub --binary target/release/sm
+          test "$before" = "$(sudo sha256sum "$data"/hub.token "$data"/hub_state.json)"
+          systemctl is-enabled sm-hub
+          systemctl is-active sm-hub
+          python3 - <<'PY'
+          import json, socket
+          with socket.create_connection(("127.0.0.1", 19443), 5) as s, s.makefile("rb") as r:
+              size = int.from_bytes(r.read(4), "big")
+              assert 0 < size < 65536
+              assert json.loads(r.read(size))["version"] == 2
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sm-${{ matrix.target }}
+          path: sm-${{ matrix.target }}
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: package
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sm-*
+          path: dist
+          merge-multiple: true
+      - name: Publish all verified platforms together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp installer.sh dist/
+          cd dist
+          assets=(sm-*)
+          test "${#assets[@]}" = 4
+          sha256sum installer.sh "${assets[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes \
+            --title "sm $GITHUB_REF_NAME" installer.sh SHA256SUMS "${assets[@]}"
+          gh release edit "$GITHUB_REF_NAME" --draft=false

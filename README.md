@@ -57,23 +57,54 @@ sm 的答案：**保管与使用分离，Agent 可用而不可见。**
 
 ## 快速开始
 
-从源码构建（需要 Rust 工具链）：
+### 安装或升级 `sm`
+
+**当前开发分支**可直接安装。需要 Bash、curl、Git 和 Rust 稳定版，首次编译需要一些时间。
 
 ```bash
-git clone https://github.com/formero009/secret-manager.git
-cd secret-manager
-cargo build --release -p sm
-# 将 target/release/sm 加入 PATH
+curl -fsSL https://raw.githubusercontent.com/formero009/secret-manager/feat/unified-installer/installer.sh | bash -s -- --ref feat/unified-installer
 ```
 
-30 秒上手：
+**稳定版**在首个 [GitHub Release](https://github.com/formero009/secret-manager/releases) 发布后可用。安装器自动选择 macOS 或 Linux（glibc）的 x86_64 / ARM64 程序，核对 SHA-256 后安装，无需 Rust。
 
 ```bash
-sm init                                                # 创建 vault：口令 + 恢复密钥
-echo 'my-token' | sm set api/github -k token            # 值走 stdin，不进 argv
-sm secret ls                                            # 或 sm list / sm ls
-sm secret describe api/github                           # 查看元数据与备注（无明文）
-sm run -w api/github=GITHUB_TOKEN -- gh api user        # 代执行：明文不出现在输出
+curl -fsSL https://github.com/formero009/secret-manager/releases/latest/download/installer.sh | bash
+```
+
+重复运行相同命令即可升级。新装默认写入 `~/.local/bin/sm`，已有 `~/.cargo/bin/sm` 且未安装到 `~/.local/bin` 时沿用原路径。若终端找不到命令，把安装器提示的 `export PATH=...` 加入 shell 配置并重新打开终端。
+
+```bash
+sm --version
+sm daemon status
+```
+
+> **旧版用户**：若 `~/.sm/vault` 存在但缺少 `device_capsule.json`，安装会在替换程序前停止。保留旧命令和原库，先备份、迁移或恢复设备绑定。安装器不会自动迁移凭据。
+
+<details>
+<summary>指定版本、安装路径或使用本地构建</summary>
+
+下载脚本后可先检查内容。以下版本示例需要对应的 Release 已存在。
+
+```bash
+curl -fsSLo installer.sh https://github.com/formero009/secret-manager/releases/latest/download/installer.sh
+bash installer.sh --version v0.2.0 --bin-dir "$HOME/bin" --no-skills
+```
+
+已有源码时运行 `./scripts/install-local.sh`。已有可信的同平台构建时运行 `bash installer.sh --binary /path/to/sm`。两种方式均无需下载 Release。用 `bash installer.sh --help` 查看参数。
+
+</details>
+
+### 初始化个人库
+
+在本人终端设置根口令，离线保存只显示一次的恢复码。多机使用时，请从下方的 [Hub 安装与设备接入](#hub-安装与设备接入) 开始，其他机器直接加入已有集群。
+
+```bash
+sm init --name laptop
+sm offline-unlock --ttl 2h       # 独立使用时，临时解锁本机
+sm set api/github -k token       # 按提示输入
+sm list
+sm secret describe api/github
+sm run -w api/github=GITHUB_TOKEN -- gh api user
 sm lock
 ```
 
@@ -185,21 +216,48 @@ MCP 工具集：`secret_list`、`secret_describe`、`profile_list`、`profile_ge
 | **LAN 加密自动发现直连（优先）** | 同一局域网 / 内网段多台受控机（`lan_enabled = true` 默认开启） | 支持 | 自动发现后建立端到端 `XChaCha20-Poly1305` 加密 TCP 会话，零中转低延迟，无需配置 OpenSSH |
 | **`sm hub`（兜底）** | **异地 / 双端都在内网（无公网 IP）与离线盲存同步** | **支持（反向长连接）** | Hub v2 双向挑战-响应认证 + 全连接 `XChaCha20-Poly1305` 传输加密；仅持 `smhub1_` 接入令牌，无 `cluster_key`；跨机 RPC 叠加 `SME2EE1\0` 端到端加密 |
 
-### 1. 组建多机集群（配对码首选，`join.smpkg` 离线兜底）
+### Hub 安装与设备接入
+
+在使用 systemd 的 Linux 主机上安装。下面使用当前开发分支，先用普通用户完成构建，再以管理员身份安装。
 
 ```bash
-# 机器 A：初始化集群并生成一次性配对码（免传文件入群）
-sm machine init mac-office --hub
+git clone --depth 1 --branch feat/unified-installer https://github.com/formero009/secret-manager.git
+cd secret-manager
+cargo build --locked --release -p sm
+sudo bash installer.sh --hub --binary target/release/sm --listen 0.0.0.0:18443
+systemctl status sm-hub
+```
+
+有正式 Release 后，可用下列命令代替克隆和构建。建议先检查下载的脚本，再以管理员身份运行。
+
+```bash
+curl -fsSLo installer.sh https://github.com/formero009/secret-manager/releases/latest/download/installer.sh
+sudo bash installer.sh --hub --listen 0.0.0.0:18443
+```
+
+- 新服务默认只监听 `127.0.0.1:18443`。示例中的 `0.0.0.0` 允许其他设备连接，请按需限制防火墙来源。端口可自行指定。
+- 首次安装要在交互终端设置 Hub 根口令。服务以独立用户 `smhub` 运行，程序为 `/usr/local/bin/sm`，数据保存在 `/var/lib/sm-hub`。升级沿用原服务配置、接入文件和根信任数据。
+- 将服务器的 `/var/lib/sm-hub/hub.token` 通过安全通道交给首台设备，保存为仅本人可读写的 `/secure/hub.token`（权限 `0600`）。不要把内容粘贴到命令、聊天或日志里。
+
+### 1. 组建多机集群
+
+首台机器使用 Hub 初始化时设置的同一根口令，将示例域名和端口替换为实际地址。已有新版独立库时用 `sm hub rebuild --hub smhub://hub.example.com:18443 -k /secure/hub.token` 绑定，跳过 `sm init`。
+
+```bash
+# 机器 A，首次创建
+sm init --name mac-office --hub smhub://hub.example.com:18443 -k /secure/hub.token
+sm unlock
 sm machine invite
+```
 
-# 机器 B（空的 SM_HOME）：凭一次性配对码免传文件入群
-sm machine join linux-home --code <CODE> --hub
+在机器 B 的空库上使用一次性配对码。将下方的 `<CODE>` 替换成机器 A 给出的短期配对码。
 
-# 离线兜底：导出单个加密入群包 join.smpkg
-sm machine export /secure/join.smpkg
-sm machine join linux-home /secure/join.smpkg --hub
+```bash
+sm machine join linux-home --code '<CODE>' --hub smhub://hub.example.com:18443
 sm unlock
 ```
+
+也可以在机器 A 运行 `sm machine export /secure/join.smpkg`，安全传输后在机器 B 运行 `sm machine join linux-home /secure/join.smpkg --hub`。
 
 - **同源校验防混库**：集群内所有节点基于主密钥指纹（`lineage_id`）强制校验同源性，误用独立 `sm init` 产生的新库会被自动拦截，不会污染已有 vault。
 - **变更后无感自动同步**：`auto_sync_on_change` 默认开启——在任一节点执行共享 `sm set`/`rm`/`profile set`/`machine` 变更落盘后（`--local` 条目除外），daemon 会在后台防抖（~150ms 合并批量写入）自动异步推送密文同步，无需每次手动敲 `sm sync`（可用 `sm sync config auto off` 关闭）。Agent 也可经 MCP `sync_now` / `sync_status` 按需拉齐最新密文，但无权修改同步配置。
@@ -212,15 +270,6 @@ sm unlock
 # 开关局域网加密自动发现直连（默认开启）
 sm sync config lan on
 
-# 自托管零信任 sm hub（公网小机运行，异地/内网机器出站反向建连）
-sm hub keygen /etc/sm-hub/hub.token
-sm hub run -l 0.0.0.0:8443 --data-dir /var/lib/sm-hub -k /etc/sm-hub/hub.token
-
-# 在每台受控机上导入 hub token 并启用（解锁后自动建立反向长连接）
-sm set hub/token -k token < /secure/hub.token
-sm sync config hub --enable \
-  --url smhub://hub.example.com:8443 \
-  --token-secret hub/token
 sm hub online       # 查看当前在线受控机（由 daemon 代查，CLI 不读取明文 token）
 sm sync             # 经 Hub 盲存储完成双向增量密文同步
 ```
@@ -369,11 +418,16 @@ cargo fmt --all -- --check
 ./scripts/smoke.sh
 ```
 
-本机安装 / 升级请统一使用 `./scripts/install-local.sh`：先 release 构建，停止现有
-daemon（含 launchctl 任务），原子替换二进制，再启动并校验 RPC API、构建指纹与进程路径，
-最后自动执行 `sm skill install` 将内嵌 `sm` Agent Skill 同步至已检测到的 Agent 工具目录
-（`~/.agents`、`~/.claude`、`~/.codex`、`~/.gemini/config`）。
-可选覆盖：`SM_INSTALL_PATH`、`SM_HOME`、`SM_LAUNCHD=auto|0|1`、`SM_INSTALL_SKILLS=1|0`（设为 `0` 跳过自动安装 Skill）。
+本机源码安装入口 `./scripts/install-local.sh` 会调用仓库根目录的 `installer.sh --from-source`。安装器在替换前完成构建或下载校验，替换后核对 daemon 的 RPC、构建指纹和进程路径，启动失败时恢复旧程序。默认执行 `sm skill install`，可用 `--no-skills` 关闭。支持 `SM_INSTALL_PATH`、`SM_HOME`、`SM_LAUNCHD=auto|0|1` 和 `SM_INSTALL_SKILLS=1|0`。
+
+### 验证与发布安装包
+
+```bash
+cargo build --release --locked -p sm
+./scripts/test-installer.sh
+```
+
+[发布工作流](.github/workflows/release.yml) 在安装脚本变更时构建并验证四个平台。推送与 `sm --version` 一致的 `vX.Y.Z` 标签才会触发发布。各平台构建、测试通过后，GitHub Release 提供 `installer.sh`、四个原生程序和 `SHA256SUMS`。推送普通分支只做验证。
 
 ## 代码布局
 
