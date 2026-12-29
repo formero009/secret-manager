@@ -346,7 +346,7 @@ impl Vault {
         kind: SecretKind,
         value: String,
         description: Option<Option<String>>,
-        scope: Option<SyncScope>,
+        mut scope: Option<SyncScope>,
         expires_at: Option<Option<DateTime<Utc>>>,
     ) -> Result<EntryMeta> {
         validate_name(name)?;
@@ -359,12 +359,18 @@ impl Vault {
         };
         let _mutation_lock = acquire_mutation_lock(&self.paths)?;
         let mut manifest = self.load_manifest()?;
+        let now = Utc::now();
+        // Recreate expired items exactly as after a sweep. Never implicitly
+        // promote an existing local-only name to cluster scope.
+        if let Some(expired) = manifest.find_by_name(name).filter(|e| e.is_expired_at(now)) {
+            scope.get_or_insert(expired.scope);
+            self.remove_entry_locked(&mut manifest, name)?;
+        }
         let max_tomb_rev =
             TombstoneStore::max_revision_for_paths(&self.paths, SyncItemKind::Secret, name)?
                 .unwrap_or(0);
         let actor = current_machine_id(&self.paths);
 
-        let now = Utc::now();
         let payload = SecretPayload::from_kind_and_value(kind, value);
         let payload_bytes = Zeroizing::new(
             serde_json::to_vec(&payload)
@@ -514,6 +520,10 @@ impl Vault {
     pub fn rm_with_master(&self, _master: &MasterKey, name: &str) -> Result<()> {
         let _mutation_lock = acquire_mutation_lock(&self.paths)?;
         let mut manifest = self.load_manifest()?;
+        self.remove_entry_locked(&mut manifest, name)
+    }
+
+    fn remove_entry_locked(&self, manifest: &mut Manifest, name: &str) -> Result<()> {
         let idx = manifest
             .entries
             .iter()
@@ -530,7 +540,7 @@ impl Vault {
         if path.is_file() {
             private_fs().remove_private(&path)?;
         }
-        self.save_manifest(&manifest)?;
+        self.save_manifest(manifest)?;
         if meta.scope == SyncScope::Cluster {
             let tombstone = TombstoneRecord {
                 kind: SyncItemKind::Secret,
@@ -1090,6 +1100,39 @@ mod tests {
         assert_eq!(meta.updated_by, None);
         assert_eq!(meta.scope, SyncScope::Cluster);
         assert_eq!(meta.expires_at, None);
+    }
+
+    #[test]
+    fn expired_secret_is_recreated_before_the_next_sweep() {
+        let (_dir, vault, _guard) = temp_vault();
+        let init = vault.init_sharded("fixture", "desk", None, None).unwrap();
+        let master = &init.master_key;
+        let past = Utc::now() - chrono::Duration::seconds(1);
+        for scope in [SyncScope::Cluster, SyncScope::Local] {
+            let name = scope.as_str();
+            let old = vault
+                .set_entry_with_options_and_master(
+                    master,
+                    name,
+                    SecretKind::Blob,
+                    "old".into(),
+                    None,
+                    Some(scope),
+                    Some(Some(past)),
+                )
+                .unwrap();
+            let new = vault
+                .set_with_master(master, name, SecretKind::Blob, "new".into())
+                .unwrap();
+            assert_ne!(old.id, new.id);
+            assert!(!vault.paths().entry_path(&old.id).exists());
+            assert_eq!(vault.describe(name).unwrap().scope, scope);
+            assert_eq!(new.expires_at, None);
+            if scope == SyncScope::Cluster {
+                assert_eq!(new.revision, old.revision + 2);
+            }
+        }
+        assert_eq!(TombstoneStore::load_all(vault.paths()).unwrap().len(), 1);
     }
 
     #[test]

@@ -830,12 +830,32 @@ impl ProfileStore {
         }
     }
 
-    pub fn set_ssh(&self, input: SshProfileInput) -> Result<SshProfile> {
+    /// Reuse normal deletion semantics before choosing a new ID and revision.
+    /// Keep a local-only item's scope unless explicitly overridden.
+    fn prior_for_set_locked(
+        &self,
+        name: &str,
+        now: DateTime<Utc>,
+        scope: &mut Option<SyncScope>,
+    ) -> Result<Option<Profile>> {
+        match self.get_raw(name) {
+            Ok(p) if p.is_expired_at(now) => {
+                scope.get_or_insert(p.scope());
+                self.delete_locked(name)?;
+                Ok(None)
+            }
+            Ok(p) => Ok(Some(p)),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn set_ssh(&self, mut input: SshProfileInput) -> Result<SshProfile> {
         validate_profile_name(&input.name)?;
         let _mutation_lock = acquire_mutation_lock(&self.paths)?;
         self.ensure_dir()?;
         let now = Utc::now();
-        let existing = self.get_raw(&input.name).ok();
+        let existing = self.prior_for_set_locked(&input.name, now, &mut input.scope)?;
         let max_tomb_rev = TombstoneStore::max_revision_for_paths(
             &self.paths,
             SyncItemKind::Profile,
@@ -938,12 +958,12 @@ impl ProfileStore {
         self.set_ssh(input)
     }
 
-    pub fn set_config(&self, input: ConfigProfileInput) -> Result<ConfigProfile> {
+    pub fn set_config(&self, mut input: ConfigProfileInput) -> Result<ConfigProfile> {
         validate_profile_name(&input.name)?;
         let _mutation_lock = acquire_mutation_lock(&self.paths)?;
         self.ensure_dir()?;
         let now = Utc::now();
-        let existing = self.get_raw(&input.name).ok();
+        let existing = self.prior_for_set_locked(&input.name, now, &mut input.scope)?;
         let max_tomb_rev = TombstoneStore::max_revision_for_paths(
             &self.paths,
             SyncItemKind::Profile,
@@ -1100,6 +1120,10 @@ impl ProfileStore {
     pub fn delete(&self, name: &str) -> Result<()> {
         validate_profile_name(name)?;
         let _mutation_lock = acquire_mutation_lock(&self.paths)?;
+        self.delete_locked(name)
+    }
+
+    fn delete_locked(&self, name: &str) -> Result<()> {
         let path = self.profile_path(name).0;
         if !path.is_file() {
             return Err(Error::NotFound(format!("profile not found: {name}")));
@@ -1279,6 +1303,50 @@ mod tests {
         let paths = SmPaths::from_root(dir.path());
         fs::create_dir_all(paths.profiles_dir()).unwrap();
         (dir, ProfileStore::new(paths))
+    }
+
+    #[test]
+    fn expired_profiles_are_recreated_before_the_next_sweep() {
+        let (_dir, store) = store();
+        let past = Utc::now() - chrono::Duration::seconds(1);
+        let mut config = ConfigProfileInput {
+            name: "shared".into(),
+            data: json!({"region":"west"}),
+            labels: vec![],
+            description: None,
+            via_machine: None,
+            scope: None,
+            expires_at: Some(Some(past)),
+        };
+        let old = store.set_config(config.clone()).unwrap();
+        config.expires_at = None;
+        let new = store.set_config(config).unwrap();
+        assert_ne!(old.id, new.id);
+        assert_eq!(new.revision, old.revision + 2);
+        assert_eq!(store.get("shared").unwrap().expires_at(), None);
+
+        let mut ssh = SshProfileInput {
+            name: "desktop".into(),
+            host: "localhost".into(),
+            port: 22,
+            user: "dev".into(),
+            auth: ProfileAuth::PrivateKey {
+                secret: "ssh/ref".into(),
+            },
+            jumps: vec![],
+            options: SshOptions::default(),
+            description: None,
+            via_machine: None,
+            scope: Some(SyncScope::Local),
+            expires_at: Some(Some(past)),
+        };
+        let old = store.set_ssh(ssh.clone()).unwrap();
+        ssh.expires_at = None;
+        ssh.scope = None;
+        let renewed = store.set_ssh(ssh).unwrap();
+        assert_ne!(old.id, renewed.id);
+        assert_eq!(store.get("desktop").unwrap().scope(), SyncScope::Local);
+        assert_eq!(TombstoneStore::load_all(store.paths()).unwrap().len(), 1);
     }
 
     #[test]
