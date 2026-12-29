@@ -1229,6 +1229,12 @@ fn build_linux_bwrap_args_with_dev_paths(
         "/proc".to_string(),
     ];
 
+    // Mount the isolated /tmp first so it cannot hide a workspace under /tmp.
+    out.extend(["--bind".into(), exec_tmp.clone(), "/tmp".into()]);
+    if exec_tmp != "/tmp" {
+        out.extend(["--bind".into(), exec_tmp.clone(), exec_tmp]);
+    }
+
     match mode {
         SandboxMode::WorkspaceDev => {
             out.extend(["--bind".into(), ws.clone(), ws.clone()]);
@@ -1271,11 +1277,6 @@ fn build_linux_bwrap_args_with_dev_paths(
                 out.extend(["--ro-bind".into(), "/dev/null".into(), p]);
             }
         }
-    }
-
-    out.extend(["--bind".into(), exec_tmp.clone(), "/tmp".into()]);
-    if exec_tmp != "/tmp" {
-        out.extend(["--bind".into(), exec_tmp.clone(), exec_tmp]);
     }
 
     // Mount isolated persistent build cache after `/tmp` so `/tmp`-hosted cache paths are not hidden.
