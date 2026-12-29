@@ -4889,8 +4889,21 @@ async fn execute_sync_run(
     refresh_hub_tunnel_if_configured(state).await;
     refresh_lan_service_if_configured(state).await;
 
-    let ok = reports.iter().all(|r| r.ok);
-    Ok(SyncRunResult { ok, reports })
+    use sm_rpc::SyncRunStatus;
+    let status = if !has_any_enabled_sync_backend(&sync_config) {
+        SyncRunStatus::NotConfigured
+    } else if reports.is_empty() {
+        SyncRunStatus::NoPeers
+    } else if reports.iter().all(|r| r.ok) {
+        SyncRunStatus::Completed
+    } else {
+        SyncRunStatus::Failed
+    };
+    Ok(SyncRunResult {
+        ok: status == SyncRunStatus::Completed,
+        status,
+        reports,
+    })
 }
 
 /// Spawn `sm daemon run` in background if socket not alive.

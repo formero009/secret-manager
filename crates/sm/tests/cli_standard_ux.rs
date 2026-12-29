@@ -209,10 +209,22 @@ fn password_stdin_init_secret_group_aliases_describe_and_show_commands() {
         .success()
         .stdout(predicate::str::contains("lan_enabled:         false"));
     sm_cmd(&home, &ks)
+        .args(["sync", "--json"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("\"ok\": false"))
+        .stdout(predicate::str::contains("\"status\": \"not_configured\""));
+    sm_cmd(&home, &ks)
         .args(["sync", "config", "lan", "on"])
         .assert()
         .success()
         .stdout(predicate::str::contains("lan_enabled:         true"));
+    sm_cmd(&home, &ks)
+        .args(["sync", "--json"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("\"ok\": false"))
+        .stdout(predicate::str::contains("\"status\": \"no_peers\""));
     sm_cmd(&home, &ks)
         .args([
             "sync",

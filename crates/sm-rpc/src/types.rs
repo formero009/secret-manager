@@ -1121,9 +1121,19 @@ pub struct SyncPeerReport {
     pub pruned_bundles: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncRunStatus {
+    NotConfigured,
+    NoPeers,
+    Completed,
+    Failed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncRunResult {
     pub ok: bool,
+    pub status: SyncRunStatus,
     pub reports: Vec<SyncPeerReport>,
 }
 

@@ -606,6 +606,11 @@ async fn call_tool(client: &mut RpcClient, name: &str, arguments: Value) -> Valu
     };
 
     match rpc_result {
+        Ok(v) if name == "sync_now" && v["ok"] == false => {
+            let mut response = tool_success(&v);
+            response["isError"] = json!(true);
+            response
+        }
         Ok(v) => tool_success(&v),
         Err(e) => tool_error(format!("{e:#}")),
     }

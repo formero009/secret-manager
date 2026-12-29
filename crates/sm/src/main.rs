@@ -4287,8 +4287,10 @@ fn run_via_rpc(paths: SmPaths, command: Commands) -> anyhow::Result<()> {
                         .await?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&res)?);
-                    } else if res.reports.is_empty() {
-                        println!("(no sync backends or peers configured)");
+                    } else if res.status == sm_rpc::SyncRunStatus::NotConfigured {
+                        eprintln!("sync skipped: no sync backend enabled");
+                    } else if res.status == sm_rpc::SyncRunStatus::NoPeers {
+                        eprintln!("sync skipped: no peers online");
                     } else {
                         for r in &res.reports {
                             if r.ok {
