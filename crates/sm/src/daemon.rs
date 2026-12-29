@@ -3163,10 +3163,9 @@ fn map_workspace_error(err: WorkspaceError) -> RpcError {
 
 /// Resolve whether a `use.*` call must be forwarded to another managed machine.
 ///
-/// Enforces `max_hops = 1`: when `forwarded_via` is already true, targeting any non-local
-/// machine (either explicitly via `via` or via `profile.via_machine`) is rejected with
-/// `policy_denied` to prevent routing loops. Also refuses to silently degrade a `via_machine`
-/// request to local execution when local multi-machine identity is not initialized.
+/// Only the origin chooses a route. The receiving peer must execute locally:
+/// ignore the profile default already resolved by the origin, but reject
+/// an explicit request for another hop.
 fn resolve_via_target(
     paths: &SmPaths,
     explicit_via: Option<&str>,
@@ -3182,13 +3181,6 @@ fn resolve_via_target(
             if !crate::peer::is_local_machine(local_identity.as_ref(), target) {
                 return Err(RpcError::policy_denied(
                     "multi-hop via forwarding is forbidden (max_hops = 1)",
-                ));
-            }
-        }
-        if let Some(target) = prof_via {
-            if !crate::peer::is_local_machine(local_identity.as_ref(), target) {
-                return Err(RpcError::policy_denied(
-                    "multi-hop via_machine forwarding is forbidden (max_hops = 1)",
                 ));
             }
         }
@@ -5161,6 +5153,17 @@ mod tests {
     use std::thread;
     #[cfg(unix)]
     use std::time::Duration;
+
+    #[test]
+    fn relay_ignores_origin_default_but_rejects_an_explicit_second_hop() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SmPaths::from_root(dir.path());
+        assert!(resolve_via_target(&paths, None, Some("origin"), true)
+            .unwrap()
+            .is_none());
+        let err = resolve_via_target(&paths, Some("next"), Some("origin"), true).unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::PolicyDenied);
+    }
 
     #[cfg(unix)]
     #[test]

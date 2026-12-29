@@ -499,6 +499,14 @@ esac
         .assert()
         .success();
 
+    // The per-call route to node-b must override this shared default.
+    sm_cmd(&home_a, &ks_a)
+        .args([
+            "profile", "set", "office", "-a", "config", "--data", "{}", "--via", "node-a",
+        ])
+        .assert()
+        .success();
+
     // Sync A -> Hub -> B -> Hub -> A.
     for (home, ks) in [(&home_a, &ks_a), (&home_b, &ks_b), (&home_a, &ks_a)] {
         let sync_out = sm_cmd(home, ks).args(["sync", "--json"]).output().unwrap();
@@ -687,7 +695,7 @@ esac
     // and secret expansion truly execute on Node B!
     let node_b_only_val = "ONLY_ON_NODE_B_INTERNAL_API_TOKEN_554433";
     sm_cmd(&home_b, &ks_b)
-        .args(["set", "internal/node-b-only", "--kind", "token"])
+        .args(["set", "internal/node-b-only", "--kind", "token", "--local"])
         .write_stdin(node_b_only_val)
         .assert()
         .success();
@@ -720,14 +728,15 @@ esac
         serde_json::json!({
             "method": "GET",
             "url": format!("http://127.0.0.1:{http_port}/internal"),
+            "profile": "office",
             "headers": {
                 "Authorization": "Bearer {{secret:internal/node-b-only}}"
             },
             "via": "node-b"
         }),
     );
-    http_thread.join().unwrap();
     assert_eq!(http_via["isError"], false, "{http_via}");
+    http_thread.join().unwrap();
     assert_eq!(http_via["structuredContent"]["status"], 200);
     assert_eq!(http_via["structuredContent"]["redacted"], true);
     assert!(!http_via.to_string().contains(node_b_only_val));
